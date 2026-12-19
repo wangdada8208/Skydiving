@@ -808,7 +808,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.3.6). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.3.7). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -1813,7 +1813,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.3.6"
+        return "0.3.7"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

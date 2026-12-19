@@ -162,6 +162,234 @@ class TestWindowsPlatform(unittest.TestCase):
         self.assertIn("SupportsShouldProcess", uninstall_txt)
         self.assertIn("rollback", uninstall_txt)
 
+    def test_windows_ipv6_portproxy_and_ca_root_cn_and_linux_ca_commands(self) -> None:
+        from unittest.mock import patch
+
+        proxy = build_windows_proxy_plan(split_tls_port=9443, socks5_port=2086)
+        self.assertIn("v6tov4", proxy["portproxy_v6_apply"])
+        self.assertIn("listenaddress=::1", proxy["portproxy_v6_apply"])
+        self.assertIn("connectport=9443", proxy["portproxy_v6_apply"])
+        self.assertIn("v6tov4", proxy["portproxy_v6_rollback"])
+        self.assertIn("listenaddress=::1", proxy["portproxy_v6_rollback"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hosts = root / "hosts"
+            hosts.write_bytes(b"127.0.0.1 localhost\r\n")
+            mgr = TransactionalRouteManager(
+                state_dir=root / "state",
+                hosts_file=hosts,
+                split_tls_port=9443,
+                socks5_port=2086,
+                target_platform="win32",
+            )
+            plan = mgr.plan()
+            self.assertIn(proxy["portproxy_apply"], plan.post_apply_commands)
+            self.assertIn(proxy["portproxy_v6_apply"], plan.post_apply_commands)
+            self.assertIn(proxy["portproxy_rollback"], plan.rollback_commands)
+            self.assertIn(proxy["portproxy_v6_rollback"], plan.rollback_commands)
+
+        ca_win = build_ca_trust_commands(r"C:\ca.pem", platform_name="win32", scope="user")
+        self.assertIn("Skydiving Local Root CA", ca_win["rollback"])
+
+        with patch("skydiving.platform_ops.shutil.which", side_effect=lambda name: "/usr/sbin/update-ca-certificates" if name == "update-ca-certificates" else None):
+            ca_deb = build_ca_trust_commands("/tmp/ca.pem", platform_name="linux", scope="machine")
+            self.assertTrue(ca_deb["requires_admin"])
+            self.assertIn("update-ca-certificates", " ".join(ca_deb["apply"]))
+            self.assertIn("update-ca-certificates", " ".join(ca_deb["rollback"]))
+
+        with patch("skydiving.platform_ops.shutil.which", side_effect=lambda name: "/usr/bin/update-ca-trust" if name == "update-ca-trust" else None):
+            ca_rhel = build_ca_trust_commands("/tmp/ca.pem", platform_name="linux", scope="machine")
+            self.assertIn("update-ca-trust extract", " ".join(ca_rhel["apply"]))
+            self.assertIn("update-ca-trust extract", " ".join(ca_rhel["rollback"]))
+
+    def test_windows_and_linux_ca_trust_install_and_verify(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from skydiving.certs import install_ca_system_trust, verify_cert_system_trust
+
+        with tempfile.TemporaryDirectory() as td:
+            ca_p = Path(td) / "skydiving-ca.pem"
+            leaf_p = Path(td) / "chatgpt.com.pem"
+            ca_p.write_text("dummy-ca", encoding="utf-8")
+            leaf_p.write_text("dummy-leaf", encoding="utf-8")
+
+            # Windows verify: missing certutil
+            with patch("skydiving.certs.shutil.which", return_value=None):
+                res_missing = verify_cert_system_trust(ca_p, platform_name="win32")
+            self.assertFalse(res_missing["checked"])
+            self.assertIsNone(res_missing["trusted"])
+            self.assertEqual(res_missing["reason"], "certutil_missing")
+
+            # Windows install (user scope) + verify success
+            calls: list[list[str]] = []
+
+            def _win_ok(cmd: list[str], **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="CertUtil: -verify command completed successfully.\n", stderr="")
+
+            with patch("skydiving.certs.shutil.which", side_effect=lambda n: "certutil" if n == "certutil" else None), patch(
+                "skydiving.certs.subprocess.run", side_effect=_win_ok
+            ):
+                res_win = install_ca_system_trust(ca_p, scope="user", platform_name="win32")
+            self.assertEqual(res_win["status"], "trusted")
+            self.assertTrue(res_win["trusted"])
+            self.assertIn("-addstore", calls[0])
+            self.assertIn("-user", calls[0])
+            self.assertIn("-verify", calls[1])
+
+            # Windows install (machine scope) elevation failure -> actionable hint
+            def _win_denied(cmd: list[str], **kwargs):
+                return subprocess.CompletedProcess(cmd, 5, stdout="", stderr="Access is denied.")
+
+            with patch("skydiving.certs.shutil.which", return_value="certutil"), patch(
+                "skydiving.certs.subprocess.run", side_effect=_win_denied
+            ):
+                res_denied = install_ca_system_trust(ca_p, scope="machine", platform_name="win32")
+            self.assertEqual(res_denied["status"], "install_failed")
+            self.assertFalse(res_denied["trusted"])
+            self.assertIn("Administrator", res_denied["hint"])
+            self.assertIn("--scope user", res_denied["hint"])
+
+            # Linux verify: openssl verify with -verify_hostname
+            linux_calls: list[list[str]] = []
+
+            def _linux_verify(cmd: list[str], **kwargs):
+                linux_calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{leaf_p}: OK\n", stderr="")
+
+            with patch("skydiving.certs.shutil.which", side_effect=lambda n: "/usr/bin/openssl" if n == "openssl" else None), patch(
+                "skydiving.certs.subprocess.run", side_effect=_linux_verify
+            ):
+                res_lv = verify_cert_system_trust(leaf_p, host="chatgpt.com", platform_name="linux")
+            self.assertTrue(res_lv["checked"])
+            self.assertTrue(res_lv["trusted"])
+            self.assertIn("-verify_hostname", linux_calls[0])
+            self.assertIn("chatgpt.com", linux_calls[0])
+
+            # Linux install: missing tools -> checked=False, trusted=None
+            with patch("skydiving.certs.shutil.which", return_value=None):
+                res_lmiss = install_ca_system_trust(ca_p, platform_name="linux")
+            self.assertEqual(res_lmiss["status"], "ca_tool_missing")
+            self.assertFalse(res_lmiss["checked"])
+            self.assertIsNone(res_lmiss["trusted"])
+
+            # Linux install: permission error writing anchor -> install_failed with sudo hint
+            with patch("skydiving.certs.shutil.which", side_effect=lambda n: "/usr/sbin/update-ca-certificates" if n == "update-ca-certificates" else None), patch(
+                "skydiving.certs.shutil.copy2", side_effect=PermissionError("Permission denied")
+            ), patch("pathlib.Path.mkdir"):
+                res_lperm = install_ca_system_trust(ca_p, platform_name="linux")
+            self.assertEqual(res_lperm["status"], "install_failed")
+            self.assertFalse(res_lperm["trusted"])
+            self.assertIn("sudo", res_lperm["hint"])
+
+            # Linux install: full success path
+            with patch(
+                "skydiving.certs.shutil.which",
+                side_effect=lambda n: {"update-ca-certificates": "/usr/sbin/update-ca-certificates", "openssl": "/usr/bin/openssl"}.get(n),
+            ), patch("pathlib.Path.mkdir"), patch("skydiving.certs.shutil.copy2"), patch(
+                "skydiving.certs._chmod_public"
+            ), patch("skydiving.certs.subprocess.run", return_value=subprocess.CompletedProcess(["ok"], 0, stdout="OK\n", stderr="")):
+                res_lok = install_ca_system_trust(ca_p, platform_name="linux")
+            self.assertEqual(res_lok["status"], "trusted")
+            self.assertTrue(res_lok["trusted"])
+
+    def test_atomic_leaf_cert_preserves_existing_key_on_sign_failure_and_alpn(self) -> None:
+        import shutil
+        import socket
+        import ssl
+        import subprocess
+        import threading
+        from unittest.mock import patch
+        from skydiving.certs import create_ssl_context_for_host, ensure_host_leaf_cert, ensure_local_ca
+
+        if not shutil.which("openssl"):
+            self.skipTest("openssl required")
+
+        with tempfile.TemporaryDirectory() as td:
+            ca_p = Path(td) / "skydiving-ca.pem"
+            ensure_local_ca(ca_p, apply=True)
+            leaf_p = Path(td) / "chatgpt.com.pem"
+            leaf_key_p = Path(td) / "chatgpt.com-key.pem"
+            sentinel_key = "ORIGINAL-KEY-MUST-SURVIVE"
+            leaf_key_p.write_text(sentinel_key, encoding="utf-8")
+            leaf_p.write_text("INVALID-CERT-TRIGGERS-REGEN", encoding="utf-8")
+
+            real_run = subprocess.run
+
+            def _fail_x509(cmd: list[str], *args, **kwargs):
+                if len(cmd) >= 2 and cmd[1] == "x509" and "-req" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated sign failure")
+                return real_run(cmd, *args, **kwargs)
+
+            with patch("skydiving.certs.subprocess.run", side_effect=_fail_x509):
+                res = ensure_host_leaf_cert("chatgpt.com", ca_p, apply=True)
+            self.assertEqual(res["status"], "sign_failed")
+            self.assertEqual(leaf_key_p.read_text(encoding="utf-8"), sentinel_key)
+
+            # Now generate cleanly and verify create_ssl_context_for_host negotiates http/1.1 ALPN
+            srv_ctx = create_ssl_context_for_host("chatgpt.com", ca_p)
+            ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ls.bind(("127.0.0.1", 0))
+            ls.listen(1)
+            port = int(ls.getsockname()[1])
+            negotiated: list[str | None] = []
+
+            def _accept() -> None:
+                c, _ = ls.accept()
+                with srv_ctx.wrap_socket(c, server_side=True) as ts:
+                    negotiated.append(ts.selected_alpn_protocol())
+
+            t = threading.Thread(target=_accept, daemon=True)
+            t.start()
+            try:
+                cli_ctx = ssl.create_default_context(cafile=str(ca_p))
+                cli_ctx.set_alpn_protocols(["h2", "http/1.1"])
+                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw:
+                    with cli_ctx.wrap_socket(raw, server_hostname="chatgpt.com") as ts:
+                        self.assertEqual(ts.selected_alpn_protocol(), "http/1.1")
+            finally:
+                ls.close()
+                t.join(timeout=2.0)
+            self.assertEqual(negotiated, ["http/1.1"])
+
+    def test_doctor_and_e2e_check_verify_ca_trust_on_windows_and_linux(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from skydiving.doctor import run_skydive_e2e_check
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ca_p = root / "certs" / "skydiving-ca.pem"
+            ca_p.parent.mkdir(parents=True, exist_ok=True)
+            ca_p.write_text("dummy-ca", encoding="utf-8")
+            hosts = root / "hosts"
+            hosts.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+
+            cfg = SkydivingConfig()
+            cfg.routing.ca_cert_path = str(ca_p)
+            cfg.routing.hosts_file = str(hosts)
+            cfg.routing.state_dir = str(root / "state")
+            cfg.trace.dir = str(root / "traces")
+
+            # Windows doctor: certutil -verify passes -> ca_trusted is True (not None)
+            with patch("skydiving.certs.shutil.which", side_effect=lambda n: "certutil" if n == "certutil" else None), patch(
+                "skydiving.certs.subprocess.run",
+                return_value=subprocess.CompletedProcess(["certutil"], 0, stdout="CertUtil: -verify command completed successfully.\n", stderr=""),
+            ):
+                doc_win = run_doctor(cfg, platform_name="win32", env={})
+            self.assertIs(doc_win["environment"]["ca_trusted"], True)
+
+            # Linux e2e-check: openssl verify fails -> ca_trust status is 'fail' (not 'warn' skipped)
+            with patch("skydiving.certs.shutil.which", side_effect=lambda n: "/usr/bin/openssl" if n == "openssl" else None), patch(
+                "skydiving.certs.subprocess.run",
+                return_value=subprocess.CompletedProcess(["openssl"], 2, stdout="", stderr="error 18 at 0 depth lookup: self-signed certificate"),
+            ), patch("skydiving.doctor.resolve_real_ips", return_value=["104.18.32.47"]):
+                e2e_linux = run_skydive_e2e_check(cfg, platform_name="linux", env={}, allow_doh=False)
+            by_id = {c["id"]: c for c in e2e_linux["checks"]}
+            self.assertEqual(by_id["ca_trust"]["status"], "fail")
+            self.assertIn("sudo skydiving ca-trust --apply", by_id["ca_trust"]["hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

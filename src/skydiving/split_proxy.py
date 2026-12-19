@@ -14,10 +14,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .certs import create_ssl_context_for_host
-from .config import SkydivingConfig
+from .config import SkydivingConfig, slot_api_key_env
+from .providers import resolve_realtime_endpoint
+from .redaction import redact_text
 
 # Exact Skydive desktop paths intercepted locally on target_hosts (e.g. chatgpt.com).
 # Everything else on chatgpt.com (auth/login/chat/CDN) passes through transparently.
@@ -43,8 +45,30 @@ def is_intercepted_path(raw_path: str) -> bool:
     return path in INTERCEPTED_EXACT_PATHS
 
 
+def _decode_chunked_body(data: bytes) -> bytes:
+    out = bytearray()
+    pos = 0
+    while pos < len(data):
+        crlf = data.find(b"\r\n", pos)
+        if crlf == -1:
+            break
+        size_token = data[pos:crlf].split(b";", 1)[0].strip()
+        if not size_token:
+            break
+        try:
+            chunk_len = int(size_token, 16)
+        except ValueError:
+            break
+        pos = crlf + 2
+        if chunk_len == 0:
+            break
+        out.extend(data[pos : pos + chunk_len])
+        pos += chunk_len + 2
+    return bytes(out)
+
+
 def _read_http_request(conn: socket.socket) -> tuple[str, str, str, dict[str, str], bytes] | None:
-    """Read a single HTTP/1.x request from a TLS/TCP socket."""
+    """Read a single HTTP/1.x request from a TLS/TCP socket (supports Content-Length & chunked)."""
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
         chunk = conn.recv(65536)
@@ -63,6 +87,17 @@ def _read_http_request(conn: socket.socket) -> tuple[str, str, str, dict[str, st
         if ":" in ln:
             k, v = ln.split(":", 1)
             headers[k.strip().lower()] = v.strip()
+    te = headers.get("transfer-encoding", "").lower()
+    if "chunked" in te:
+        body_buf = bytearray(rest)
+        while b"\r\n0\r\n\r\n" not in body_buf and not body_buf.startswith(b"0\r\n\r\n"):
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            body_buf.extend(chunk)
+            if len(body_buf) > 20 * 1024 * 1024:
+                break
+        return method.upper(), target, version, headers, _decode_chunked_body(bytes(body_buf))
     content_length = 0
     if "content-length" in headers:
         try:
@@ -108,23 +143,30 @@ def handle_skydive_request(
     headers: dict[str, str],
     body: bytes,
     *,
+    env: Mapping[str, str] | None = None,
     realtime_opener: Callable[[str, bytes, dict[str, str]], tuple[int, str, bytes]] | None = None,
 ) -> tuple[int, str, bytes, str]:
     """Handle intercepted Skydive HTTP & WebRTC signaling routes."""
     split = urllib.parse.urlsplit(target)
     path = split.path
-    query_suffix = f"?{split.query}" if split.query else ""
+    primary_env = slot_api_key_env(config, config.dual_model.primary)
+    primary_prov = config.providers[config.dual_model.primary.provider]
 
     if path == "/healthz":
         rt_url = (config.realtime.upstream_url or "").strip()
+        rt_source, _, rt_val = config.realtime.active_key_info(primary_key_env=primary_env, env=env)
         return _json_response(200, "OK", {
             "ok": True,
             "service": "skydiving-split-tls",
             "protocol": "skydive-v1",
             "voice_mode": config.realtime.voice_mode,
             "realtime_upstream_configured": bool(rt_url),
+            "realtime_model": config.realtime.model,
+            "realtime_key_source": rt_source,
+            "realtime_key_configured": bool(rt_val),
             "primary_provider": config.dual_model.primary.provider,
             "primary_model": config.dual_model.primary.model,
+            "api_key_configured": primary_prov.has_api_key(env=env, override_env=config.dual_model.primary.api_key_env_override),
         })
 
     if path == "/robots.txt":
@@ -175,18 +217,35 @@ def handle_skydive_request(
                 }
             })
 
-        base = rt_url.rstrip("/")
-        if base.endswith("/realtime/sd") or base.endswith("/v1/connect"):
-            endpoint = f"{base}{query_suffix}"
-        else:
-            endpoint = f"{base}{path}{query_suffix}"
+        rt_scheme = urllib.parse.urlsplit(rt_url).scheme.lower()
+        if rt_scheme in ("ws", "wss") and realtime_opener is None:
+            return _json_response(501, "Not Implemented", {
+                "error": {
+                    "code": "realtime_websocket_upstream_configured",
+                    "type": "bridge_capability_error",
+                    "message": (
+                        f"Skydive sent an HTTP WebRTC signaling request ({path}), "
+                        f"but [realtime] upstream_url uses WebSocket ({rt_scheme}://). "
+                        "Switch to a WebRTC HTTPS preset (OpenAI Realtime WebRTC / Bailian) or place a WebRTC gateway in front of the WebSocket endpoint."
+                    ),
+                    "path": path,
+                    "voice_mode": config.realtime.voice_mode,
+                }
+            })
+
+        endpoint = resolve_realtime_endpoint(rt_url, path, split.query)
         fwd_headers = {"Content-Type": headers.get("content-type", "application/json")}
-        if "user-agent" in headers:
-            fwd_headers["User-Agent"] = headers["user-agent"]
-        primary_env = config.providers[config.dual_model.primary.provider].api_key_env
-        rt_token = config.realtime.resolve_api_key(primary_key_env=primary_env)
+        for hdr_key, out_name in (("user-agent", "User-Agent"), ("accept", "Accept"), ("openai-beta", "OpenAI-Beta")):
+            if hdr_key in headers:
+                fwd_headers[out_name] = headers[hdr_key]
+        rt_token = config.realtime.resolve_api_key(primary_key_env=primary_env, env=env)
         if rt_token:
-            fwd_headers["Authorization"] = f"Bearer {rt_token}"
+            ep_host = (urllib.parse.urlsplit(endpoint).hostname or "").lower()
+            if "generativelanguage.googleapis.com" in ep_host:
+                fwd_headers["x-goog-api-key"] = rt_token
+            else:
+                fwd_headers["Authorization"] = f"Bearer {rt_token}"
+        secrets = (rt_token,) if rt_token else ()
         try:
             if realtime_opener is not None:
                 st, ct, resp_body = realtime_opener(endpoint, body, fwd_headers)
@@ -199,13 +258,15 @@ def handle_skydive_request(
             return st, "OK" if 200 <= st < 300 else "Upstream Error", resp_body, ct
         except urllib.error.HTTPError as exc:
             err_body = exc.read() if exc.fp else str(exc).encode("utf-8")
-            return exc.code, str(exc.reason or "Upstream Error"), err_body, exc.headers.get("Content-Type", "application/json")
+            err_text = redact_text(err_body.decode("utf-8", errors="replace"), extra_secrets=secrets)
+            return exc.code, str(exc.reason or "Upstream Error"), err_text.encode("utf-8"), exc.headers.get("Content-Type", "application/json")
         except Exception as exc:
+            safe_exc = redact_text(str(exc), extra_secrets=secrets)
             return _json_response(502, "Bad Gateway", {
                 "error": {
                     "code": "realtime_upstream_unreachable",
                     "type": "upstream_error",
-                    "message": f"Realtime upstream unreachable at {endpoint}: {exc}",
+                    "message": f"Realtime upstream unreachable at {endpoint}: {safe_exc}",
                 }
             })
 
@@ -245,7 +306,11 @@ def forward_passthrough_https(
 
     ctx = ssl.create_default_context()
     raw_sock = socket.create_connection((connect_host, upstream_port), timeout=timeout)
-    tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+    try:
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+    except Exception:
+        raw_sock.close()
+        raise
     conn = http.client.HTTPConnection(host, upstream_port, timeout=timeout)
     conn.sock = tls_sock
     try:
@@ -277,6 +342,8 @@ class SplitTLSServer:
         ca_cert_path: Path | None = None,
         realtime_opener: Callable[[str, bytes, dict[str, str]], tuple[int, str, bytes]] | None = None,
         passthrough_fn: Callable[[str, str, str, dict[str, str], bytes], tuple[int, str, bytes, str]] | None = None,
+        reload_fn: Callable[[], None] | None = None,
+        env_loader: Callable[[], Mapping[str, str]] | None = None,
     ) -> None:
         self.config = config
         self.host = host
@@ -284,6 +351,8 @@ class SplitTLSServer:
         self.ca_cert_path = Path(ca_cert_path or config.routing.ca_cert_path).expanduser()
         self.realtime_opener = realtime_opener
         self.passthrough_fn = passthrough_fn
+        self.reload_fn = reload_fn
+        self.env_loader = env_loader
         self._ctx_cache: dict[str, ssl.SSLContext] = {}
         self._ctx_lock = threading.Lock()
         self._server: _ThreadedTCPServer | None = None
@@ -319,8 +388,12 @@ class SplitTLSServer:
                         method, target, _ver, headers, body = req
                         req_host = headers.get("host", default_host).split(":", 1)[0].strip().lower()
                         if is_intercepted_path(target):
+                            if bridge.reload_fn is not None:
+                                bridge.reload_fn()
+                            live_env = bridge.env_loader() if bridge.env_loader is not None else None
                             st, reason, resp_body, ct = handle_skydive_request(
                                 bridge.config, method, target, headers, body,
+                                env=live_env,
                                 realtime_opener=bridge.realtime_opener,
                             )
                         elif bridge.passthrough_fn is not None:

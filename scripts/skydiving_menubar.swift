@@ -2,8 +2,9 @@ import AppKit
 import Foundation
 
 private let kProviders: [(name: String, baseURL: String, keyEnv: String)] = [
-    ("custom", "https://api.example.com/v1", "CUSTOM_API_KEY"),
+    ("custom", "https://api.example.com/v1", "SKYDIVING_API_KEY"),
     ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    ("anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
     ("gemini", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
     ("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
     ("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY"),
@@ -439,7 +440,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         cmbVoiceModel.stringValue = pModel
         let isCustom = (pKey == "custom")
         txtRealtimeHost.isEnabled = !isCustom
-        cmbVoiceModel.isEnabled = !isCustom
+        cmbVoiceModel.isEnabled = true
         txtRealtimeURL.isEditable = isCustom
         let rtEnv = (st["realtime_api_key_env"] as? String) ?? "SKYDIVING_REALTIME_API_KEY"
         let rtSet = (st["realtime_api_key_set"] as? Bool) ?? false
@@ -495,7 +496,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         let key = selectedVoicePresetKey()
         let isCustom = (key == "custom")
         txtRealtimeHost.isEnabled = !isCustom
-        cmbVoiceModel.isEnabled = !isCustom
+        cmbVoiceModel.isEnabled = true
         txtRealtimeURL.isEditable = isCustom
         if !isCustom && cmbVoiceModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             cmbVoiceModel.stringValue = "qwen3.8-omni-flash-realtime"

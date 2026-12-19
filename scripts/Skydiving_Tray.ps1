@@ -1,4 +1,4 @@
-Add-Type -AssemblyName System.Windows.Forms
+﻿Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $ErrorActionPreference = "Stop"
@@ -16,6 +16,7 @@ $EnvPath = Join-Path $DataDir ".env"
 $Providers = @(
     @{ name = "custom"; base_url = "https://api.example.com/v1" },
     @{ name = "openai"; base_url = "https://api.openai.com/v1" },
+    @{ name = "anthropic"; base_url = "https://api.anthropic.com/v1" },
     @{ name = "gemini"; base_url = "https://generativelanguage.googleapis.com/v1beta" },
     @{ name = "deepseek"; base_url = "https://api.deepseek.com/v1" },
     @{ name = "qwen"; base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1" },
@@ -207,7 +208,7 @@ function Show-SettingsDialog {
     $updateRtPreview = {
         $idx = $cmbVoicePreset.SelectedIndex
         if ($idx -eq 0) {
-            $txtRtHost.Enabled = $false; $cmbVoiceModel.Enabled = $false; $txtRtUrl.ReadOnly = $false
+            $txtRtHost.Enabled = $false; $cmbVoiceModel.Enabled = $true; $txtRtUrl.ReadOnly = $false
             return
         }
         $txtRtHost.Enabled = $true; $cmbVoiceModel.Enabled = $true; $txtRtUrl.ReadOnly = $true

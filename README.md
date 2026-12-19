@@ -12,7 +12,10 @@
   export PYTHONPATH=src
   python3 -m skydiving ui
   ```
-  自动启动本地 `127.0.0.1` 服务并打开浏览器 `http://127.0.0.1:8765/ui`，可直接切换提供商、编辑 `base_url` / 主副模型、以密码框写入 API Key（仅存入本地 `.env`，POSIX 权限 `0600`，永不回显明文），并一键运行诊断或回滚 `hosts`。
+  自动启动本地 `127.0.0.1` 服务并打开浏览器 `http://127.0.0.1:8765/ui`，提供 3 个清晰分页：
+  1. **文本模型**：切换服务商（OpenAI 兼容 / Anthropic / Gemini / DeepSeek / 通义千问 / Kimi / Ollama）、自动规范化 `Base URL`（自动补 `/v1` 或去重 `/chat/completions`）、以密码框写入本地 `.env`（POSIX 权限 `0600`，绝不回显明文、且阻止脱敏星号覆盖真密钥）、**在线拉取模型列表 + 可搜索下拉 + 手填自定义模型 ID**、可选双模型分工、**保存即热生效**与**一键测试文本模型**。
+  2. **语音模型（Realtime / WebRTC / Live）**：小白 3 步引导 + 6 种预设（`OpenAI Realtime`、`OpenAI 兼容中转`、`Gemini Live`、`阿里云百炼 · 北京`、`阿里云百炼 · 新加坡`、`自定义端点`）、支持「复用主服务商密钥」或「独立配置语音密钥」、支持预设/在线拉取/手填语音模型、实时生成端点预览（保留 `?model=...` 不再误拼 `/realtime/sd`），以及与文本测试完全独立的**一键测试语音连接**（支持 HTTP WebRTC 探测与 RFC 6455 WebSocket 握手测试）。
+  3. **状态与运维**：查看运行指标、配置文件与 `.env` 路径、运行环境体检、回滚 `hosts`、检查/一键更新。
 - **Windows 系统托盘图标**：双击 `scripts\Start_Tray.cmd`（基于内置 PowerShell `NotifyIcon`，无需安装依赖）。
 - **macOS 菜单栏图标**：双击 `scripts/Skydiving_Tray.command`（自动用系统自带 `swiftc` 编译 `scripts/skydiving_menubar.swift`；无 `swiftc` 时自动回退到浏览器控制面板）。
 
@@ -44,7 +47,8 @@
 | --- | --- | --- | --- | --- |
 | `custom` | `openai_compatible` | `https://api.example.com/v1` | `SKYDIVING_API_KEY` | 默认占位模板，用于接入任意 OpenAI 兼容网关 |
 | `openai` | `openai_compatible` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | OpenAI / Chat Completions 兼容接口 |
-| `gemini` | `gemini_interactions` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` | Gemini Interactions API |
+| `anthropic` | `anthropic` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` | Anthropic Messages API（`x-api-key`） |
+| `gemini` | `gemini_interactions` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` | Gemini Interactions / GenerateContent API |
 | `deepseek` | `openai_compatible` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | DeepSeek API |
 | `qwen` | `openai_compatible` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` | 通义千问 DashScope 兼容接口 |
 | `kimi` | `openai_compatible` | `https://api.moonshot.cn/v1` | `MOONSHOT_API_KEY` | Moonshot Kimi API |
@@ -94,12 +98,30 @@ export SKYDIVING_SECONDARY_PROVIDER=ollama
 export SKYDIVING_SECONDARY_MODEL=your-local-model
 ```
 
+## 语音 / Realtime 模型配置指南
+
+打开 `http://127.0.0.1:8765/ui` → 切到「语音模型」分页，按 3 步完成：
+
+1. **选择语音服务预设**：
+   - **OpenAI Realtime**：支持 `WebRTC (https://api.openai.com/v1/realtime?model=...)` 与 `WebSocket (wss://api.openai.com/v1/realtime?model=...)`；Skydive 桌面端推荐 WebRTC。
+   - **OpenAI 兼容中转**：填写中转站地址（如 `https://relay.example.com/v1`），自动生成 `/v1/realtime?model=...`。
+   - **Gemini Live**：使用 WebSocket `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`（通过 `x-goog-api-key` 请求头鉴权，绝不把密钥拼进 URL）。
+   - **阿里云百炼（北京 / 新加坡）**：只需填写业务空间 ID（如 `llm-xxx`）或完整 `*.maas.aliyuncs.com` 域名，自动生成 `/api/v1/webrtc/realtime?model=...`。
+   - **自定义端点**：直接粘贴任意 `https://` / `http://` / `wss://` / `ws://` 地址，语音模型仍可自由选择或手填。
+2. **选择密钥来源**：可明确选择「复用主服务商密钥」或「独立配置语音密钥」（写入本地 `.env` 的 `SKYDIVING_REALTIME_API_KEY`，避免覆盖文本主密钥）。
+3. **点击「保存语音设置」与「测试语音连接」**：
+   - HTTP WebRTC 端点返回 `2xx` 判定连通成功；返回 `400` 且提示缺少真实 SDP 判定「端点可达且鉴权已通过」；
+   - WebSocket 端点会真实发起 RFC 6455 Upgrade 握手（`101 Switching Protocols` 判定连通成功）；
+   - `401/403`（密钥或权限）、`404`（路径不存在或中转不支持语音）、`405`（协议不匹配）、TLS/DNS/超时均给出明确中文原因。
+
 ## HTTP 接口
 
-- `GET /healthz` — 存活探针与当前模型摘要
+- `GET /healthz` — 存活探针与当前模型/语音摘要
 - `GET /readyz` — 就绪探针与配置告警
-- `GET /skydiving/v1/config` — 脱敏后的生效配置
+- `GET /skydiving/v1/config` — 脱敏后的生效配置（实时热重载）
 - `GET /skydiving/v1/diagnostics` — 同 `skydiving doctor`
+- `GET /skydiving/v1/models`、`GET /v1/models` — 当前生效模型列表
+- `POST /skydiving/v1/chat/completions`、`POST /v1/chat/completions` — OpenAI 兼容实时文本转发（支持流式 SSE）
 - `GET /skydiving/v1/trajectories` — 已记录的会话轨迹索引
 - `POST /skydiving/v1/route-task` — 模型路由决策 API
 

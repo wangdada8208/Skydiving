@@ -51,7 +51,18 @@ dir = "./logs/traces"
 max_sessions = 50
 redact_secrets = true
 
-# Provider registry (plug in any OpenAI-compatible, Gemini, or local Ollama endpoint)
+# Optional Realtime / Voice model routing (OpenAI Realtime, compatible relay, Gemini Live, Bailian, or custom)
+[realtime]
+voice_mode = "auto"                 # auto | webrtc_upstream | off
+preset = "custom"                   # openai_realtime | openai_compat | gemini_live | bailian_cn | bailian_intl | custom
+transport = "auto"                  # auto | webrtc | websocket | http
+host = ""
+model = ""
+upstream_url = ""
+key_source = "auto"                 # auto | primary | custom
+api_key_env = "SKYDIVING_REALTIME_API_KEY"
+
+# Provider registry (plug in any OpenAI-compatible, Anthropic, Gemini, or local Ollama endpoint)
 [providers.custom]
 kind = "openai_compatible"
 base_url = "https://api.example.com/v1"
@@ -62,6 +73,12 @@ default_model = "your-primary-model"
 kind = "openai_compatible"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
+default_model = ""
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
 default_model = ""
 
 [providers.gemini]

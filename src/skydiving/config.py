@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import ast
+import os
+import re
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # Python 3.9 / 3.10 fallback (macOS system python3)
@@ -12,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, parse_qs, urlparse, urlsplit
 
 ALL_THINKING_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
 MODEL_THINKING_RULES: dict[str, tuple[str, ...]] = {
@@ -34,6 +35,7 @@ DEFAULT_MAX_OUTPUT_TOKENS = 16_384
 _PROVIDER_SPECS: tuple[tuple[str, str, str, str, str, bool], ...] = (
     ("custom", "openai_compatible", "https://api.example.com/v1", "SKYDIVING_API_KEY", DEFAULT_PRIMARY_MODEL, False),
     ("openai", "openai_compatible", "https://api.openai.com/v1", "OPENAI_API_KEY", "", False),
+    ("anthropic", "anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "", False),
     ("gemini", "gemini_interactions", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY", "", True),
     ("deepseek", "openai_compatible", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "", False),
     ("qwen", "openai_compatible", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "", False),
@@ -41,14 +43,58 @@ _PROVIDER_SPECS: tuple[tuple[str, str, str, str, str, bool], ...] = (
     ("ollama", "ollama", "http://127.0.0.1:11434", "", "", False),
 )
 
+SUPPORTED_PROVIDER_KINDS: tuple[str, ...] = ("gemini_interactions", "openai_compatible", "anthropic", "ollama")
+SUPPORTED_VOICE_MODES: tuple[str, ...] = ("off", "auto", "webrtc_upstream")
+SUPPORTED_REALTIME_TRANSPORTS: tuple[str, ...] = ("auto", "webrtc", "websocket", "http")
+SUPPORTED_REALTIME_KEY_SOURCES: tuple[str, ...] = ("auto", "primary", "custom")
+
+_PLACEHOLDER_SECRET_RE = re.compile(
+    r"^(?:your_[a-z0-9_]+_here|your-[a-z0-9-]+|<[^>]+>|replace[-_]?me|changeme|placeholder|sk-your-[a-z0-9_-]*)$",
+    re.IGNORECASE,
+)
+_MASKED_SECRET_RE = re.compile(r"(?:\*{3,}|•{3,}|\.{3,}\*{2,}|^\[REDACTED\]$)", re.IGNORECASE)
+
 
 class ConfigError(ValueError):
     """Raised when configuration loading or validation fails."""
 
 
+def is_placeholder_secret(value: str) -> bool:
+    """Return True if value looks like an unfilled .env.example placeholder."""
+    val = (value or "").strip()
+    if not val:
+        return True
+    return _PLACEHOLDER_SECRET_RE.match(val) is not None
+
+
+def is_masked_secret(value: str) -> bool:
+    """Return True if value is empty, masked (e.g. ****1234 / sk-...****), or redacted."""
+    val = (value or "").strip()
+    if not val:
+        return True
+    if _MASKED_SECRET_RE.search(val) is not None:
+        return True
+    return is_placeholder_secret(val)
+
+
+def clean_secret_input(value: str) -> str:
+    """Strip whitespace, matching outer quotes, and accidental leading 'Bearer '."""
+    val = (value or "").strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1].strip()
+    if val.lower().startswith("bearer ") and " " not in val[7:].strip():
+        val = val[7:].strip()
+    return val
+
+
 def _valid_http_url(url: str) -> bool:
     p = urlparse(url)
     return p.scheme in ("http", "https") and bool(p.netloc)
+
+
+def _valid_realtime_url(url: str) -> bool:
+    p = urlparse(url)
+    return p.scheme in ("http", "https", "ws", "wss") and bool(p.netloc)
 
 
 @dataclass(slots=True)
@@ -60,11 +106,18 @@ class ProviderConfig:
     default_model: str = ""
     supports_thought_signatures: bool = False
 
-    def resolve_api_key(self, env: dict[str, str] | None = None) -> str:
-        return (os.environ if env is None else env).get(self.api_key_env, "").strip() if self.api_key_env else ""
+    def resolve_api_key(self, env: Mapping[str, str] | None = None, *, override_env: str = "") -> str:
+        key_env = (override_env or self.api_key_env).strip()
+        if not key_env:
+            return ""
+        raw = (os.environ if env is None else env).get(key_env, "").strip()
+        if not raw or is_placeholder_secret(raw):
+            return ""
+        return raw
 
-    def has_api_key(self, env: dict[str, str] | None = None) -> bool:
-        return True if not self.api_key_env else bool(self.resolve_api_key(env))
+    def has_api_key(self, env: Mapping[str, str] | None = None, *, override_env: str = "") -> bool:
+        key_env = (override_env or self.api_key_env).strip()
+        return True if not key_env else bool(self.resolve_api_key(env, override_env=override_env))
 
 
 @dataclass(slots=True)
@@ -127,52 +180,221 @@ REALTIME_VOICE_MODEL_PRESETS = (
     "qwen-omni-turbo-realtime",
 )
 
+REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "openai_realtime",
+        "label": "OpenAI Realtime",
+        "subtitle": "官方实时语音（WebRTC / WebSocket）",
+        "default_transport": "webrtc",
+        "transports": ["webrtc", "websocket"],
+        "host_label": "API Host（默认官方）",
+        "host_placeholder": "api.openai.com",
+        "default_host": "api.openai.com",
+        "models": ["gpt-realtime", "gpt-4o-realtime-preview", "gpt-4o-mini-realtime-preview"],
+        "models_fetch_kind": "openai_compatible",
+        "models_fetch_base": "https://api.openai.com/v1",
+        "skydive_compat": "WebRTC 模式可直接承接 Skydive /realtime/sd 信令；WebSocket 模式适合直连测试或 WS 客户端。",
+        "steps": [
+            "选择传输协议：Skydive 桌面端推荐 WebRTC，兼容客户端可选 WebSocket。",
+            "密钥可复用主服务商 OPENAI_API_KEY，或切换到独立语音密钥。",
+            "点击「拉取语音模型」或选择常用模型，然后点「测试语音连接」。",
+        ],
+    },
+    {
+        "id": "openai_compat",
+        "label": "OpenAI 兼容中转",
+        "subtitle": "任意兼容 /v1/realtime 的中转网关",
+        "default_transport": "webrtc",
+        "transports": ["webrtc", "websocket"],
+        "host_label": "中转站地址（Base URL）",
+        "host_placeholder": "https://relay.example.com/v1",
+        "default_host": "",
+        "models": ["gpt-realtime", "gpt-4o-realtime-preview", "qwen3.8-omni-flash-realtime"],
+        "models_fetch_kind": "openai_compatible",
+        "models_fetch_base": "",
+        "skydive_compat": "会自动补全 /v1/realtime?model=...，不会破坏已有的 query 参数。",
+        "steps": [
+            "填写中转站地址（如 https://你的中转域名/v1 或 wss://.../v1/realtime）。",
+            "如中转站和主文本模型同一家，直接选择「复用主服务商密钥」。",
+            "点击「拉取语音模型」或手填模型 ID，再点「测试语音连接」确认中转是否真的支持 Realtime。",
+        ],
+    },
+    {
+        "id": "gemini_live",
+        "label": "Gemini Live",
+        "subtitle": "Google 实时双工语音（WebSocket）",
+        "default_transport": "websocket",
+        "transports": ["websocket"],
+        "host_label": "API Host（默认官方）",
+        "host_placeholder": "generativelanguage.googleapis.com",
+        "default_host": "generativelanguage.googleapis.com",
+        "models": ["gemini-2.5-flash-native-audio-preview-09-2025", "gemini-2.0-flash-live-001"],
+        "models_fetch_kind": "gemini_interactions",
+        "models_fetch_base": "https://generativelanguage.googleapis.com/v1beta",
+        "skydive_compat": "Gemini Live 使用 WebSocket 协议（x-goog-api-key 鉴权，密钥绝不拼进 URL）。Skydive 原生 HTTP WebRTC 需配合 WebRTC 网关转发。",
+        "steps": [
+            "保持默认官方 Host（或填写你的 Gemini 代理域名）。",
+            "主服务商为 Gemini 时可直接复用 GEMINI_API_KEY，否则填写独立语音密钥。",
+            "点击「拉取语音模型」会自动标出支持实时语音的 Live 模型，再点「测试语音连接」。",
+        ],
+    },
+    {
+        "id": "bailian_cn",
+        "label": "阿里云百炼 · 北京",
+        "subtitle": "Qwen Omni WebRTC 实时语音（国内）",
+        "default_transport": "webrtc",
+        "transports": ["webrtc"],
+        "host_label": "业务空间 ID 或域名",
+        "host_placeholder": "llm-xxx 或 llm-xxx.cn-beijing.maas.aliyuncs.com",
+        "default_host": "",
+        "models": list(REALTIME_VOICE_MODEL_PRESETS),
+        "models_fetch_kind": "openai_compatible",
+        "models_fetch_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "skydive_compat": "直接兼容 WebRTC 信令，Skydiving 会保留 ?model=... 不再误拼 /realtime/sd。",
+        "steps": [
+            "在阿里云百炼控制台（北京地域）复制业务空间 ID（形如 llm-xxx）或完整接入域名。",
+            "选择或输入 Qwen Omni Realtime 模型，并填写百炼 API Key（可独立填写以免影响主模型）。",
+            "点击「保存语音设置」与「测试语音连接」验证鉴权与端点可达性。",
+        ],
+    },
+    {
+        "id": "bailian_intl",
+        "label": "阿里云百炼 · 新加坡",
+        "subtitle": "Qwen Omni WebRTC 实时语音（国际）",
+        "default_transport": "webrtc",
+        "transports": ["webrtc"],
+        "host_label": "业务空间 ID 或域名",
+        "host_placeholder": "llm-xxx 或 llm-xxx.ap-southeast-1.maas.aliyuncs.com",
+        "default_host": "",
+        "models": list(REALTIME_VOICE_MODEL_PRESETS),
+        "models_fetch_kind": "openai_compatible",
+        "models_fetch_base": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "skydive_compat": "直接兼容 WebRTC 信令，Skydiving 会保留 ?model=... 不再误拼 /realtime/sd。",
+        "steps": [
+            "在阿里云百炼国际站（新加坡地域）复制业务空间 ID（形如 llm-xxx）或完整接入域名。",
+            "选择或输入 Qwen Omni Realtime 模型，填写国际站 API Key。",
+            "点击「保存语音设置」与「测试语音连接」。",
+        ],
+    },
+    {
+        "id": "custom",
+        "label": "自定义端点",
+        "subtitle": "直填 WebRTC HTTPS 或 WebSocket WSS",
+        "default_transport": "auto",
+        "transports": ["auto", "webrtc", "websocket", "http"],
+        "host_label": "",
+        "host_placeholder": "",
+        "default_host": "",
+        "models": ["gpt-realtime", "qwen3.8-omni-flash-realtime"],
+        "models_fetch_kind": "openai_compatible",
+        "models_fetch_base": "",
+        "skydive_compat": "支持任意 https://、http://、wss://、ws:// 端点；如果填的是根域名，转发时会自动补 /realtime/sd。",
+        "steps": [
+            "在下方「实时语音端点 URL」中粘贴完整的 https:// 或 wss:// 地址。",
+            "按需选填或选择语音模型 ID（不再禁用输入框）。",
+            "选择复用主密钥或填入独立语音密钥，点击「测试语音连接」。",
+        ],
+    },
+)
+
+
+def _strip_host_only(raw: str) -> str:
+    val = (raw or "").strip()
+    for prefix in ("https://", "http://", "wss://", "ws://"):
+        if val.lower().startswith(prefix):
+            val = val[len(prefix):]
+    return val.split("/", 1)[0].split("?", 1)[0].strip().rstrip(".")
+
 
 def build_realtime_url(
     preset: str,
     host_or_workspace: str,
     model: str,
     custom_url: str = "",
+    transport: str = "",
 ) -> str:
-    """Build a WebRTC realtime upstream URL from preset + workspace/host + model."""
-    from urllib.parse import quote
-
+    """Build a Realtime upstream URL from preset + host/workspace/base_url + model."""
     p = (preset or "custom").strip().lower()
+    tr = (transport or "").strip().lower()
+    m = (model or "").strip()
     if p == "custom":
         return (custom_url or "").strip()
+
     region = {"bailian_cn": "cn-beijing", "bailian_intl": "ap-southeast-1"}.get(p)
-    if not region:
-        return (custom_url or "").strip()
-    raw = (host_or_workspace or "").strip()
-    for prefix in ("https://", "http://", "wss://", "ws://"):
-        if raw.lower().startswith(prefix):
-            raw = raw[len(prefix):]
-    raw = raw.split("/", 1)[0].split("?", 1)[0].strip().rstrip(".")
-    if not raw:
-        return ""
-    host = raw if ".maas.aliyuncs.com" in raw.lower() else f"{raw}.{region}.maas.aliyuncs.com"
-    m = (model or "").strip()
-    if m:
-        return f"https://{host}/api/v1/webrtc/realtime?model={quote(m, safe='-_.')}"
-    return f"https://{host}/api/v1/webrtc/realtime"
+    if region:
+        raw = _strip_host_only(host_or_workspace)
+        if not raw:
+            return ""
+        host = raw if ".maas.aliyuncs.com" in raw.lower() else f"{raw}.{region}.maas.aliyuncs.com"
+        if m:
+            return f"https://{host}/api/v1/webrtc/realtime?model={quote(m, safe='-_.')}"
+        return f"https://{host}/api/v1/webrtc/realtime"
+
+    if p == "openai_realtime":
+        host = _strip_host_only(host_or_workspace) or "api.openai.com"
+        scheme = "wss" if tr == "websocket" else "https"
+        if m:
+            return f"{scheme}://{host}/v1/realtime?model={quote(m, safe='-_.')}"
+        return f"{scheme}://{host}/v1/realtime"
+
+    if p == "gemini_live":
+        host = _strip_host_only(host_or_workspace) or "generativelanguage.googleapis.com"
+        return f"wss://{host}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+    if p == "openai_compat":
+        raw = (host_or_workspace or "").strip().rstrip("/")
+        if not raw:
+            return ""
+        if "://" not in raw:
+            raw = ("wss://" if tr == "websocket" else "https://") + raw
+        sp = urlsplit(raw)
+        if not sp.netloc:
+            return ""
+        orig_scheme = sp.scheme.lower()
+        if tr == "websocket":
+            scheme = "ws" if orig_scheme in ("http", "ws") else "wss"
+        elif tr in ("webrtc", "http"):
+            scheme = "http" if orig_scheme in ("http", "ws") else "https"
+        else:
+            scheme = orig_scheme
+        path = sp.path.rstrip("/")
+        for suffix in ("/chat/completions", "/completions", "/responses", "/models", "/realtime/sd", "/realtime"):
+            if path.lower().endswith(suffix):
+                path = path[:-len(suffix)].rstrip("/")
+                break
+        if not path:
+            path = "/v1"
+        base_url = f"{scheme}://{sp.netloc}{path}/realtime"
+        if m:
+            return f"{base_url}?model={quote(m, safe='-_.')}"
+        return base_url
+
+    return (custom_url or "").strip()
 
 
 def parse_realtime_url(upstream_url: str) -> dict[str, str]:
-    """Reverse-parse an existing Bailian WebRTC realtime URL into preset/host/model."""
-    from urllib.parse import parse_qs, urlsplit
-
+    """Reverse-parse a Realtime upstream URL into preset/host/model (3-key contract)."""
     raw = (upstream_url or "").strip()
     if not raw:
         return {"preset": "custom", "host": "", "model": ""}
     sp = urlsplit(raw)
     host = (sp.hostname or "").strip().lower()
+    netloc = sp.netloc.strip() if sp.port else host
+    path = sp.path.rstrip("/")
     qs = parse_qs(sp.query)
     model = (qs.get("model", [""])[0] or "").strip()
-    if sp.path.rstrip("/") == "/api/v1/webrtc/realtime":
+    if path == "/api/v1/webrtc/realtime":
         if host.endswith(".cn-beijing.maas.aliyuncs.com"):
             return {"preset": "bailian_cn", "host": host, "model": model}
         if host.endswith(".ap-southeast-1.maas.aliyuncs.com"):
             return {"preset": "bailian_intl", "host": host, "model": model}
+    if host == "api.openai.com" and path in ("/v1/realtime", "/v1/realtime/calls"):
+        return {"preset": "openai_realtime", "host": host, "model": model}
+    if "generativelanguage.googleapis.com" in host and "BidiGenerateContent" in path:
+        return {"preset": "gemini_live", "host": host, "model": model}
+    if path.endswith("/v1/realtime") and netloc:
+        prefix_path = path[:-len("/realtime")]
+        return {"preset": "openai_compat", "host": f"{sp.scheme}://{netloc}{prefix_path}", "model": model}
     return {"preset": "custom", "host": "", "model": model}
 
 
@@ -182,19 +404,63 @@ class RealtimeConfig:
     voice_mode: str = "auto"  # off | auto | webrtc_upstream
     api_key_env: str = "SKYDIVING_REALTIME_API_KEY"
     model: str = ""
+    preset: str = ""  # "" (legacy auto-detect) | openai_realtime | openai_compat | gemini_live | bailian_cn | bailian_intl | custom
+    transport: str = "auto"  # auto | webrtc | websocket | http
+    key_source: str = "auto"  # auto | primary | custom
+    host: str = ""
+
+    def active_key_info(self, primary_key_env: str = "", env: Mapping[str, str] | None = None) -> tuple[str, str, str]:
+        """Return (source_kind, env_var_name, resolved_value) respecting key_source."""
+        source = os.environ if env is None else env
+        ks = (self.key_source or "auto").strip().lower()
+        rt_env = (self.api_key_env or "SKYDIVING_REALTIME_API_KEY").strip()
+        p_env = (primary_key_env or "").strip()
+
+        def _val(name: str) -> str:
+            if not name:
+                return ""
+            v = source.get(name, "").strip()
+            return "" if is_placeholder_secret(v) else v
+
+        if ks == "primary":
+            return ("primary", p_env, _val(p_env)) if p_env else ("none", "", "")
+        if ks == "custom":
+            return ("custom", rt_env, _val(rt_env)) if rt_env else ("none", "", "")
+        # Legacy 'auto': check dedicated realtime key first, then fall back to primary key
+        rt_val = _val(rt_env)
+        if rt_val:
+            return "custom", rt_env, rt_val
+        p_val = _val(p_env)
+        if p_val:
+            return "primary", p_env, p_val
+        if p_env:
+            return "primary", p_env, ""
+        return "custom", rt_env, ""
 
     def resolve_api_key(self, primary_key_env: str = "", env: Mapping[str, str] | None = None) -> str:
-        source = os.environ if env is None else env
-        if self.api_key_env:
-            val = source.get(self.api_key_env, "").strip()
-            if val:
-                return val
-        if primary_key_env:
-            return source.get(primary_key_env, "").strip()
-        return ""
+        _, _, val = self.active_key_info(primary_key_env=primary_key_env, env=env)
+        return val
 
     def has_api_key(self, primary_key_env: str = "", env: Mapping[str, str] | None = None) -> bool:
         return bool(self.resolve_api_key(primary_key_env=primary_key_env, env=env))
+
+
+def slot_api_key_env(cfg: "SkydivingConfig", slot: ModelSlotConfig) -> str:
+    """Return effective API key env var name for a model slot (honors override)."""
+    override = (slot.api_key_env_override or "").strip()
+    if override:
+        return override
+    prov = cfg.providers.get(slot.provider)
+    return prov.api_key_env if prov is not None else ""
+
+
+def slot_base_url(cfg: "SkydivingConfig", slot: ModelSlotConfig) -> str:
+    """Return effective base URL for a model slot (honors override)."""
+    override = (slot.base_url_override or "").strip()
+    if override:
+        return override
+    prov = cfg.providers.get(slot.provider)
+    return prov.base_url if prov is not None else ""
 
 
 def default_providers() -> dict[str, ProviderConfig]:
@@ -220,7 +486,7 @@ class SkydivingConfig:
         if not self.providers:
             raise ConfigError("providers registry cannot be empty")
         for pname, pcfg in self.providers.items():
-            if pcfg.kind not in ("gemini_interactions", "openai_compatible", "ollama"):
+            if pcfg.kind not in SUPPORTED_PROVIDER_KINDS:
                 raise ConfigError(f"provider '{pname}' has unsupported kind '{pcfg.kind}'")
             if not _valid_http_url(pcfg.base_url):
                 raise ConfigError(f"provider '{pname}' has invalid base_url: {pcfg.base_url}")
@@ -231,6 +497,15 @@ class SkydivingConfig:
         slots = (self.dual_model.primary, self.dual_model.secondary) if self.dual_model.enabled else (self.dual_model.primary,)
         for slot in slots:
             self._validate_slot(slot, warnings)
+        if self.realtime.voice_mode not in SUPPORTED_VOICE_MODES:
+            raise ConfigError(f"realtime.voice_mode '{self.realtime.voice_mode}' must be one of {SUPPORTED_VOICE_MODES}")
+        if self.realtime.transport not in SUPPORTED_REALTIME_TRANSPORTS:
+            raise ConfigError(f"realtime.transport '{self.realtime.transport}' must be one of {SUPPORTED_REALTIME_TRANSPORTS}")
+        if self.realtime.key_source not in SUPPORTED_REALTIME_KEY_SOURCES:
+            raise ConfigError(f"realtime.key_source '{self.realtime.key_source}' must be one of {SUPPORTED_REALTIME_KEY_SOURCES}")
+        rt_url = (self.realtime.upstream_url or "").strip()
+        if rt_url and not _valid_realtime_url(rt_url):
+            raise ConfigError(f"realtime.upstream_url must be a valid http(s)/ws(s) URL: {rt_url}")
         if self.trace.max_sessions < 1:
             raise ConfigError("trace.max_sessions must be >= 1")
         return warnings
@@ -258,12 +533,14 @@ class SkydivingConfig:
         elif allowed:
             warnings.append(f"dual_model.{slot.role}.thinking_level unset; API server default will apply for {slot.model}")
 
-    def to_public_dict(self) -> dict[str, Any]:
+    def to_public_dict(self, env: Mapping[str, str] | None = None) -> dict[str, Any]:
         slot_d = lambda s: {
             "role": s.role, "provider": s.provider, "model": s.model, "thinking_level": s.thinking_level,
             "max_output_tokens": s.max_output_tokens, "timeout_seconds": s.timeout_seconds,
             "base_url_override": s.base_url_override, "api_key_env_override": s.api_key_env_override,
         }
+        primary_env = slot_api_key_env(self, self.dual_model.primary)
+        rt_source, rt_active_env, rt_active_val = self.realtime.active_key_info(primary_key_env=primary_env, env=env)
         return {
             "server": {**self.server.__dict__, "target_hosts": list(self.server.target_hosts)} if hasattr(self.server, "__dict__") else {
                 "host": self.server.host, "port": self.server.port, "split_tls_port": self.server.split_tls_port,
@@ -291,11 +568,18 @@ class SkydivingConfig:
                 "voice_mode": self.realtime.voice_mode,
                 "api_key_env": self.realtime.api_key_env,
                 "model": self.realtime.model,
+                "preset": self.realtime.preset,
+                "transport": self.realtime.transport,
+                "key_source": self.realtime.key_source,
+                "host": self.realtime.host,
+                "active_key_source": rt_source,
+                "active_key_env": rt_active_env,
+                "api_key_configured": bool(rt_active_val),
             },
             "providers": {
                 n: {
                     "kind": p.kind, "base_url": p.base_url, "api_key_env": p.api_key_env,
-                    "api_key_configured": p.has_api_key(), "default_model": p.default_model,
+                    "api_key_configured": p.has_api_key(env=env), "default_model": p.default_model,
                     "supports_thought_signatures": p.supports_thought_signatures,
                 }
                 for n, p in self.providers.items()
@@ -312,12 +596,36 @@ def read_env_file(path: Path) -> dict[str, str]:
         s = line.strip()
         if not s or s.startswith("#") or "=" not in s:
             continue
+        if s.startswith("export "):
+            s = s[7:].strip()
         k, v = s.split("=", 1)
         key = k.strip()
         if not key:
             continue
-        out[key] = v.strip().strip('"').strip("'")
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        out[key] = val
     return out
+
+
+def resolve_default_env_path(
+    config_path: str | Path | None = None,
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve the canonical writable .env path matching config_path layout."""
+    from .platform_ops import default_config_dir
+
+    source_env = os.environ if env is None else env
+    explicit = source_env.get("SKYDIVING_ENV_FILE", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    if config_path is not None:
+        cp = Path(config_path).expanduser()
+        return (cp.parent.parent / ".env") if cp.parent.name == "config" else (cp.parent / ".env")
+    return Path(default_config_dir(platform_name, source_env)).expanduser() / ".env"
 
 
 def resolve_env_candidates(
@@ -470,7 +778,14 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
     if tr := raw.get("trace"):
         _copy_fields(cfg.trace, tr, {"enabled": bool, "dir": str, "max_sessions": int, "redact_secrets": bool})
     if rt := raw.get("realtime"):
-        _copy_fields(cfg.realtime, rt, {"upstream_url": str, "voice_mode": str, "api_key_env": str, "model": str})
+        _copy_fields(cfg.realtime, rt, {
+            "upstream_url": str, "voice_mode": str, "api_key_env": str, "model": str,
+            "preset": str, "transport": str, "key_source": str, "host": str,
+        })
+        cfg.realtime.voice_mode = cfg.realtime.voice_mode.strip().lower() or "auto"
+        cfg.realtime.transport = cfg.realtime.transport.strip().lower() or "auto"
+        cfg.realtime.key_source = cfg.realtime.key_source.strip().lower() or "auto"
+        cfg.realtime.preset = cfg.realtime.preset.strip().lower()
     for name, praw in (raw.get("providers") or {}).items():
         ex = cfg.providers.get(name)
         cfg.providers[name] = ProviderConfig(
@@ -487,9 +802,17 @@ def _apply_env(cfg: SkydivingConfig, env: dict[str, str]) -> None:
     if v := env.get("SKYDIVING_REALTIME_URL"):
         cfg.realtime.upstream_url = v.strip()
     if v := env.get("SKYDIVING_VOICE_MODE"):
-        cfg.realtime.voice_mode = v.strip()
+        cfg.realtime.voice_mode = v.strip().lower()
     if v := env.get("SKYDIVING_REALTIME_MODEL"):
         cfg.realtime.model = v.strip()
+    if v := env.get("SKYDIVING_REALTIME_PRESET"):
+        cfg.realtime.preset = v.strip().lower()
+    if v := env.get("SKYDIVING_REALTIME_TRANSPORT"):
+        cfg.realtime.transport = v.strip().lower()
+    if v := env.get("SKYDIVING_REALTIME_KEY_SOURCE"):
+        cfg.realtime.key_source = v.strip().lower()
+    if v := env.get("SKYDIVING_REALTIME_HOST"):
+        cfg.realtime.host = v.strip()
     mapping: tuple[tuple[str, Any, str, Any], ...] = (
         ("SKYDIVING_HOST", cfg.server, "host", str.strip),
         ("SKYDIVING_PORT", cfg.server, "port", int),

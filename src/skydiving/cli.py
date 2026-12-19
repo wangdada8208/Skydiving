@@ -105,7 +105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmd = args.command
     if cmd == "up":
         do_apply = bool(args.apply and not args.dry_run)
-        _out(run_up(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope, start_server=not args.no_serve))
+        _out(run_up(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope, start_server=not args.no_serve, config_path=cfg_path))
     elif cmd == "down":
         do_apply = bool(args.apply and not args.dry_run)
         _out(run_down(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope))
@@ -152,7 +152,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif cmd == "ui":
         cfg.server.host = args.host or cfg.server.host
         cfg.server.port = args.port or cfg.server.port
-        srv = create_server(cfg, config_path=ensure_config_file(args.config))
+        resolved_cfg = ensure_config_file(args.config)
+        srv = create_server(cfg, config_path=resolved_cfg)
         url = f"http://{cfg.server.host}:{cfg.server.port}/ui"
         print(f"Skydiving Control Panel: {url}", flush=True)
         if not args.no_browser:
@@ -171,11 +172,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif cmd == "serve":
         cfg.server.host = args.host or cfg.server.host
         cfg.server.port = args.port or cfg.server.port
-        srv = create_server(cfg, config_path=ensure_config_file(args.config))
+        resolved_cfg = ensure_config_file(args.config)
+        srv = create_server(cfg, config_path=resolved_cfg)
         split_srv: SplitTLSServer | None = None
         socks_srv: Socks5ProxyServer | None = None
         try:
-            split_srv = SplitTLSServer(cfg, host=cfg.server.host, port=cfg.server.split_tls_port)
+            split_srv = SplitTLSServer(
+                cfg,
+                host=cfg.server.host,
+                port=cfg.server.split_tls_port,
+                reload_fn=getattr(srv, "reload_config", None),
+                env_loader=getattr(srv, "effective_env", None),
+            )
             tls_port = split_srv.start()
             socks_srv = Socks5ProxyServer(
                 host=cfg.server.host,
@@ -192,6 +200,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
         except Exception as exc:
+            if socks_srv is not None:
+                socks_srv.stop()
+                socks_srv = None
+            if split_srv is not None:
+                split_srv.stop()
+                split_srv = None
             print(f"Skydiving listening on http://{cfg.server.host}:{cfg.server.port} (Split-TLS/SOCKS5 unavailable: {exc})", flush=True)
         try:
             srv.serve_forever()

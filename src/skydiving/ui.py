@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .config import SkydivingConfig, parse_realtime_url
+from .config import (
+    ALL_THINKING_LEVELS,
+    REALTIME_PRESET_SPECS,
+    SkydivingConfig,
+    build_realtime_url,
+    clean_secret_input,
+    is_masked_secret,
+    is_placeholder_secret,
+    parse_realtime_url,
+    read_env_file as _read_env_file,
+    slot_api_key_env,
+    slot_base_url,
+)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -23,34 +37,57 @@ def is_loopback_origin(origin: str | None) -> bool:
 
 def mask_secret(value: str) -> str:
     val = (value or "").strip()
-    if not val:
+    if not val or is_placeholder_secret(val):
         return ""
     return f"****{val[-4:]}" if len(val) >= 8 else "****"
 
 
 def read_env_file(path: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    if not path.is_file():
-        return out
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or "=" not in s:
-            continue
-        k, v = s.split("=", 1)
-        out[k.strip()] = v.strip().strip('"').strip("'")
-    return out
+    return _read_env_file(path)
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, prefix: str = ".skydiving.") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _env_line_matches_key(line: str, key: str) -> bool:
+    stripped = line.strip()
+    if stripped.startswith("export "):
+        stripped = stripped[7:].strip()
+    return stripped.startswith(f"{key}=")
+
+
+def _validate_env_key_name(key: str) -> None:
+    if not key or not key.replace("_", "").isalnum() or key[0].isdigit():
+        raise ValueError(f"invalid env key: {key!r}")
 
 
 def write_env_key(path: Path, key: str, value: str) -> None:
     """Atomically upsert one key in a local .env file with mode 0600 on POSIX."""
-    if not key or not key.replace("_", "").isalnum():
-        raise ValueError(f"invalid env key: {key!r}")
-    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
-    prefix = f"{key}="
+    _validate_env_key_name(key)
+    if "\n" in value or "\r" in value:
+        raise ValueError("env value must not contain newlines")
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
     replaced = False
     new_lines: list[str] = []
     for ln in lines:
-        if ln.strip().startswith(prefix):
+        if _env_line_matches_key(ln, key):
             new_lines.append(f"{key}={value}")
             replaced = True
         else:
@@ -58,22 +95,20 @@ def write_env_key(path: Path, key: str, value: str) -> None:
     if not replaced:
         new_lines.append(f"{key}={value}")
     data = ("\n".join(new_lines) + "\n").encode("utf-8")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".env.skydiving.", dir=str(path.parent))
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    _atomic_write_bytes(path, data, mode=0o600, prefix=".env.skydiving.")
+
+
+def delete_env_key(path: Path, key: str) -> None:
+    """Atomically delete one key from a local .env file if present."""
+    _validate_env_key_name(key)
+    if not path.is_file():
+        return
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    new_lines = [ln for ln in lines if not _env_line_matches_key(ln, key)]
+    if len(new_lines) == len(lines):
+        return
+    data = (("\n".join(new_lines) + "\n") if new_lines else "").encode("utf-8")
+    _atomic_write_bytes(path, data, mode=0o600, prefix=".env.skydiving.")
 
 
 def _q(val: str) -> str:
@@ -111,6 +146,8 @@ def write_toml_config(path: Path, cfg: SkydivingConfig) -> None:
         lines.append(f"thinking_level = {_q(cfg.dual_model.primary.thinking_level)}")
     if cfg.dual_model.primary.base_url_override:
         lines.append(f"base_url_override = {_q(cfg.dual_model.primary.base_url_override)}")
+    if cfg.dual_model.primary.api_key_env_override:
+        lines.append(f"api_key_env_override = {_q(cfg.dual_model.primary.api_key_env_override)}")
     lines += [
         "",
         "[dual_model.secondary]",
@@ -123,6 +160,8 @@ def write_toml_config(path: Path, cfg: SkydivingConfig) -> None:
         lines.append(f"thinking_level = {_q(cfg.dual_model.secondary.thinking_level)}")
     if cfg.dual_model.secondary.base_url_override:
         lines.append(f"base_url_override = {_q(cfg.dual_model.secondary.base_url_override)}")
+    if cfg.dual_model.secondary.api_key_env_override:
+        lines.append(f"api_key_env_override = {_q(cfg.dual_model.secondary.api_key_env_override)}")
     lines += [
         "",
         "[routing]",
@@ -144,6 +183,10 @@ def write_toml_config(path: Path, cfg: SkydivingConfig) -> None:
         f"upstream_url = {_q(cfg.realtime.upstream_url)}",
         f"api_key_env = {_q(cfg.realtime.api_key_env)}",
         f"model = {_q(cfg.realtime.model)}",
+        f"preset = {_q(cfg.realtime.preset)}",
+        f"transport = {_q(cfg.realtime.transport)}",
+        f"key_source = {_q(cfg.realtime.key_source)}",
+        f"host = {_q(cfg.realtime.host)}",
     ]
     for pname, p in cfg.providers.items():
         lines += [
@@ -155,18 +198,18 @@ def write_toml_config(path: Path, cfg: SkydivingConfig) -> None:
             f"default_model = {_q(p.default_model)}",
             f"supports_thought_signatures = {'true' if p.supports_thought_signatures else 'false'}",
         ]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".skydiving.toml.", dir=str(path.parent))
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(("\n".join(lines) + "\n").encode("utf-8"))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    _atomic_write_bytes(path, ("\n".join(lines) + "\n").encode("utf-8"), prefix=".skydiving.toml.")
+
+
+def _key_status(env_vals: Mapping[str, str], env_name: str) -> tuple[bool, str, bool]:
+    if not env_name:
+        return True, "", False
+    raw = env_vals.get(env_name, "").strip()
+    if not raw:
+        return False, "", False
+    if is_placeholder_secret(raw):
+        return False, "", True
+    return True, mask_secret(raw), False
 
 
 def build_ui_state(
@@ -176,39 +219,97 @@ def build_ui_state(
     trace_stats: dict[str, Any],
     pool_stats: dict[str, int],
     route_status: dict[str, Any],
+    env_override: Mapping[str, str] | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build secret-free Control Panel state (returns masked hints, NEVER raw keys)."""
-    env_vals = {**read_env_file(env_path), **os.environ}
+    env_vals = dict(env_override) if env_override is not None else {**read_env_file(env_path), **os.environ}
     primary = cfg.dual_model.primary
-    p_cfg = cfg.providers[primary.provider]
-    key_name = p_cfg.api_key_env
-    raw_key = env_vals.get(key_name, "").strip() if key_name else ""
+    secondary = cfg.dual_model.secondary
+    key_name = slot_api_key_env(cfg, primary)
+    key_set, key_hint, key_placeholder = _key_status(env_vals, key_name)
+
+    sec_key_name = slot_api_key_env(cfg, secondary)
+    sec_key_set, sec_key_hint, sec_key_placeholder = _key_status(env_vals, sec_key_name)
+
+    parsed_rt = parse_realtime_url(cfg.realtime.upstream_url)
+    eff_preset = cfg.realtime.preset if cfg.realtime.preset else (parsed_rt["preset"] or "custom")
+    eff_host = "" if eff_preset == "custom" else (cfg.realtime.host or parsed_rt["host"])
+    eff_model = cfg.realtime.model or parsed_rt["model"]
+    eff_transport = cfg.realtime.transport or "auto"
+    if eff_transport == "auto" and cfg.realtime.upstream_url:
+        sc = urlparse(cfg.realtime.upstream_url).scheme.lower()
+        eff_transport = "websocket" if sc in ("ws", "wss") else "webrtc"
+
     rt_env_name = cfg.realtime.api_key_env or "SKYDIVING_REALTIME_API_KEY"
-    rt_raw_key = env_vals.get(rt_env_name, "").strip()
+    rt_set, rt_hint, rt_placeholder = _key_status(env_vals, rt_env_name)
+    rt_eff_source, rt_eff_env, rt_eff_val = cfg.realtime.active_key_info(primary_key_env=key_name, env=env_vals)
+
+    providers_list: list[dict[str, Any]] = []
+    for n, p in cfg.providers.items():
+        pset, phint, pph = _key_status(env_vals, p.api_key_env)
+        providers_list.append({
+            "name": n,
+            "kind": p.kind,
+            "base_url": p.base_url,
+            "api_key_env": p.api_key_env,
+            "api_key_set": pset,
+            "api_key_hint": phint,
+            "api_key_is_placeholder": pph,
+        })
+
     return {
         "provider": primary.provider,
-        "base_url": primary.base_url_override or p_cfg.base_url,
+        "base_url": slot_base_url(cfg, primary),
         "api_key_env": key_name,
-        "api_key_set": True if not key_name else bool(raw_key),
-        "api_key_hint": mask_secret(raw_key),
+        "api_key_set": key_set,
+        "api_key_hint": key_hint,
+        "api_key_is_placeholder": key_placeholder,
         "primary_model": primary.model,
+        "primary_thinking_level": primary.thinking_level or "",
         "dual_model_enabled": cfg.dual_model.enabled,
-        "secondary_model": cfg.dual_model.secondary.model,
+        "secondary_provider": secondary.provider,
+        "secondary_base_url": secondary.base_url_override,
+        "secondary_model": secondary.model,
+        "secondary_thinking_level": secondary.thinking_level or "",
+        "secondary_api_key_env": sec_key_name,
+        "secondary_api_key_set": sec_key_set,
+        "secondary_api_key_hint": sec_key_hint,
+        "secondary_api_key_is_placeholder": sec_key_placeholder,
         "voice_mode": cfg.realtime.voice_mode,
+        "realtime_preset": eff_preset,
+        "realtime_transport": eff_transport,
+        "realtime_host": eff_host,
         "realtime_upstream_url": cfg.realtime.upstream_url,
-        "realtime_model": cfg.realtime.model or parse_realtime_url(cfg.realtime.upstream_url)["model"],
-        "realtime_parsed": parse_realtime_url(cfg.realtime.upstream_url),
+        "realtime_model": eff_model,
+        "realtime_parsed": parsed_rt,
+        "realtime_key_source": cfg.realtime.key_source or "auto",
         "realtime_api_key_env": rt_env_name,
-        "realtime_api_key_set": bool(rt_raw_key),
-        "realtime_api_key_hint": mask_secret(rt_raw_key),
-        "providers": [
-            {"name": n, "kind": p.kind, "base_url": p.base_url, "api_key_env": p.api_key_env}
-            for n, p in cfg.providers.items()
-        ],
+        "realtime_api_key_set": rt_set,
+        "realtime_api_key_hint": rt_hint,
+        "realtime_api_key_is_placeholder": rt_placeholder,
+        "realtime_effective_key_source": rt_eff_source,
+        "realtime_effective_key_env": rt_eff_env,
+        "realtime_effective_key_set": bool(rt_eff_val),
+        "realtime_effective_key_hint": mask_secret(rt_eff_val),
+        "realtime_presets": list(REALTIME_PRESET_SPECS),
+        "thinking_levels": list(ALL_THINKING_LEVELS),
+        "providers": providers_list,
+        "config_path": str(config_path) if config_path else "",
+        "env_path": str(env_path),
         "trace": trace_stats,
         "connection_pool": pool_stats,
         "routing": route_status,
     }
+
+
+def _copy_cfg_in_place(dst: SkydivingConfig, src: SkydivingConfig) -> None:
+    dst.server = src.server
+    dst.dual_model = src.dual_model
+    dst.routing = src.routing
+    dst.trace = src.trace
+    dst.realtime = src.realtime
+    dst.providers = src.providers
 
 
 def apply_ui_config_update(
@@ -217,53 +318,147 @@ def apply_ui_config_update(
     *,
     config_path: Path,
     env_path: Path,
-) -> None:
-    provider = str(body.get("provider", cfg.dual_model.primary.provider)).strip()
-    if provider not in cfg.providers:
-        raise ValueError(f"unknown provider: '{provider}'")
-    cfg.dual_model.primary.provider = provider
+) -> list[str]:
+    """Validate on a copy, persist TOML + .env atomically, then commit to live cfg.
+
+    Returns a list of non-fatal warning messages (e.g. skipped masked secret strings).
+    """
+    cand = copy.deepcopy(cfg)
+    warnings: list[str] = []
+
+    provider = str(body.get("provider", cand.dual_model.primary.provider)).strip()
+    if provider not in cand.providers:
+        raise ValueError(f"未知提供商: '{provider}'")
+    cand.dual_model.primary.provider = provider
+
     if "primary_model" in body:
         m = str(body["primary_model"]).strip()
         if not m:
-            raise ValueError("primary_model must not be empty")
-        cfg.dual_model.primary.model = m
+            raise ValueError("主模型 ID 不能为空")
+        cand.dual_model.primary.model = m
+    if "primary_thinking_level" in body:
+        tl = str(body["primary_thinking_level"] or "").strip().lower()
+        cand.dual_model.primary.thinking_level = tl or None
     if "base_url" in body:
         u = str(body["base_url"]).strip()
         if u:
-            cfg.providers[provider].base_url = u
-            cfg.dual_model.primary.base_url_override = ""
+            cand.providers[provider].base_url = u
+            cand.dual_model.primary.base_url_override = ""
+    if "primary_api_key_env" in body:
+        env_ov = str(body["primary_api_key_env"] or "").strip()
+        if env_ov:
+            _validate_env_key_name(env_ov)
+            cand.dual_model.primary.api_key_env_override = "" if env_ov == cand.providers[provider].api_key_env else env_ov
+        else:
+            cand.dual_model.primary.api_key_env_override = ""
+
     if "dual_model_enabled" in body:
-        cfg.dual_model.enabled = bool(body["dual_model_enabled"])
+        cand.dual_model.enabled = bool(body["dual_model_enabled"])
+    if "secondary_provider" in body:
+        sp = str(body["secondary_provider"]).strip()
+        if sp:
+            if sp not in cand.providers:
+                raise ValueError(f"未知副提供商: '{sp}'")
+            cand.dual_model.secondary.provider = sp
+    if "secondary_base_url" in body:
+        cand.dual_model.secondary.base_url_override = str(body["secondary_base_url"] or "").strip()
     if "secondary_model" in body:
         sm = str(body["secondary_model"]).strip()
         if sm:
-            cfg.dual_model.secondary.model = sm
+            cand.dual_model.secondary.model = sm
+    if "secondary_thinking_level" in body:
+        stl = str(body["secondary_thinking_level"] or "").strip().lower()
+        cand.dual_model.secondary.thinking_level = stl or None
+
     if "voice_mode" in body:
         vm = str(body["voice_mode"]).strip().lower()
-        if vm in ("off", "auto", "webrtc_upstream"):
-            cfg.realtime.voice_mode = vm
-    if "realtime_upstream_url" in body:
-        cfg.realtime.upstream_url = str(body["realtime_upstream_url"]).strip()
+        if vm not in ("off", "auto", "webrtc_upstream"):
+            raise ValueError(f"无效语音模式: '{vm}'")
+        cand.realtime.voice_mode = vm
+    if "realtime_preset" in body:
+        rp = str(body["realtime_preset"] or "").strip().lower()
+        cand.realtime.preset = rp
+        if rp == "custom":
+            cand.realtime.host = ""
+    if "realtime_transport" in body:
+        rt = str(body["realtime_transport"] or "auto").strip().lower()
+        if rt not in ("auto", "webrtc", "websocket", "http"):
+            raise ValueError(f"无效语音传输协议: '{rt}'")
+        cand.realtime.transport = rt
+    if "realtime_host" in body and cand.realtime.preset != "custom":
+        cand.realtime.host = str(body["realtime_host"] or "").strip()
     if "realtime_model" in body:
-        cfg.realtime.model = str(body["realtime_model"]).strip()
+        cand.realtime.model = str(body["realtime_model"] or "").strip()
+    if "realtime_key_source" in body:
+        ks = str(body["realtime_key_source"] or "auto").strip().lower()
+        if ks not in ("auto", "primary", "custom"):
+            raise ValueError(f"无效语音密钥来源: '{ks}'")
+        cand.realtime.key_source = ks
+    if "realtime_upstream_url" in body:
+        cand.realtime.upstream_url = str(body["realtime_upstream_url"] or "").strip()
+    elif "realtime_preset" in body and cand.realtime.preset != "custom":
+        built = build_realtime_url(
+            cand.realtime.preset,
+            cand.realtime.host,
+            cand.realtime.model,
+            transport=cand.realtime.transport,
+        )
+        if built:
+            cand.realtime.upstream_url = built
     if "realtime_api_key_env" in body:
         rke = str(body["realtime_api_key_env"]).strip()
         if rke:
-            cfg.realtime.api_key_env = rke
-    cfg.validate()
-    write_toml_config(config_path, cfg)
+            _validate_env_key_name(rke)
+            cand.realtime.api_key_env = rke
 
-    api_key = str(body.get("api_key", "")).strip()
-    key_env = cfg.providers[provider].api_key_env
-    if api_key and key_env:
-        write_env_key(env_path, key_env, api_key)
-        os.environ[key_env] = api_key
+    # Validate everything BEFORE writing to disk or mutating live cfg
+    cand.validate()
 
-    rt_key = str(body.get("realtime_api_key", "")).strip()
-    rt_key_env = cfg.realtime.api_key_env or "SKYDIVING_REALTIME_API_KEY"
-    if rt_key and rt_key_env:
-        write_env_key(env_path, rt_key_env, rt_key)
-        os.environ[rt_key_env] = rt_key
+    # Collect secret operations (never overwrite real keys with masked strings!)
+    secret_ops: list[tuple[str, str, str]] = []  # ("set"|"del", env_name, val)
+
+    def _plan_secret(field_key: str, clear_flag: str, env_name: str, label: str) -> None:
+        if not env_name:
+            return
+        if body.get(clear_flag):
+            secret_ops.append(("del", env_name, ""))
+            return
+        if field_key not in body:
+            return
+        raw_val = str(body.get(field_key) or "").strip()
+        if not raw_val:
+            return
+        if is_masked_secret(raw_val):
+            warnings.append(f"已忽略 {label} 的脱敏/占位符值，原有真实密钥保持不变。")
+            return
+        cleaned = clean_secret_input(raw_val)
+        if is_masked_secret(cleaned):
+            warnings.append(f"已忽略 {label} 的脱敏/占位符值，原有真实密钥保持不变。")
+            return
+        if cleaned != raw_val and raw_val.lower().startswith("bearer "):
+            warnings.append(f"已自动去除 {label} 前缀 'Bearer '。")
+        secret_ops.append(("set", env_name, cleaned))
+
+    primary_key_env = slot_api_key_env(cand, cand.dual_model.primary)
+    secondary_key_env = slot_api_key_env(cand, cand.dual_model.secondary)
+    rt_key_env = cand.realtime.api_key_env or "SKYDIVING_REALTIME_API_KEY"
+
+    _plan_secret("api_key", "clear_api_key", primary_key_env, f"主服务商密钥 ({primary_key_env})")
+    _plan_secret("secondary_api_key", "clear_secondary_api_key", secondary_key_env, f"副服务商密钥 ({secondary_key_env})")
+    _plan_secret("realtime_api_key", "clear_realtime_api_key", rt_key_env, f"独立语音密钥 ({rt_key_env})")
+
+    # Persist config + .env first; only mutate live cfg/os.environ after writes succeed
+    write_toml_config(config_path, cand)
+    for op, env_name, val in secret_ops:
+        if op == "set":
+            write_env_key(env_path, env_name, val)
+            os.environ[env_name] = val
+        else:
+            delete_env_key(env_path, env_name)
+            os.environ.pop(env_name, None)
+
+    _copy_cfg_in_place(cfg, cand)
+    return warnings
 
 
 UI_HTML = r"""<!doctype html>
@@ -272,152 +467,1893 @@ UI_HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Skydiving 控制面板</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M16 6L6 12l10 5 10-5-10-6zm-10 13l10 5 10-5' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
   :root {
-    --bg: #f5f7fa; --card: #ffffff; --text: #111827; --muted: #6b7280;
-    --border: #e5e7eb; --accent: #2563eb; --accent-fg: #ffffff; --ok: #059669; --warn: #d97706;
+    --bg: #f4f6fa;
+    --surface: #ffffff;
+    --surface-2: #f8fafc;
+    --surface-hover: #f1f5f9;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --primary-fg: #ffffff;
+    --primary-soft: #eff6ff;
+    --active-border: #2563eb;
+    --ok: #047857;
+    --ok-bg: #ecfdf5;
+    --ok-border: #a7f3d0;
+    --warn: #b45309;
+    --warn-bg: #fffbeb;
+    --warn-border: #fde68a;
+    --danger: #b91c1c;
+    --danger-bg: #fef2f2;
+    --danger-border: #fecaca;
+    --info: #0369a1;
+    --info-bg: #f0f9ff;
+    --info-border: #bae6fd;
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+    --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.12);
+    --radius: 12px;
+    --radius-sm: 8px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0f172a; --card: #1e293b; --text: #f1f5f9; --muted: #94a3b8;
-      --border: #334155; --accent: #3b82f6; --accent-fg: #ffffff; --ok: #10b981; --warn: #f59e0b;
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #172033;
+      --surface-hover: #1e293b;
+      --border: #243044;
+      --border-strong: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --primary-fg: #ffffff;
+      --primary-soft: rgba(59, 130, 246, 0.14);
+      --active-border: #60a5fa;
+      --ok: #34d399;
+      --ok-bg: rgba(16, 185, 129, 0.12);
+      --ok-border: rgba(16, 185, 129, 0.35);
+      --warn: #fbbf24;
+      --warn-bg: rgba(245, 158, 11, 0.12);
+      --warn-border: rgba(245, 158, 11, 0.35);
+      --danger: #f87171;
+      --danger-bg: rgba(239, 68, 68, 0.12);
+      --danger-border: rgba(239, 68, 68, 0.35);
+      --info: #38bdf8;
+      --info-bg: rgba(14, 165, 233, 0.12);
+      --info-border: rgba(14, 165, 233, 0.32);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+      --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.45);
     }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); padding: 24px 16px; }
-  .wrap { max-width: 720px; margin: 0 auto; display: grid; gap: 16px; }
-  h1 { margin: 0; font-size: 20px; display: flex; align-items: center; justify-content: space-between; }
-  .badge { font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 999px; background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; display: grid; gap: 12px; }
-  label { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
-  input, select { width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 14px; }
-  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .toggle { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 14px; cursor: pointer; }
-  .toggle input { width: auto; }
-  .actions { display: flex; flex-wrap: wrap; gap: 10px; }
-  button { padding: 9px 16px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 14px; font-weight: 500; cursor: pointer; }
-  button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
-  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; font-size: 13px; }
-  .stat { background: var(--bg); border-radius: 8px; padding: 10px; }
-  .stat b { display: block; font-size: 15px; margin-top: 2px; }
-  pre { margin: 0; padding: 12px; border-radius: 8px; background: var(--bg); font-size: 12px; overflow: auto; max-height: 220px; border: 1px solid var(--border); }
-  .hint { font-size: 12px; color: var(--muted); }
+  [hidden] { display: none !important; }
+  html { scrollbar-gutter: stable; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 24px 16px 48px;
+    display: grid;
+    gap: 16px;
+  }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .logo {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.28);
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+  }
+  .brand p {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .status-cluster {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .pill.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
+  .pill.warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
+  .pill.danger { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }
+  .pill.info { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+
+  /* Tabs */
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    padding: 5px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-sm);
+  }
+  .tab-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    white-space: nowrap;
+  }
+  .tab-btn:hover { color: var(--text); background: var(--surface-hover); }
+  .tab-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .tab-btn[aria-selected="true"] {
+    background: var(--primary-soft);
+    color: var(--primary);
+    border-color: color-mix(in srgb, var(--primary) 30%, transparent);
+  }
+  .tab-panel[hidden] { display: none !important; }
+  .tab-panel { display: grid; gap: 14px; }
+
+  /* Cards & Layout */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px;
+    box-shadow: var(--shadow-sm);
+    display: grid;
+    gap: 16px;
+  }
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .card-head h2 { margin: 0; font-size: 15px; font-weight: 700; }
+  .card-head p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 14px;
+  }
+  .field {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+  .field-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .field-sub {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  input[type="text"], input[type="password"], input[type="url"], select {
+    width: 100%;
+    height: 38px;
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13.5px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+  }
+  input.mono { font-family: var(--mono); font-size: 12.5px; }
+  input:hover, select:hover { border-color: var(--muted); }
+  input:focus, select:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent);
+    background: var(--surface);
+  }
+  input[readonly] {
+    color: var(--muted);
+    background: var(--surface-2);
+    border-style: dashed;
+  }
+  .input-row {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+    min-width: 0;
+  }
+  .input-row > :first-child { flex: 1; min-width: 0; }
+  .hint-line {
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    word-break: break-all;
+  }
+  .hint-line code {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    padding: 1px 6px;
+    border-radius: 5px;
+    color: var(--text);
+  }
+  .hint-line.ok { color: var(--ok); }
+  .hint-line.warn { color: var(--warn); }
+  .hint-line.danger { color: var(--danger); }
+
+  /* Buttons */
+  .btn {
+    height: 38px;
+    padding: 0 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--muted); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn.primary {
+    background: var(--primary);
+    color: var(--primary-fg);
+    border-color: var(--primary);
+  }
+  .btn.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+  .btn.danger { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
+  .btn.danger:hover:not(:disabled) { border-color: var(--danger); }
+  .btn.sm { height: 28px; padding: 0 10px; font-size: 12px; }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+  }
+  .actions .spacer { flex: 1; }
+
+  /* Searchable Combobox */
+  .combo { position: relative; min-width: 0; }
+  .combo-list {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 40;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-md);
+    max-height: 250px;
+    overflow-y: auto;
+    padding: 4px;
+    display: none;
+  }
+  .combo-list.open { display: block; }
+  .combo-meta {
+    padding: 5px 8px;
+    font-size: 11.5px;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 3px;
+  }
+  .combo-opt {
+    padding: 7px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .combo-opt:hover, .combo-opt.active { background: var(--primary-soft); color: var(--primary); }
+  .combo-opt .mid { font-family: var(--mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .combo-opt .tag {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .combo-opt .tag.voice { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+  .combo-empty { padding: 10px; font-size: 12px; color: var(--muted); text-align: center; }
+
+  /* Segmented Control */
+  .seg {
+    display: inline-grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    gap: 4px;
+    padding: 3px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    width: 100%;
+  }
+  .seg button {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    white-space: nowrap;
+  }
+  .seg button:hover { color: var(--text); }
+  .seg button[aria-pressed="true"] {
+    background: var(--surface);
+    color: var(--primary);
+    border-color: color-mix(in srgb, var(--primary) 35%, transparent);
+    box-shadow: var(--shadow-sm);
+  }
+
+  /* Stepper */
+  .steps {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .step {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .step-num {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--primary-soft);
+    color: var(--primary);
+    font-weight: 700;
+    font-size: 12px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .step b { display: block; font-size: 12.5px; color: var(--text); }
+  .step span { font-size: 11.5px; color: var(--muted); }
+
+  /* Preset Cards */
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .preset-card {
+    text-align: left;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-family: inherit;
+    cursor: pointer;
+    display: grid;
+    gap: 3px;
+    transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .preset-card:hover { border-color: var(--border-strong); background: var(--surface-hover); }
+  .preset-card:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .preset-card[aria-pressed="true"] {
+    background: var(--primary-soft);
+    border-color: var(--active-border);
+    box-shadow: 0 0 0 1px var(--active-border);
+  }
+  .preset-card b { font-size: 13px; }
+  .preset-card span { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+
+  /* Radio Choice Cards (Key Source) */
+  .choice-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .choice-card {
+    text-align: left;
+    padding: 11px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-family: inherit;
+    cursor: pointer;
+    display: grid;
+    gap: 2px;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+  .choice-card:hover { border-color: var(--border-strong); }
+  .choice-card[aria-pressed="true"] {
+    background: var(--primary-soft);
+    border-color: var(--active-border);
+  }
+  .choice-card b { font-size: 13px; }
+  .choice-card span { font-size: 11.5px; color: var(--muted); }
+
+  /* Notice / Steps Box */
+  .callout {
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--info-border);
+    background: var(--info-bg);
+    font-size: 12.5px;
+    color: var(--text);
+    display: grid;
+    gap: 6px;
+  }
+  .callout.warn { border-color: var(--warn-border); background: var(--warn-bg); }
+  .callout b { color: var(--info); font-size: 12.5px; }
+  .callout.warn b { color: var(--warn); }
+  .callout ol { margin: 0; padding-left: 18px; display: grid; gap: 3px; }
+
+  /* Test Result Card */
+  .result-box {
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    padding: 14px;
+    display: grid;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .result-box[hidden] { display: none !important; }
+  .result-box.ok { border-color: var(--ok-border); background: var(--ok-bg); }
+  .result-box.warn { border-color: var(--warn-border); background: var(--warn-bg); }
+  .result-box.danger { border-color: var(--danger-border); background: var(--danger-bg); }
+  .result-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-weight: 700;
+  }
+  .result-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    font-size: 12px;
+    color: var(--muted);
+    word-break: break-all;
+  }
+  .result-hint {
+    font-size: 12.5px;
+    color: var(--text);
+    padding-top: 4px;
+    border-top: 1px dashed var(--border-strong);
+  }
+  .result-box details summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  pre {
+    margin: 0;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 12px;
+    overflow: auto;
+    max-height: 280px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Toggle box */
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    cursor: pointer;
+  }
+  .toggle-row input { width: 17px; height: 17px; accent-color: var(--primary); cursor: pointer; }
+  .toggle-row b { font-size: 13.5px; display: block; }
+  .toggle-row span { font-size: 12px; color: var(--muted); }
+  .sub-panel {
+    padding: 14px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    display: grid;
+    gap: 12px;
+  }
+  .sub-panel[hidden] { display: none !important; }
+
+  /* Stats */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .stat {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px;
+    min-width: 0;
+  }
+  .stat span { font-size: 11.5px; color: var(--muted); display: block; }
+  .stat b { font-size: 14px; display: block; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translateX(-50%) translateY(16px);
+    opacity: 0;
+    pointer-events: none;
+    padding: 9px 16px;
+    border-radius: 999px;
+    background: #0f172a;
+    color: #f8fafc;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: var(--shadow-md);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    z-index: 60;
+    max-width: calc(100vw - 32px);
+    text-align: center;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  @media (max-width: 720px) {
+    .grid-2, .choice-grid, .steps { grid-template-columns: 1fr; }
+    .preset-grid { grid-template-columns: 1fr 1fr; }
+    .stats-grid { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 480px) {
+    .shell { padding: 14px 10px 36px; gap: 12px; }
+    .card { padding: 14px; gap: 12px; }
+    .preset-grid { grid-template-columns: 1fr; }
+    .tab-btn { font-size: 13px; padding: 8px 6px; }
+    .input-row { flex-direction: column; }
+    .input-row > :first-child { flex: none; width: 100%; }
+    .input-row .btn { width: 100%; }
+    .seg { grid-auto-flow: row; grid-auto-columns: auto; }
+    .seg button { white-space: normal; text-align: left; }
+    .pill { white-space: normal; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1><span>Skydiving 控制面板</span><span class="badge" id="statusBadge">已就绪</span></h1>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2L4 9l8 4 8-4-8-7z"></path>
+          <path d="M4 15l8 4 8-4"></path>
+        </svg>
+      </div>
+      <div>
+        <h1>Skydiving 控制面板</h1>
+        <p>本地模型桥接 · 密钥安全存储 · 实时语音配置</p>
+      </div>
+    </div>
+    <div class="status-cluster">
+      <span class="pill" id="textStatusPill"><span class="dot"></span><span>文本：待读取</span></span>
+      <span class="pill" id="voiceStatusPill"><span class="dot"></span><span>语音：待读取</span></span>
+    </div>
+  </header>
 
-  <div class="card">
-    <div class="row">
-      <label>提供商 (Provider)
-        <select id="provider"></select>
-      </label>
-      <label>主模型 (Primary Model)
-        <input id="primaryModel" placeholder="your-primary-model">
-      </label>
-    </div>
-    <label>API Base URL
-      <input id="baseUrl" placeholder="https://api.example.com/v1">
-    </label>
-    <label>API Key（仅写入本地 .env 权限 0600，绝不回显明文）
-      <input id="apiKey" type="password" autocomplete="off" placeholder="输入新密钥以保存/更新">
-      <span class="hint" id="keyHint">未检测到密钥</span>
-    </label>
-    <label class="toggle"><input type="checkbox" id="dualEnabled"> 启用可选双模型路由（Secondary）</label>
-    <label id="secondaryWrap" style="display:none">副模型 (Secondary Model)
-      <input id="secondaryModel" placeholder="your-secondary-model">
-    </label>
-    <div class="actions">
-      <button class="primary" id="saveBtn">保存设置</button>
-      <button id="doctorBtn">运行诊断 (Doctor)</button>
-      <button id="rollbackBtn">回滚 Hosts</button>
-      <button id="checkUpdateBtn">检查更新</button>
-      <button id="updateBtn">一键更新</button>
-    </div>
-  </div>
+  <nav class="tabs" role="tablist" aria-label="功能导航">
+    <button class="tab-btn" role="tab" id="tab-text" aria-controls="panel-text" aria-selected="true" type="button">文本模型</button>
+    <button class="tab-btn" role="tab" id="tab-voice" aria-controls="panel-voice" aria-selected="false" type="button">语音模型</button>
+    <button class="tab-btn" role="tab" id="tab-ops" aria-controls="panel-ops" aria-selected="false" type="button">状态与运维</button>
+  </nav>
 
-  <div class="card">
-    <div class="stats">
-      <div class="stat">连接池复用<b id="poolHits">-</b></div>
-      <div class="stat">丢弃轨迹数<b id="traceDrops">-</b></div>
-      <div class="stat">Hosts 状态<b id="routeState">-</b></div>
+  <!-- TAB 1: TEXT MODELS -->
+  <section class="tab-panel" id="panel-text" role="tabpanel" aria-labelledby="tab-text">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>主文本模型接入</h2>
+          <p>支持任意 OpenAI 兼容网关、Anthropic、Gemini 与本地 Ollama，保存后立即热生效。</p>
+        </div>
+        <span class="pill info" id="providerKindPill">OpenAI 兼容</span>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" for="provider">服务商</label>
+          <select id="provider"></select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="primaryThinking">
+            <span>思考档位</span>
+            <span class="field-sub">可选</span>
+          </label>
+          <select id="primaryThinking">
+            <option value="">自动（不指定）</option>
+            <option value="minimal">minimal</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="baseUrl">
+          <span>API Base URL</span>
+          <span class="field-sub">支持自动补全版本路径</span>
+        </label>
+        <input id="baseUrl" class="mono" type="url" placeholder="https://api.example.com/v1">
+        <div class="hint-line">
+          <span id="baseUrlPreview">实际请求：-</span>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="apiKey">
+          <span>API Key</span>
+          <span class="field-sub">仅写入本地 .env（0600），绝不回显明文</span>
+        </label>
+        <div class="input-row">
+          <input id="apiKey" type="password" autocomplete="new-password" placeholder="留空保持当前密钥不变；粘贴新密钥可覆盖">
+          <button class="btn" id="toggleKeyBtn" type="button">显示</button>
+          <button class="btn danger" id="clearKeyBtn" type="button">清除</button>
+        </div>
+        <div class="hint-line" id="keyHint">未检测到密钥</div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="primaryModel">
+          <span>具体主模型</span>
+          <span class="field-sub" id="primaryModelsCount">可搜索拉取结果，或手填任意模型 ID</span>
+        </label>
+        <div class="input-row">
+          <div class="combo" id="primaryCombo">
+            <input id="primaryModel" class="mono" type="text" autocomplete="off" placeholder="点击选择或输入模型 ID" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="primaryModelList">
+            <div class="combo-list" id="primaryModelList" role="listbox"></div>
+          </div>
+          <button class="btn" id="fetchPrimaryBtn" type="button">拉取模型</button>
+        </div>
+      </div>
+
+      <label class="toggle-row" for="dualEnabled">
+        <div>
+          <b>启用双模型分工（主模型 + 副模型）</b>
+          <span>常规动作走副模型加速，复杂规划或出错自动升级到主模型。</span>
+        </div>
+        <input type="checkbox" id="dualEnabled">
+      </label>
+
+      <div class="sub-panel" id="secondaryWrap" hidden>
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="secondaryProvider">副服务商</label>
+            <select id="secondaryProvider"></select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="secondaryThinking">副模型思考档位</label>
+            <select id="secondaryThinking">
+              <option value="">自动（不指定）</option>
+              <option value="minimal">minimal</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="secondaryBaseUrl">
+            <span>副服务商 Base URL</span>
+            <span class="field-sub">留空使用该服务商默认地址</span>
+          </label>
+          <input id="secondaryBaseUrl" class="mono" type="url" placeholder="留空复用上方副服务商默认地址">
+        </div>
+        <div class="field">
+          <label class="field-label" for="secondaryModel">
+            <span>具体副模型</span>
+            <span class="field-sub" id="secondaryModelsCount">支持在线拉取或手填</span>
+          </label>
+          <div class="input-row">
+            <div class="combo" id="secondaryCombo">
+              <input id="secondaryModel" class="mono" type="text" autocomplete="off" placeholder="输入或选择副模型 ID" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="secondaryModelList">
+              <div class="combo-list" id="secondaryModelList" role="listbox"></div>
+            </div>
+            <button class="btn" id="fetchSecondaryBtn" type="button">拉取副模型</button>
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="secondaryApiKey">
+            <span>副服务商密钥（可选）</span>
+            <span class="field-sub" id="secondaryKeyHint">同服务商会自动复用密钥</span>
+          </label>
+          <input id="secondaryApiKey" type="password" autocomplete="new-password" placeholder="留空保持不变">
+        </div>
+      </div>
+
+      <div class="actions">
+        <button class="btn primary" id="saveBtn" type="button">保存并热生效</button>
+        <button class="btn" id="testTextBtn" type="button">测试文本模型</button>
+        <span class="spacer"></span>
+        <span class="field-sub">与「语音连通测试」相互独立</span>
+      </div>
+
+      <div class="result-box" id="textResult" hidden></div>
     </div>
-    <div class="hint" id="updateStatus">版本检查：未执行</div>
-    <pre id="output">等待操作...</pre>
-  </div>
+  </section>
+
+  <!-- TAB 2: VOICE MODELS -->
+  <section class="tab-panel" id="panel-voice" role="tabpanel" aria-labelledby="tab-voice" hidden>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>实时语音模型（Realtime / WebRTC / Live）</h2>
+          <p>按以下 3 步完成配置，面板会自动拼好端点地址并提供一键语音连通测试。</p>
+        </div>
+        <span class="pill" id="voiceProtoPill">未配置</span>
+      </div>
+
+      <div class="steps" aria-label="语音配置步骤">
+        <div class="step"><span class="step-num">1</span><div><b>选语音服务</b><span>官方、兼容中转或自定义</span></div></div>
+        <div class="step"><span class="step-num">2</span><div><b>选模型与密钥</b><span>可复用主密钥或独立填写</span></div></div>
+        <div class="step"><span class="step-num">3</span><div><b>测语音连接</b><span>精准区分鉴权与端点问题</span></div></div>
+      </div>
+
+      <div class="field">
+        <span class="field-label">语音模式</span>
+        <div class="seg" role="group" aria-label="语音模式">
+          <button type="button" data-voice-mode="auto" aria-pressed="true">自动 (auto)</button>
+          <button type="button" data-voice-mode="webrtc_upstream" aria-pressed="false">强制直连 (WebRTC)</button>
+          <button type="button" data-voice-mode="off" aria-pressed="false">关闭（仅文本）</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <span class="field-label">选择语音服务预设</span>
+        <div class="preset-grid" id="voicePresetGrid"></div>
+      </div>
+
+      <div class="callout" id="voiceGuideBox">
+        <b id="voiceGuideTitle">配置步骤</b>
+        <ol id="voiceGuideSteps"></ol>
+        <div id="voiceCompatNote" class="field-sub"></div>
+      </div>
+
+      <div class="grid-2" id="voiceHostRow">
+        <div class="field">
+          <label class="field-label" for="voiceHost" id="voiceHostLabel">业务空间 / Host</label>
+          <input id="voiceHost" class="mono" type="text" placeholder="api.openai.com">
+        </div>
+        <div class="field" id="voiceTransportField">
+          <span class="field-label">传输协议</span>
+          <div class="seg" id="voiceTransportSeg" role="group" aria-label="语音传输协议"></div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="voiceModel">
+          <span>具体语音模型</span>
+          <span class="field-sub" id="voiceModelsCount">可从预设/在线列表选择，或手填任意 ID</span>
+        </label>
+        <div class="input-row">
+          <div class="combo" id="voiceCombo">
+            <input id="voiceModel" class="mono" type="text" autocomplete="off" placeholder="选择或输入语音模型 ID" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="voiceModelList">
+            <div class="combo-list" id="voiceModelList" role="listbox"></div>
+          </div>
+          <button class="btn" id="fetchVoiceBtn" type="button">拉取语音模型</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="voiceUrl">
+          <span>实时语音端点 URL</span>
+          <span class="field-sub" id="voiceUrlModeHint">根据上方预设自动生成</span>
+        </label>
+        <div class="input-row">
+          <input id="voiceUrl" class="mono" type="text" placeholder="https://api.openai.com/v1/realtime?model=gpt-realtime">
+          <button class="btn" id="copyVoiceUrlBtn" type="button">复制地址</button>
+        </div>
+        <div class="hint-line" id="voiceUrlNote"></div>
+      </div>
+
+      <div class="field">
+        <span class="field-label">语音密钥来源</span>
+        <div class="choice-grid">
+          <button class="choice-card" type="button" data-key-source="primary" aria-pressed="true">
+            <b>复用主服务商密钥</b>
+            <span id="reuseKeyDesc">与「文本模型」共用同一个 API Key</span>
+          </button>
+          <button class="choice-card" type="button" data-key-source="custom" aria-pressed="false">
+            <b>独立配置语音密钥</b>
+            <span id="customKeyDesc">单独填语音服务商 Key（不影响主模型）</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="field" id="voiceCustomKeyWrap" hidden>
+        <label class="field-label" for="voiceApiKey">
+          <span>独立语音 API Key</span>
+          <span class="field-sub" id="voiceKeyEnvLabel">SKYDIVING_REALTIME_API_KEY</span>
+        </label>
+        <div class="input-row">
+          <input id="voiceApiKey" type="password" autocomplete="new-password" placeholder="留空保持当前独立密钥不变">
+          <button class="btn" id="toggleVoiceKeyBtn" type="button">显示</button>
+          <button class="btn danger" id="clearVoiceKeyBtn" type="button">清除</button>
+        </div>
+        <div class="hint-line" id="voiceKeyHint">未配置独立语音密钥</div>
+      </div>
+
+      <div class="actions">
+        <button class="btn primary" id="saveVoiceBtn" type="button">保存语音设置</button>
+        <button class="btn" id="testVoiceBtn" type="button">测试语音连接</button>
+        <span class="spacer"></span>
+        <span class="field-sub">保存后 Split-TLS 代理自动热重载</span>
+      </div>
+
+      <div class="result-box" id="voiceResult" hidden></div>
+    </div>
+  </section>
+
+  <!-- TAB 3: STATUS & OPS -->
+  <section class="tab-panel" id="panel-ops" role="tabpanel" aria-labelledby="tab-ops" hidden>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>运行状态与诊断工具</h2>
+          <p>查看代理连接池、Hosts 接管状态与生效配置文件位置。</p>
+        </div>
+        <button class="btn sm" id="refreshStateBtn" type="button">刷新状态</button>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat"><span>当前主模型</span><b id="statPrimary">-</b></div>
+        <div class="stat"><span>语音端点状态</span><b id="statVoice">-</b></div>
+        <div class="stat"><span>连接池复用</span><b id="statPoolHits">-</b></div>
+        <div class="stat"><span>Hosts 接管状态</span><b id="statRoute">-</b></div>
+      </div>
+
+      <div class="hint-line" id="pathsHint">配置文件：-</div>
+
+      <div class="actions">
+        <button class="btn" id="doctorBtn" type="button">运行体检诊断</button>
+        <button class="btn danger" id="rollbackBtn" type="button">回滚 Hosts</button>
+        <button class="btn" id="checkUpdateBtn" type="button">检查更新</button>
+        <button class="btn" id="updateBtn" type="button">一键更新</button>
+        <span class="spacer"></span>
+        <button class="btn sm" id="copyLogBtn" type="button">复制输出</button>
+      </div>
+
+      <div class="hint-line" id="updateStatus">版本检查：未执行</div>
+      <pre id="output">等待操作...</pre>
+    </div>
+  </section>
 </div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
 <script>
 const $ = id => document.getElementById(id);
-let providers = [];
+const KIND_LABELS = {
+  openai_compatible: "OpenAI 兼容",
+  anthropic: "Anthropic",
+  gemini_interactions: "Gemini",
+  ollama: "Ollama 本地",
+};
+const TRANSPORT_LABELS = {
+  auto: "自动",
+  webrtc: "WebRTC (HTTPS)",
+  websocket: "WebSocket (WSS)",
+  http: "HTTP",
+};
 
-function render(s) {
+let appState = null;
+let providers = [];
+let providerBaseDrafts = {};
+let voicePresets = [];
+let activeVoiceMode = "auto";
+let activeVoicePreset = "custom";
+let activeVoiceTransport = "auto";
+let activeKeySource = "primary";
+let lastFetchedModels = { primary: [], secondary: [], voice: [] };
+let toastTimer = null;
+
+function showToast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function isMaskedValue(val) {
+  const s = (val || "").trim();
+  if (!s) return false;
+  return /\*{3,}|•{3,}|\.{3,}\*{2,}|^\[REDACTED\]$/i.test(s);
+}
+
+function normalizePreviewUrl(rawUrl, kind) {
+  const s = (rawUrl || "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    let path = u.pathname.replace(/\/+$/, "");
+    const suffixes = {
+      openai_compatible: ["/chat/completions", "/completions", "/responses", "/models"],
+      anthropic: ["/messages", "/models"],
+      gemini_interactions: ["/interactions", "/models"],
+      ollama: ["/api/chat", "/api/generate", "/api/tags", "/v1/chat/completions", "/v1/models", "/v1"],
+    }[kind] || [];
+    for (const sfx of suffixes) {
+      if (path.toLowerCase().endsWith(sfx)) {
+        path = path.slice(0, -sfx.length).replace(/\/+$/, "");
+        break;
+      }
+    }
+    if (!path) {
+      if (kind === "openai_compatible" || kind === "anthropic") path = "/v1";
+      else if (kind === "gemini_interactions") path = "/v1beta";
+    }
+    const base = `${u.protocol}//${u.host}${path}`;
+    if (kind === "anthropic") return `${base}/messages`;
+    if (kind === "gemini_interactions") return `${base}/interactions`;
+    if (kind === "ollama") return `${base}/api/chat`;
+    return `${base}/chat/completions`;
+  } catch {
+    return "";
+  }
+}
+
+function buildRealtimePreview(preset, hostRaw, modelRaw, customUrl, transport) {
+  const p = (preset || "custom").toLowerCase();
+  const m = (modelRaw || "").trim();
+  const tr = (transport || "auto").toLowerCase();
+  if (p === "custom") return (customUrl || "").trim();
+  const stripHost = r => {
+    let v = (r || "").trim();
+    for (const pfx of ["https://", "http://", "wss://", "ws://"]) {
+      if (v.toLowerCase().startsWith(pfx)) v = v.slice(pfx.length);
+    }
+    return v.split("/")[0].split("?")[0].trim().replace(/\.+$/, "");
+  };
+  if (p === "bailian_cn" || p === "bailian_intl") {
+    const raw = stripHost(hostRaw);
+    if (!raw) return "";
+    const region = p === "bailian_cn" ? "cn-beijing" : "ap-southeast-1";
+    const h = raw.toLowerCase().includes(".maas.aliyuncs.com") ? raw : `${raw}.${region}.maas.aliyuncs.com`;
+    return m
+      ? `https://${h}/api/v1/webrtc/realtime?model=${encodeURIComponent(m)}`
+      : `https://${h}/api/v1/webrtc/realtime`;
+  }
+  if (p === "openai_realtime") {
+    const h = stripHost(hostRaw) || "api.openai.com";
+    const sc = tr === "websocket" ? "wss" : "https";
+    return m ? `${sc}://${h}/v1/realtime?model=${encodeURIComponent(m)}` : `${sc}://${h}/v1/realtime`;
+  }
+  if (p === "gemini_live") {
+    const h = stripHost(hostRaw) || "generativelanguage.googleapis.com";
+    return `wss://${h}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`;
+  }
+  if (p === "openai_compat") {
+    let raw = (hostRaw || "").trim().replace(/\/+$/, "");
+    if (!raw) return "";
+    if (!raw.includes("://")) raw = (tr === "websocket" ? "wss://" : "https://") + raw;
+    try {
+      const u = new URL(raw);
+      let sc = u.protocol.replace(":", "").toLowerCase();
+      if (tr === "websocket") sc = (sc === "http" || sc === "ws") ? "ws" : "wss";
+      else if (tr === "webrtc" || tr === "http") sc = (sc === "http" || sc === "ws") ? "http" : "https";
+      let path = u.pathname.replace(/\/+$/, "");
+      for (const sfx of ["/chat/completions", "/completions", "/responses", "/models", "/realtime/sd", "/realtime"]) {
+        if (path.toLowerCase().endsWith(sfx)) { path = path.slice(0, -sfx.length).replace(/\/+$/, ""); break; }
+      }
+      if (!path) path = "/v1";
+      const base = `${sc}://${u.host}${path}/realtime`;
+      return m ? `${base}?model=${encodeURIComponent(m)}` : base;
+    } catch { return ""; }
+  }
+  return (customUrl || "").trim();
+}
+
+function getProviderMeta(name) {
+  return providers.find(x => x.name === name) || null;
+}
+
+function getPresetMeta(id) {
+  return voicePresets.find(x => x.id === id) || voicePresets[voicePresets.length - 1] || { id: "custom", label: "自定义端点", transports: ["auto"], models: [], steps: [] };
+}
+
+function setPill(el, cls, text) {
+  el.className = "pill" + (cls ? " " + cls : "");
+  const span = el.querySelectorAll("span")[1] || el;
+  span.textContent = text;
+}
+
+function updateKeyHintForProvider(name) {
+  const p = getProviderMeta(name);
+  const el = $("keyHint");
+  el.className = "hint-line";
+  if (!p) { el.textContent = "未检测到密钥"; return; }
+  if (!p.api_key_env) {
+    el.textContent = "当前服务商为本地模式，无需 API Key";
+    el.classList.add("ok");
+  } else if (p.api_key_is_placeholder) {
+    el.textContent = `检测到示例占位符 (${p.api_key_env})，请粘贴真实密钥`;
+    el.classList.add("warn");
+  } else if (p.api_key_set) {
+    el.textContent = `已配置 (${p.api_key_env}: ${p.api_key_hint || "****"}) · 留空保存不会覆盖`;
+    el.classList.add("ok");
+  } else {
+    el.textContent = `未配置 (${p.api_key_env}) · 请粘贴真实密钥`;
+    el.classList.add("warn");
+  }
+}
+
+function updateSecondaryKeyHint() {
+  const p = getProviderMeta($("secondaryProvider").value);
+  const el = $("secondaryKeyHint");
+  if (!p) return;
+  if (!p.api_key_env) el.textContent = "无需密钥";
+  else if (p.api_key_set) el.textContent = `已配置 ${p.api_key_env} (${p.api_key_hint || "****"})`;
+  else el.textContent = `未配置 ${p.api_key_env}`;
+}
+
+function updateBaseUrlPreview() {
+  const p = getProviderMeta($("provider").value);
+  const kind = p ? p.kind : "openai_compatible";
+  $("providerKindPill").textContent = KIND_LABELS[kind] || kind;
+  const full = normalizePreviewUrl($("baseUrl").value, kind);
+  const el = $("baseUrlPreview");
+  el.textContent = "";
+  if (!full) {
+    el.textContent = "请输入合法的 http:// 或 https:// Base URL";
+    return;
+  }
+  const lbl = document.createTextNode("实际请求端点：");
+  const code = document.createElement("code");
+  code.textContent = full;
+  el.appendChild(lbl);
+  el.appendChild(code);
+}
+
+function updateVoiceKeySourceUI() {
+  document.querySelectorAll("[data-key-source]").forEach(btn => {
+    btn.setAttribute("aria-pressed", btn.dataset.keySource === activeKeySource ? "true" : "false");
+  });
+  const p = getProviderMeta($("provider").value);
+  if (p) {
+    if (!p.api_key_env) $("reuseKeyDesc").textContent = "当前主服务商无需密钥";
+    else if (p.api_key_set) $("reuseKeyDesc").textContent = `将使用 ${p.api_key_env} (${p.api_key_hint || "****"})`;
+    else $("reuseKeyDesc").textContent = `注意：主密钥 ${p.api_key_env} 尚未配置`;
+  }
+  const isCustomKey = activeKeySource === "custom";
+  $("voiceCustomKeyWrap").hidden = !isCustomKey;
+  if (appState) {
+    const el = $("voiceKeyHint");
+    el.className = "hint-line";
+    const envName = appState.realtime_api_key_env || "SKYDIVING_REALTIME_API_KEY";
+    $("voiceKeyEnvLabel").textContent = envName;
+    if (appState.realtime_api_key_is_placeholder) {
+      el.textContent = `检测到示例占位符 (${envName})，请粘贴真实语音密钥`;
+      el.classList.add("warn");
+    } else if (appState.realtime_api_key_set) {
+      el.textContent = `已配置 (${envName}: ${appState.realtime_api_key_hint || "****"}) · 留空保存不会覆盖`;
+      el.classList.add("ok");
+    } else {
+      el.textContent = `未配置独立密钥 (${envName})`;
+      el.classList.add("warn");
+    }
+  }
+}
+
+function updateVoiceUrlDisplay() {
+  const isCustom = activeVoicePreset === "custom";
+  $("voiceUrl").readOnly = !isCustom;
+  if (!isCustom) {
+    $("voiceUrl").value = buildRealtimePreview(
+      activeVoicePreset,
+      $("voiceHost").value,
+      $("voiceModel").value,
+      $("voiceUrl").value,
+      activeVoiceTransport
+    );
+    $("voiceUrlModeHint").textContent = "根据上方预设实时生成（切到「自定义端点」可手动编辑）";
+  } else {
+    $("voiceUrlModeHint").textContent = "支持 https://、http://、wss://、ws:// 完整端点";
+  }
+  const u = ($("voiceUrl").value || "").trim();
+  const note = $("voiceUrlNote");
+  note.className = "hint-line";
+  const protoPill = $("voiceProtoPill");
+  if (!u) {
+    protoPill.className = "pill warn";
+    protoPill.textContent = "未填写端点";
+    note.textContent = activeVoiceMode === "off" ? "当前语音模式已关闭（仅使用文本模型）。" : "请填写业务空间/Host 或自定义语音端点 URL。";
+    return;
+  }
+  if (/^wss?:\/\//i.test(u)) {
+    protoPill.className = "pill info";
+    protoPill.textContent = "WebSocket";
+    note.textContent = "当前为 WebSocket 协议：可一键做真实 WS 握手测试；若让 Skydive 桌面端发 HTTP WebRTC 通话，需配 WebRTC 网关。";
+    note.classList.add("warn");
+  } else if (/^https?:\/\//i.test(u)) {
+    protoPill.className = "pill ok";
+    protoPill.textContent = "WebRTC HTTPS";
+    note.textContent = "可直接承接 Skydive /realtime/sd 与 /v1/connect 信令（已有 path 与 ?model=... 会完整保留）。";
+    note.classList.add("ok");
+  } else {
+    protoPill.className = "pill danger";
+    protoPill.textContent = "地址无效";
+    note.textContent = "URL 必须以 https://、http://、wss:// 或 ws:// 开头。";
+    note.classList.add("danger");
+  }
+}
+
+function renderVoicePresets() {
+  const grid = $("voicePresetGrid");
+  grid.textContent = "";
+  voicePresets.forEach(p => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "preset-card";
+    btn.dataset.preset = p.id;
+    btn.setAttribute("aria-pressed", p.id === activeVoicePreset ? "true" : "false");
+    const b = document.createElement("b");
+    b.textContent = p.label;
+    const sp = document.createElement("span");
+    sp.textContent = p.subtitle;
+    btn.appendChild(b);
+    btn.appendChild(sp);
+    btn.addEventListener("click", () => selectVoicePreset(p.id, true));
+    grid.appendChild(btn);
+  });
+}
+
+function renderVoiceTransports(meta) {
+  const wrap = $("voiceTransportField");
+  const seg = $("voiceTransportSeg");
+  seg.textContent = "";
+  const list = meta.transports || ["auto"];
+  if (list.length <= 1) {
+    wrap.hidden = true;
+    activeVoiceTransport = list[0];
+    return;
+  }
+  wrap.hidden = false;
+  if (!list.includes(activeVoiceTransport)) activeVoiceTransport = meta.default_transport || list[0];
+  list.forEach(tr => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = TRANSPORT_LABELS[tr] || tr;
+    b.setAttribute("aria-pressed", tr === activeVoiceTransport ? "true" : "false");
+    b.addEventListener("click", () => {
+      activeVoiceTransport = tr;
+      renderVoiceTransports(meta);
+      updateVoiceUrlDisplay();
+    });
+    seg.appendChild(b);
+  });
+}
+
+function selectVoicePreset(presetId, userTriggered) {
+  activeVoicePreset = presetId;
+  const meta = getPresetMeta(presetId);
+  document.querySelectorAll(".preset-card").forEach(el => {
+    el.setAttribute("aria-pressed", el.dataset.preset === presetId ? "true" : "false");
+  });
+  const isCustom = presetId === "custom";
+  $("voiceHostRow").classList.toggle("grid-2", !isCustom);
+  $("voiceHostRow").hidden = isCustom && (!meta.transports || meta.transports.length <= 1);
+  $("voiceHost").parentElement.hidden = isCustom;
+  if (!isCustom) {
+    $("voiceHostLabel").textContent = meta.host_label || "Host / Base URL";
+    $("voiceHost").placeholder = meta.host_placeholder || "";
+    if (userTriggered && !($("voiceHost").value || "").trim() && meta.default_host) {
+      $("voiceHost").value = meta.default_host;
+    }
+    if (userTriggered && meta.default_host && (presetId === "openai_realtime" || presetId === "gemini_live")) {
+      if (!$("voiceHost").value || $("voiceHost").value.includes("maas.aliyuncs.com")) {
+        $("voiceHost").value = meta.default_host;
+      }
+    }
+  }
+  renderVoiceTransports(meta);
+  if (userTriggered) {
+    activeVoiceTransport = meta.default_transport || activeVoiceTransport;
+    renderVoiceTransports(meta);
+    const presetModels = (meta.models || []).map(id => ({ id, label: id, category: "voice", owned_by: "preset" }));
+    if (!lastFetchedModels.voice.length || presetModels.length) {
+      lastFetchedModels.voice = presetModels;
+    }
+    if (!($("voiceModel").value || "").trim() && meta.models && meta.models.length) {
+      $("voiceModel").value = meta.models[0];
+    }
+    $("voiceModelsCount").textContent = `已载入 ${presetModels.length} 个常用模型，可点击「拉取语音模型」或手填`;
+  }
+  // Guide box
+  $("voiceGuideTitle").textContent = `${meta.label} 配置步骤`;
+  const ol = $("voiceGuideSteps");
+  ol.textContent = "";
+  (meta.steps || []).forEach(line => {
+    const li = document.createElement("li");
+    li.textContent = line;
+    ol.appendChild(li);
+  });
+  $("voiceCompatNote").textContent = meta.skydive_compat || "";
+  updateVoiceUrlDisplay();
+}
+
+function updateVoiceModeUI() {
+  document.querySelectorAll("[data-voice-mode]").forEach(b => {
+    b.setAttribute("aria-pressed", b.dataset.voiceMode === activeVoiceMode ? "true" : "false");
+  });
+  updateVoiceUrlDisplay();
+}
+
+function renderHeaderPills(s) {
+  if (!s.api_key_set) setPill($("textStatusPill"), "warn", `文本：待配密钥`);
+  else setPill($("textStatusPill"), "ok", `文本：${s.primary_model || s.provider}`);
+
+  if (s.voice_mode === "off") setPill($("voiceStatusPill"), "", "语音：已关闭");
+  else if (!s.realtime_upstream_url) setPill($("voiceStatusPill"), "warn", "语音：未配置");
+  else if (!s.realtime_effective_key_set && !/^https?:\/\/(127\.0\.0\.1|localhost)/i.test(s.realtime_upstream_url) && !/^wss?:\/\/(127\.0\.0\.1|localhost)/i.test(s.realtime_upstream_url)) {
+    setPill($("voiceStatusPill"), "warn", "语音：待配密钥");
+  } else setPill($("voiceStatusPill"), "ok", `语音：${s.realtime_model || "已就绪"}`);
+}
+
+function renderState(s) {
+  appState = s;
   providers = s.providers || [];
-  const sel = $("provider");
-  if (!sel.options.length) {
-    providers.forEach(p => {
-      const o = document.createElement("option");
-      o.value = p.name; o.textContent = `${p.name} (${p.kind})`;
-      sel.appendChild(o);
+  voicePresets = s.realtime_presets || [];
+
+  ["provider", "secondaryProvider"].forEach(id => {
+    const sel = $(id);
+    if (!sel.options.length) {
+      providers.forEach(p => {
+        const o = document.createElement("option");
+        o.value = p.name;
+        o.textContent = `${p.name} · ${KIND_LABELS[p.kind] || p.kind}`;
+        sel.appendChild(o);
+      });
+    }
+  });
+
+  $("provider").value = s.provider;
+  $("baseUrl").value = s.base_url || "";
+  providerBaseDrafts[s.provider] = s.base_url || "";
+  $("primaryModel").value = s.primary_model || "";
+  $("primaryThinking").value = s.primary_thinking_level || "";
+  $("dualEnabled").checked = !!s.dual_model_enabled;
+  $("secondaryWrap").hidden = !s.dual_model_enabled;
+  $("secondaryProvider").value = s.secondary_provider || s.provider;
+  $("secondaryBaseUrl").value = s.secondary_base_url || "";
+  $("secondaryModel").value = s.secondary_model || "";
+  $("secondaryThinking").value = s.secondary_thinking_level || "";
+  updateBaseUrlPreview();
+  updateKeyHintForProvider(s.provider);
+  updateSecondaryKeyHint();
+
+  // Voice
+  activeVoiceMode = s.voice_mode || "auto";
+  activeVoicePreset = s.realtime_preset || "custom";
+  activeVoiceTransport = s.realtime_transport || "auto";
+  activeKeySource = (s.realtime_key_source === "custom") ? "custom" : "primary";
+  if (s.realtime_key_source === "auto" && s.realtime_api_key_set) activeKeySource = "custom";
+
+  renderVoicePresets();
+  $("voiceHost").value = s.realtime_host || "";
+  $("voiceModel").value = s.realtime_model || "";
+  $("voiceUrl").value = s.realtime_upstream_url || "";
+  const pm = getPresetMeta(activeVoicePreset);
+  if (!lastFetchedModels.voice.length && pm.models) {
+    lastFetchedModels.voice = pm.models.map(id => ({ id, label: id, category: "voice", owned_by: "preset" }));
+  }
+  selectVoicePreset(activeVoicePreset, false);
+  updateVoiceModeUI();
+  updateVoiceKeySourceUI();
+
+  // Ops
+  $("statPrimary").textContent = s.primary_model || "-";
+  $("statPrimary").title = `${s.provider} / ${s.primary_model || "-"}`;
+  $("statVoice").textContent = s.voice_mode === "off" ? "已关闭" : (s.realtime_upstream_url ? (s.realtime_model || "已配置端点") : "未配置");
+  $("statVoice").title = s.realtime_upstream_url || "";
+  $("statPoolHits").textContent = String((s.connection_pool && s.connection_pool.pool_hits) ?? 0);
+  $("statRoute").textContent = (s.routing && s.routing.has_managed_block) ? "已接管" : ((s.routing && s.routing.journal_state) || "未接管");
+  $("pathsHint").textContent = `配置文件：${s.config_path || "-"} ｜ 密钥文件：${s.env_path || "-"}`;
+
+  renderHeaderPills(s);
+}
+
+/* Searchable Combobox Controller */
+function setupCombobox(inputId, listId, getItems) {
+  const input = $(inputId);
+  const list = $(listId);
+  let activeIdx = -1;
+  let visible = [];
+
+  function close() {
+    list.classList.remove("open");
+    input.setAttribute("aria-expanded", "false");
+    activeIdx = -1;
+  }
+
+  function render(filterText) {
+    const q = (filterText || "").trim().toLowerCase();
+    const all = getItems() || [];
+    visible = q ? all.filter(x => x.id.toLowerCase().includes(q) || (x.label || "").toLowerCase().includes(q)) : all.slice(0, 120);
+    list.textContent = "";
+    activeIdx = -1;
+    if (!all.length) {
+      const empty = document.createElement("div");
+      empty.className = "combo-empty";
+      empty.textContent = "尚未拉取模型列表：可点击右侧按钮在线拉取，或直接输入自定义模型 ID。";
+      list.appendChild(empty);
+      return;
+    }
+    const meta = document.createElement("div");
+    meta.className = "combo-meta";
+    meta.textContent = q
+      ? `匹配 ${visible.length} / ${all.length} 个模型（直接输入也可作为自定义 ID）`
+      : `共 ${all.length} 个可选模型（可输入关键字筛选，或直接手填任意 ID）`;
+    list.appendChild(meta);
+    if (!visible.length) {
+      const empty = document.createElement("div");
+      empty.className = "combo-empty";
+      empty.textContent = `未找到匹配项；将直接使用自定义模型 ID：${filterText}`;
+      list.appendChild(empty);
+      return;
+    }
+    visible.forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = "combo-opt";
+      row.setAttribute("role", "option");
+      const mid = document.createElement("span");
+      mid.className = "mid";
+      mid.textContent = item.id;
+      const tag = document.createElement("span");
+      tag.className = "tag" + (item.category === "voice" ? " voice" : "");
+      tag.textContent = item.category === "voice" ? "语音" : (item.owned_by === "preset" ? "预设" : "文本");
+      row.appendChild(mid);
+      row.appendChild(tag);
+      row.addEventListener("mousedown", e => {
+        e.preventDefault();
+        input.value = item.id;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        close();
+      });
+      list.appendChild(row);
     });
   }
-  sel.value = s.provider;
-  $("primaryModel").value = s.primary_model || "";
-  $("baseUrl").value = s.base_url || "";
-  $("dualEnabled").checked = !!s.dual_model_enabled;
-  $("secondaryModel").value = s.secondary_model || "";
-  $("secondaryWrap").style.display = s.dual_model_enabled ? "grid" : "none";
-  $("keyHint").textContent = s.api_key_env
-    ? (s.api_key_set ? `已配置 (${s.api_key_env}: ${s.api_key_hint || "****"})` : `未配置 (${s.api_key_env})`)
-    : "当前提供商无需 API Key";
-  $("poolHits").textContent = (s.connection_pool && s.connection_pool.pool_hits) ?? 0;
-  $("traceDrops").textContent = (s.trace && s.trace.dropped_events) ?? 0;
-  $("routeState").textContent = (s.routing && s.routing.journal_state) || "none";
+
+  function highlight(idx) {
+    const opts = list.querySelectorAll(".combo-opt");
+    opts.forEach((o, i) => o.classList.toggle("active", i === idx));
+    if (opts[idx]) opts[idx].scrollIntoView({ block: "nearest" });
+  }
+
+  input.addEventListener("focus", () => {
+    render(input.value);
+    list.classList.add("open");
+    input.setAttribute("aria-expanded", "true");
+  });
+  input.addEventListener("input", () => {
+    render(input.value);
+    list.classList.add("open");
+    input.setAttribute("aria-expanded", "true");
+  });
+  input.addEventListener("blur", () => setTimeout(close, 120));
+  input.addEventListener("keydown", e => {
+    if (!list.classList.contains("open")) {
+      if (e.key === "ArrowDown") { render(input.value); list.classList.add("open"); input.setAttribute("aria-expanded", "true"); }
+      return;
+    }
+    if (e.key === "Escape") { close(); return; }
+    if (e.key === "ArrowDown" && visible.length) {
+      e.preventDefault();
+      activeIdx = (activeIdx + 1) % visible.length;
+      highlight(activeIdx);
+    } else if (e.key === "ArrowUp" && visible.length) {
+      e.preventDefault();
+      activeIdx = (activeIdx - 1 + visible.length) % visible.length;
+      highlight(activeIdx);
+    } else if (e.key === "Enter" && activeIdx >= 0 && visible[activeIdx]) {
+      e.preventDefault();
+      input.value = visible[activeIdx].id;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      close();
+    }
+  });
+  return { openAndShow: () => { input.focus(); render(""); list.classList.add("open"); input.setAttribute("aria-expanded", "true"); } };
+}
+
+function renderResultCard(elId, res, fallbackTitle) {
+  const box = $(elId);
+  box.hidden = false;
+  const ok = !!res.ok;
+  const isWarn = ok && res.reachability === "reachable_auth_ok";
+  box.className = "result-box " + (isWarn ? "warn" : ok ? "ok" : "danger");
+  box.textContent = "";
+
+  const head = document.createElement("div");
+  head.className = "result-head";
+  const title = document.createElement("span");
+  title.textContent = res.message || fallbackTitle;
+  const badge = document.createElement("span");
+  badge.className = "pill " + (isWarn ? "warn" : ok ? "ok" : "danger");
+  badge.textContent = isWarn ? "可达·鉴权通过" : ok ? "连通成功" : (res.status_code ? `HTTP ${res.status_code}` : "失败");
+  head.appendChild(title);
+  head.appendChild(badge);
+  box.appendChild(head);
+
+  const meta = document.createElement("div");
+  meta.className = "result-meta";
+  const pairs = [];
+  if (res.protocol) pairs.push(`协议：${res.protocol}`);
+  if (res.latency_ms !== undefined) pairs.push(`耗时：${res.latency_ms} ms`);
+  if (res.auth_header) pairs.push(`鉴权头：${res.auth_header}`);
+  if (res.auth_source) pairs.push(`密钥来源：${res.auth_source}`);
+  if (res.endpoint) pairs.push(`端点：${res.endpoint}`);
+  if (res.reply_preview) pairs.push(`回复预览：${res.reply_preview}`);
+  pairs.forEach(txt => {
+    const sp = document.createElement("span");
+    sp.textContent = txt;
+    meta.appendChild(sp);
+  });
+  if (pairs.length) box.appendChild(meta);
+
+  if (res.hint) {
+    const hint = document.createElement("div");
+    hint.className = "result-hint";
+    hint.textContent = res.hint;
+    box.appendChild(hint);
+  }
+  if (res.raw_detail) {
+    const det = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = "查看上游原始响应详情（已自动脱敏）";
+    const pre = document.createElement("pre");
+    pre.textContent = res.raw_detail;
+    det.appendChild(sum);
+    det.appendChild(pre);
+    box.appendChild(det);
+  }
 }
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
   const d = await r.json();
-  if (!r.ok) throw new Error(d.error || r.statusText);
+  if (!r.ok) {
+    const err = new Error(d.error || d.message || r.statusText);
+    err.payload = d;
+    throw err;
+  }
   return d;
 }
 
+/* Tab switching */
+const TAB_IDS = ["text", "voice", "ops"];
+function switchTab(name) {
+  TAB_IDS.forEach(t => {
+    const btn = $("tab-" + t);
+    const panel = $("panel-" + t);
+    const active = t === name;
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+    panel.hidden = !active;
+  });
+}
+TAB_IDS.forEach(t => $("tab-" + t).addEventListener("click", () => switchTab(t)));
+
+/* Comboboxes */
+const primaryCombo = setupCombobox("primaryModel", "primaryModelList", () => lastFetchedModels.primary);
+const secondaryCombo = setupCombobox("secondaryModel", "secondaryModelList", () => lastFetchedModels.secondary);
+const voiceCombo = setupCombobox("voiceModel", "voiceModelList", () => lastFetchedModels.voice);
+
+/* Text model events */
 $("provider").addEventListener("change", () => {
-  const p = providers.find(x => x.name === $("provider").value);
-  if (p) $("baseUrl").value = p.base_url;
+  const name = $("provider").value;
+  const p = getProviderMeta(name);
+  if (p) $("baseUrl").value = providerBaseDrafts[name] || p.base_url;
+  updateBaseUrlPreview();
+  updateKeyHintForProvider(name);
+  updateVoiceKeySourceUI();
 });
+$("baseUrl").addEventListener("input", () => {
+  providerBaseDrafts[$("provider").value] = $("baseUrl").value;
+  updateBaseUrlPreview();
+});
+$("secondaryProvider").addEventListener("change", updateSecondaryKeyHint);
 $("dualEnabled").addEventListener("change", () => {
-  $("secondaryWrap").style.display = $("dualEnabled").checked ? "grid" : "none";
+  $("secondaryWrap").hidden = !$("dualEnabled").checked;
 });
+$("toggleKeyBtn").addEventListener("click", () => {
+  const inp = $("apiKey");
+  const show = inp.type === "password";
+  inp.type = show ? "text" : "password";
+  $("toggleKeyBtn").textContent = show ? "隐藏" : "显示";
+});
+$("clearKeyBtn").addEventListener("click", async () => {
+  try {
+    const d = await api("/skydiving/ui/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: $("provider").value, clear_api_key: true }),
+    });
+    $("apiKey").value = "";
+    renderState(d);
+    showToast("已清除当前服务商密钥");
+  } catch (e) { showToast("清除失败: " + e.message); }
+});
+
+async function fetchModelsFor(role) {
+  const isSec = role === "secondary";
+  const btn = $(isSec ? "fetchSecondaryBtn" : "fetchPrimaryBtn");
+  const countEl = $(isSec ? "secondaryModelsCount" : "primaryModelsCount");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "拉取中…";
+  try {
+    const payload = isSec
+      ? {
+          role: "secondary",
+          provider: $("secondaryProvider").value,
+          base_url: $("secondaryBaseUrl").value.trim(),
+          api_key: isMaskedValue($("secondaryApiKey").value) ? "" : $("secondaryApiKey").value.trim(),
+        }
+      : {
+          role: "primary",
+          provider: $("provider").value,
+          base_url: $("baseUrl").value.trim(),
+          api_key: isMaskedValue($("apiKey").value) ? "" : $("apiKey").value.trim(),
+        };
+    const d = await api("/skydiving/ui/api/models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    lastFetchedModels[role] = d.models || [];
+    countEl.textContent = `已拉取 ${d.count} 个模型（${d.latency_ms} ms）`;
+    showToast(`已拉取 ${d.count} 个模型`);
+    (isSec ? secondaryCombo : primaryCombo).openAndShow();
+  } catch (e) {
+    const p = e.payload || {};
+    countEl.textContent = `拉取失败：${p.error || e.message}`;
+    if (!isSec) renderResultCard("textResult", { ok: false, status_code: p.status_code, endpoint: p.source_url, message: p.error || e.message, hint: p.hint, raw_detail: p.raw_detail }, "模型列表拉取失败");
+    showToast("拉取模型失败");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+$("fetchPrimaryBtn").addEventListener("click", () => fetchModelsFor("primary"));
+$("fetchSecondaryBtn").addEventListener("click", () => fetchModelsFor("secondary"));
+
 $("saveBtn").addEventListener("click", async () => {
+  const rawKey = $("apiKey").value.trim();
+  const rawSecKey = $("secondaryApiKey").value.trim();
+  if (isMaskedValue(rawKey) || isMaskedValue(rawSecKey)) {
+    renderResultCard("textResult", { ok: false, message: "检测到脱敏星号字符串，已阻止覆盖原有真实密钥。", hint: "请保持密钥框留空（保留原密钥），或粘贴完整的新密钥。" }, "阻止覆盖");
+    return;
+  }
+  const btn = $("saveBtn");
+  btn.disabled = true;
   try {
     const s = await api("/skydiving/ui/api/config", {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         provider: $("provider").value,
-        base_url: $("baseUrl").value,
-        primary_model: $("primaryModel").value,
-        api_key: $("apiKey").value,
+        base_url: $("baseUrl").value.trim(),
+        primary_model: $("primaryModel").value.trim(),
+        primary_thinking_level: $("primaryThinking").value,
+        api_key: rawKey,
         dual_model_enabled: $("dualEnabled").checked,
-        secondary_model: $("secondaryModel").value
-      })
+        secondary_provider: $("secondaryProvider").value,
+        secondary_base_url: $("secondaryBaseUrl").value.trim(),
+        secondary_model: $("secondaryModel").value.trim(),
+        secondary_thinking_level: $("secondaryThinking").value,
+        secondary_api_key: rawSecKey,
+      }),
     });
     $("apiKey").value = "";
-    render(s);
-    $("output").textContent = "已保存配置并写入本地 .env（密钥已脱敏隐藏）。";
-  } catch (e) { $("output").textContent = "保存失败: " + e.message; }
+    $("secondaryApiKey").value = "";
+    renderState(s);
+    const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join("；") : "配置已写入配置文件与 .env，并立即热生效。";
+    renderResultCard("textResult", { ok: true, message: "文本模型配置已保存", hint: warnText }, "已保存");
+    showToast("已保存并热生效");
+  } catch (e) {
+    renderResultCard("textResult", { ok: false, message: "保存失败：" + e.message, hint: "请检查 Base URL、模型 ID 和思考档位是否合法。" }, "保存失败");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("testTextBtn").addEventListener("click", async () => {
+  const btn = $("testTextBtn");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  try {
+    const res = await api("/skydiving/ui/api/test-model", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: $("provider").value,
+        base_url: $("baseUrl").value.trim(),
+        model: $("primaryModel").value.trim(),
+        thinking_level: $("primaryThinking").value,
+        api_key: isMaskedValue($("apiKey").value) ? "" : $("apiKey").value.trim(),
+      }),
+    });
+    renderResultCard("textResult", res, "文本模型测试");
+    showToast(res.ok ? "文本模型连通成功" : "文本模型连接失败");
+  } catch (e) {
+    renderResultCard("textResult", { ok: false, message: "测试请求失败：" + e.message }, "测试失败");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+/* Voice model events */
+document.querySelectorAll("[data-voice-mode]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    activeVoiceMode = btn.dataset.voiceMode;
+    updateVoiceModeUI();
+  });
+});
+document.querySelectorAll("[data-key-source]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    activeKeySource = btn.dataset.keySource;
+    updateVoiceKeySourceUI();
+  });
+});
+$("voiceHost").addEventListener("input", updateVoiceUrlDisplay);
+$("voiceModel").addEventListener("input", updateVoiceUrlDisplay);
+$("voiceUrl").addEventListener("input", () => {
+  if (activeVoicePreset === "custom") updateVoiceUrlDisplay();
+});
+$("toggleVoiceKeyBtn").addEventListener("click", () => {
+  const inp = $("voiceApiKey");
+  const show = inp.type === "password";
+  inp.type = show ? "text" : "password";
+  $("toggleVoiceKeyBtn").textContent = show ? "隐藏" : "显示";
+});
+$("clearVoiceKeyBtn").addEventListener("click", async () => {
+  try {
+    const d = await api("/skydiving/ui/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear_realtime_api_key: true }),
+    });
+    $("voiceApiKey").value = "";
+    renderState(d);
+    showToast("已清除独立语音密钥");
+  } catch (e) { showToast("清除失败: " + e.message); }
+});
+$("copyVoiceUrlBtn").addEventListener("click", async () => {
+  const txt = $("voiceUrl").value.trim();
+  if (!txt) { showToast("没有可复制的端点地址"); return; }
+  try {
+    await navigator.clipboard.writeText(txt);
+    showToast("已复制端点地址");
+  } catch { showToast("浏览器不允许自动复制，请手动选择复制"); }
+});
+
+$("fetchVoiceBtn").addEventListener("click", async () => {
+  const btn = $("fetchVoiceBtn");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "拉取中…";
+  try {
+    const d = await api("/skydiving/ui/api/voice-models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        preset: activeVoicePreset,
+        host: $("voiceHost").value.trim(),
+        upstream_url: $("voiceUrl").value.trim(),
+        key_source: activeKeySource,
+        api_key: isMaskedValue($("voiceApiKey").value) ? "" : $("voiceApiKey").value.trim(),
+      }),
+    });
+    lastFetchedModels.voice = d.models || [];
+    $("voiceModelsCount").textContent = d.source === "online"
+      ? `已在线拉取 ${d.count} 个模型（语音模型已置顶，${d.latency_ms} ms）`
+      : `已展示 ${d.count} 个推荐语音模型（${d.note || "可手填任意 ID"}）`;
+    showToast(d.source === "online" ? `已拉取 ${d.count} 个模型` : "已加载预设语音模型");
+    voiceCombo.openAndShow();
+  } catch (e) {
+    const p = e.payload || {};
+    $("voiceModelsCount").textContent = `拉取失败：${p.error || e.message}`;
+    renderResultCard("voiceResult", { ok: false, protocol: "模型列表", endpoint: p.source_url, status_code: p.status_code, message: p.error || e.message, hint: p.hint, raw_detail: p.raw_detail }, "语音模型拉取失败");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+$("saveVoiceBtn").addEventListener("click", async () => {
+  const rawRtKey = $("voiceApiKey").value.trim();
+  if (isMaskedValue(rawRtKey)) {
+    renderResultCard("voiceResult", { ok: false, message: "检测到脱敏星号字符串，已阻止覆盖独立语音密钥。", hint: "留空即可保持现有密钥不变。" }, "阻止覆盖");
+    return;
+  }
+  const btn = $("saveVoiceBtn");
+  btn.disabled = true;
+  try {
+    const s = await api("/skydiving/ui/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        voice_mode: activeVoiceMode,
+        realtime_preset: activeVoicePreset,
+        realtime_transport: activeVoiceTransport,
+        realtime_host: $("voiceHost").value.trim(),
+        realtime_model: $("voiceModel").value.trim(),
+        realtime_upstream_url: $("voiceUrl").value.trim(),
+        realtime_key_source: activeKeySource,
+        realtime_api_key: activeKeySource === "custom" ? rawRtKey : "",
+      }),
+    });
+    $("voiceApiKey").value = "";
+    renderState(s);
+    const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join("；") : "语音设置已保存并热重载至 Split-TLS 代理。";
+    renderResultCard("voiceResult", { ok: true, message: "语音模型配置已保存", hint: warnText }, "已保存");
+    showToast("语音设置已保存并热生效");
+  } catch (e) {
+    renderResultCard("voiceResult", { ok: false, message: "保存失败：" + e.message, hint: "请确认语音端点 URL 以 https://、http://、wss:// 或 ws:// 开头。" }, "保存失败");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("testVoiceBtn").addEventListener("click", async () => {
+  const btn = $("testVoiceBtn");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  try {
+    const res = await api("/skydiving/ui/api/test-voice", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        voice_mode: activeVoiceMode,
+        upstream_url: $("voiceUrl").value.trim(),
+        model: $("voiceModel").value.trim(),
+        key_source: activeKeySource,
+        api_key: (activeKeySource === "custom" && !isMaskedValue($("voiceApiKey").value)) ? $("voiceApiKey").value.trim() : "",
+      }),
+    });
+    renderResultCard("voiceResult", res, "语音连接测试");
+    showToast(res.ok ? "语音连接测试通过" : "语音连接测试失败");
+  } catch (e) {
+    renderResultCard("voiceResult", { ok: false, message: "测试请求失败：" + e.message }, "测试失败");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+/* Ops events */
+$("refreshStateBtn").addEventListener("click", () => {
+  api("/skydiving/ui/api/state").then(s => { renderState(s); showToast("状态已刷新"); }).catch(e => { $("output").textContent = e.message; });
 });
 $("doctorBtn").addEventListener("click", async () => {
   try {
-    const d = await api("/skydiving/ui/api/doctor", {method: "POST"});
+    const d = await api("/skydiving/ui/api/doctor", { method: "POST" });
     $("output").textContent = JSON.stringify(d, null, 2);
   } catch (e) { $("output").textContent = "诊断失败: " + e.message; }
 });
 $("rollbackBtn").addEventListener("click", async () => {
   try {
-    const d = await api("/skydiving/ui/api/rollback", {method: "POST"});
+    const d = await api("/skydiving/ui/api/rollback", { method: "POST" });
     $("output").textContent = JSON.stringify(d, null, 2);
+    api("/skydiving/ui/api/state").then(renderState).catch(() => {});
   } catch (e) { $("output").textContent = "回滚失败: " + e.message; }
 });
 $("checkUpdateBtn").addEventListener("click", async () => {
@@ -433,8 +2369,8 @@ $("updateBtn").addEventListener("click", async () => {
   try {
     const d = await api("/skydiving/ui/api/update", {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({dry_run: false})
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dry_run: false }),
     });
     $("updateStatus").textContent = d.status === "updated"
       ? `已更新至 v${d.updated_to}，请重启 Skydiving`
@@ -442,7 +2378,16 @@ $("updateBtn").addEventListener("click", async () => {
     $("output").textContent = JSON.stringify(d, null, 2);
   } catch (e) { $("output").textContent = "更新失败: " + e.message; }
 });
-api("/skydiving/ui/api/state").then(render).catch(e => { $("output").textContent = e.message; });
+$("copyLogBtn").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText($("output").textContent);
+    showToast("已复制诊断输出");
+  } catch { showToast("无法自动复制"); }
+});
+
+api("/skydiving/ui/api/state").then(renderState).catch(e => {
+  $("output").textContent = "读取状态失败: " + e.message;
+});
 </script>
 </body>
 </html>

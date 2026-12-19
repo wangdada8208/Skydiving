@@ -102,6 +102,7 @@ def run_up(
     ca_scope: str = "user",
     start_server: bool = True,
     serve_fn: Callable[[SkydivingConfig], None] | None = None,
+    config_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """One-command start: recover -> CA check/plan -> apply routes -> serve with auto-rollback."""
     plat = normalize_platform(platform_name)
@@ -145,7 +146,7 @@ def run_up(
         if serve_fn is not None:
             serve_fn(config)
             return
-        srv = create_server(config)
+        srv = create_server(config, config_path=config_path)
         print(f"Skydiving listening on http://{config.server.host}:{config.server.port} (Ctrl+C to stop & rollback)", flush=True)
         prev_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))

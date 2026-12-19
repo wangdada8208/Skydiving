@@ -10,7 +10,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .config import MODEL_THINKING_RULES, SkydivingConfig, load_effective_env
+from .config import (
+    MODEL_THINKING_RULES,
+    SkydivingConfig,
+    is_placeholder_secret,
+    load_effective_env,
+    slot_api_key_env,
+    slot_base_url,
+)
 from .platform_ops import (
     default_ca_cert_path, default_config_dir, default_hosts_file, default_state_dir,
     default_trace_dir, detect_skydive_install, is_admin, normalize_platform,
@@ -46,10 +53,15 @@ def run_doctor(
 
     def _slot(s: Any) -> dict[str, Any]:
         p = config.providers[s.provider]
+        key_env = slot_api_key_env(config, s)
+        raw_env_val = env_map.get(key_env, "").strip() if key_env else ""
         return {
-            "provider": s.provider, "model": s.model, "thinking_level": s.thinking_level,
+            "provider": s.provider, "kind": p.kind, "model": s.model, "thinking_level": s.thinking_level,
+            "base_url": slot_base_url(config, s),
             "supported_thinking_levels": list(MODEL_THINKING_RULES.get(s.model.strip().lower(), ())),
-            "api_key_env": p.api_key_env, "api_key_configured": p.has_api_key(env_map),
+            "api_key_env": key_env,
+            "api_key_configured": p.has_api_key(env_map, override_env=s.api_key_env_override),
+            "api_key_is_placeholder": bool(key_env and raw_env_val and is_placeholder_secret(raw_env_val)),
         }
 
     notes: list[str] = []
@@ -64,8 +76,15 @@ def run_doctor(
         if role == "Secondary" and not config.dual_model.enabled:
             continue
         prov = config.providers[slot.provider]
-        if not prov.has_api_key(env_map):
-            notes.append(f"{role} provider '{slot.provider}' API key env '{prov.api_key_env}' is not set.")
+        key_env = slot_api_key_env(config, slot)
+        raw_val = env_map.get(key_env, "").strip() if key_env else ""
+        if key_env and raw_val and is_placeholder_secret(raw_val):
+            notes.append(f"{role} provider '{slot.provider}' API key env '{key_env}' still contains a template placeholder value; replace it with a real key.")
+        elif not prov.has_api_key(env_map, override_env=slot.api_key_env_override):
+            notes.append(f"{role} provider '{slot.provider}' API key env '{key_env}' is not set.")
+
+    primary_env = slot_api_key_env(config, config.dual_model.primary)
+    rt_source, rt_active_env, rt_active_val = config.realtime.active_key_info(primary_key_env=primary_env, env=env_map)
 
     return {
         "status": "warn" if warnings else "ok", "warnings": warnings, "notes": notes,
@@ -91,12 +110,16 @@ def run_doctor(
         "dual_model": {"enabled": config.dual_model.enabled, "primary": _slot(config.dual_model.primary), "secondary": _slot(config.dual_model.secondary)},
         "realtime": {
             "voice_mode": config.realtime.voice_mode,
+            "preset": config.realtime.preset,
+            "transport": config.realtime.transport,
+            "model": config.realtime.model,
+            "upstream_url": config.realtime.upstream_url,
             "upstream_configured": bool(config.realtime.upstream_url.strip()),
             "api_key_env": config.realtime.api_key_env,
-            "realtime_api_key_configured": config.realtime.has_api_key(
-                primary_key_env=config.providers[config.dual_model.primary.provider].api_key_env,
-                env=env_map,
-            ),
+            "key_source": config.realtime.key_source,
+            "active_key_source": rt_source,
+            "active_key_env": rt_active_env,
+            "realtime_api_key_configured": bool(rt_active_val),
         },
         "routing": mgr.status(),
         "trace_dir": default_trace_dir(plat, env) if is_win else str(Path(config.trace.dir).expanduser()),

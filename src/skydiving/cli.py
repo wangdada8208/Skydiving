@@ -13,7 +13,9 @@ from pathlib import Path
 
 from .config import ConfigError, load_config, load_effective_env
 from .doctor import run_doctor
+from .certs import ensure_host_leaf_cert
 from .lifecycle import ensure_config_file, ensure_local_ca, run_down, run_up
+from .split_proxy import Socks5ProxyServer, SplitTLSServer
 from .platform_ops import build_ca_trust_commands, default_ca_cert_path, default_hosts_file, normalize_platform
 from .router import DualModelRouter
 from .routes import TransactionalRouteManager
@@ -118,7 +120,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif cmd == "ca-init":
         plat = normalize_platform(args.platform)
         ca_p = default_ca_cert_path("win32") if plat == "win32" and cfg.routing.ca_cert_path.startswith("~") else cfg.routing.ca_cert_path
-        res = ensure_local_ca(Path(ca_p).expanduser(), apply=True)
+        ca_path_obj = Path(ca_p).expanduser()
+        res = ensure_local_ca(ca_path_obj, apply=True)
+        if res.get("status") in ("exists", "generated"):
+            primary_host = cfg.server.target_hosts[0] if cfg.server.target_hosts else "chatgpt.com"
+            res["leaf_cert"] = ensure_host_leaf_cert(primary_host, ca_path_obj, apply=True)
         res["trust_commands"] = build_ca_trust_commands(ca_p, platform_name=plat, scope=args.scope)
         _out(res)
         return 0 if res.get("status") in ("exists", "generated") else 1
@@ -166,12 +172,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg.server.host = args.host or cfg.server.host
         cfg.server.port = args.port or cfg.server.port
         srv = create_server(cfg, config_path=ensure_config_file(args.config))
-        print(f"Skydiving listening on http://{cfg.server.host}:{cfg.server.port}", flush=True)
+        split_srv: SplitTLSServer | None = None
+        socks_srv: Socks5ProxyServer | None = None
+        try:
+            split_srv = SplitTLSServer(cfg, host=cfg.server.host, port=cfg.server.split_tls_port)
+            tls_port = split_srv.start()
+            socks_srv = Socks5ProxyServer(
+                host=cfg.server.host,
+                port=cfg.server.socks5_port,
+                split_tls_host=cfg.server.host,
+                split_tls_port=tls_port,
+                target_hosts=cfg.server.target_hosts,
+            )
+            socks_port = socks_srv.start()
+            print(
+                f"Skydiving listening on http://{cfg.server.host}:{cfg.server.port} "
+                f"| Split-TLS https://{cfg.server.host}:{tls_port} "
+                f"| SOCKS5 socks5://{cfg.server.host}:{socks_port}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"Skydiving listening on http://{cfg.server.host}:{cfg.server.port} (Split-TLS/SOCKS5 unavailable: {exc})", flush=True)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            if socks_srv is not None:
+                socks_srv.stop()
+            if split_srv is not None:
+                split_srv.stop()
             srv.server_close()
     else:
         return 1

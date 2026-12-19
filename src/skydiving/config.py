@@ -121,6 +121,12 @@ class TraceConfig:
     redact_secrets: bool = True
 
 
+@dataclass(slots=True)
+class RealtimeConfig:
+    upstream_url: str = ""
+    voice_mode: str = "auto"  # auto | webrtc_upstream | http_fallback
+
+
 def default_providers() -> dict[str, ProviderConfig]:
     return {n: ProviderConfig(n, k, u, e, m, s) for n, k, u, e, m, s in _PROVIDER_SPECS}
 
@@ -131,6 +137,7 @@ class SkydivingConfig:
     dual_model: DualModelConfig = field(default_factory=DualModelConfig)
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     trace: TraceConfig = field(default_factory=TraceConfig)
+    realtime: RealtimeConfig = field(default_factory=RealtimeConfig)
     providers: dict[str, ProviderConfig] = field(default_factory=default_providers)
 
     def validate(self) -> list[str]:
@@ -208,6 +215,10 @@ class SkydivingConfig:
             "trace": {
                 "enabled": self.trace.enabled, "dir": self.trace.dir,
                 "max_sessions": self.trace.max_sessions, "redact_secrets": self.trace.redact_secrets,
+            },
+            "realtime": {
+                "upstream_url": self.realtime.upstream_url,
+                "voice_mode": self.realtime.voice_mode,
             },
             "providers": {
                 n: {
@@ -386,6 +397,8 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
         })
     if tr := raw.get("trace"):
         _copy_fields(cfg.trace, tr, {"enabled": bool, "dir": str, "max_sessions": int, "redact_secrets": bool})
+    if rt := raw.get("realtime"):
+        _copy_fields(cfg.realtime, rt, {"upstream_url": str, "voice_mode": str})
     for name, praw in (raw.get("providers") or {}).items():
         ex = cfg.providers.get(name)
         cfg.providers[name] = ProviderConfig(
@@ -399,6 +412,10 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
 
 
 def _apply_env(cfg: SkydivingConfig, env: dict[str, str]) -> None:
+    if v := env.get("SKYDIVING_REALTIME_URL"):
+        cfg.realtime.upstream_url = v.strip()
+    if v := env.get("SKYDIVING_VOICE_MODE"):
+        cfg.realtime.voice_mode = v.strip()
     mapping: tuple[tuple[str, Any, str, Any], ...] = (
         ("SKYDIVING_HOST", cfg.server, "host", str.strip),
         ("SKYDIVING_PORT", cfg.server, "port", int),

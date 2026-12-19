@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from .certs import ensure_local_ca as _ensure_local_ca_impl
 from .config import SkydivingConfig
 from .platform_ops import (
     build_ca_trust_commands,
@@ -61,29 +62,8 @@ def _make_manager(config: SkydivingConfig, plat: str) -> TransactionalRouteManag
 
 
 def ensure_local_ca(ca_cert_path: Path, *, apply: bool) -> dict[str, Any]:
-    """Ensure local Root CA cert exists; generate via openssl when apply=True and available."""
-    if ca_cert_path.is_file():
-        return {"status": "exists", "path": str(ca_cert_path), "generated": False}
-    if not apply:
-        return {"status": "missing_dry_run", "path": str(ca_cert_path), "generated": False}
-    openssl = shutil.which("openssl")
-    if not openssl:
-        return {"status": "openssl_unavailable", "path": str(ca_cert_path), "generated": False, "note": "Install OpenSSL to auto-generate a local Root CA cert."}
-    ca_cert_path.parent.mkdir(parents=True, exist_ok=True)
-    key_path = ca_cert_path.with_suffix(".key")
-    cmd = [
-        openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
-        "-keyout", str(key_path), "-out", str(ca_cert_path),
-        "-subj", "/CN=Skydiving Local CA",
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        return {"status": "generation_failed", "path": str(ca_cert_path), "generated": False, "error": res.stderr.strip()[:300]}
-    try:
-        os.chmod(key_path, 0o600)
-    except OSError:
-        pass
-    return {"status": "generated", "path": str(ca_cert_path), "key_path": str(key_path), "generated": True}
+    """Ensure local Root CA cert exists; delegates to certs.ensure_local_ca."""
+    return _ensure_local_ca_impl(ca_cert_path, apply=apply)
 
 
 def _pid_file(state_dir: str | Path) -> Path:

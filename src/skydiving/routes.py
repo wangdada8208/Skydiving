@@ -101,8 +101,8 @@ def render_pf_anchor(anchor_name: str, split_tls_port: int, intercept_user: str 
     uc = f" user {intercept_user}" if intercept_user else ""
     return (
         f"# Skydiving managed pf anchor: {anchor_name}\n"
-        f"rdr pass on lo0 inet proto tcp from any to 127.0.0.1 port 443{uc} -> 127.0.0.1 port {split_tls_port}\n"
-        f"rdr pass on lo0 inet6 proto tcp from any to ::1 port 443{uc} -> ::1 port {split_tls_port}\n"
+        f"rdr on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 443{uc} -> 127.0.0.1 port {split_tls_port}\n"
+        f"rdr on lo0 inet6 proto tcp from ::1 to ::1 port 443{uc} -> ::1 port {split_tls_port}\n"
     )
 
 

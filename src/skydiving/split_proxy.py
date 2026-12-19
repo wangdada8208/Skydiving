@@ -1,0 +1,433 @@
+"""Pure-stdlib Split-TLS (:8443), SOCKS5 (:1086), passthrough, and Skydive protocol bridge."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import select
+import socket
+import socketserver
+import ssl
+import struct
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+from .certs import create_ssl_context_for_host
+from .config import SkydivingConfig
+
+# Exact Skydive desktop paths intercepted locally on target_hosts (e.g. chatgpt.com).
+# Everything else on chatgpt.com (auth/login/chat/CDN) passes through transparently.
+INTERCEPTED_EXACT_PATHS = frozenset({
+    "/healthz",
+    "/robots.txt",
+    "/backend-api/tbo/primary",
+    "/backend-api/wham/usage",
+    "/ces/v1/rgstr",
+    "/realtime/sd",
+    "/v1/connect",
+})
+
+_HOP_BY_HOP = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "content-length",
+})
+
+
+def is_intercepted_path(raw_path: str) -> bool:
+    """Return True only for Skydive protocol/preflight paths."""
+    path = urllib.parse.urlsplit(raw_path).path
+    return path in INTERCEPTED_EXACT_PATHS
+
+
+def _read_http_request(conn: socket.socket) -> tuple[str, str, str, dict[str, str], bytes] | None:
+    """Read a single HTTP/1.x request from a TLS/TCP socket."""
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+        if len(buf) > 10 * 1024 * 1024:
+            return None
+    header_raw, rest = bytes(buf).split(b"\r\n\r\n", 1)
+    lines = header_raw.decode("iso-8859-1", errors="replace").split("\r\n")
+    if not lines or len(lines[0].split(" ")) < 3:
+        return None
+    method, target, version = lines[0].split(" ", 2)
+    headers: dict[str, str] = {}
+    for ln in lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    content_length = 0
+    if "content-length" in headers:
+        try:
+            content_length = max(0, int(headers["content-length"]))
+        except ValueError:
+            content_length = 0
+    body = bytearray(rest)
+    while len(body) < content_length:
+        chunk = conn.recv(min(65536, content_length - len(body)))
+        if not chunk:
+            break
+        body.extend(chunk)
+    return method.upper(), target, version, headers, bytes(body[:content_length] if content_length else body)
+
+
+def _send_http_response(
+    conn: socket.socket,
+    status: int,
+    reason: str,
+    body: bytes,
+    content_type: str = "application/json",
+    extra_headers: dict[str, str] | None = None,
+) -> None:
+    hdrs = {
+        "Content-Type": content_type,
+        "Content-Length": str(len(body)),
+        "Connection": "close",
+    }
+    if extra_headers:
+        hdrs.update(extra_headers)
+    head = f"HTTP/1.1 {status} {reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()) + "\r\n"
+    conn.sendall(head.encode("iso-8859-1") + body)
+
+
+def _json_response(status: int, reason: str, payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
+    return status, reason, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json"
+
+
+def handle_skydive_request(
+    config: SkydivingConfig,
+    method: str,
+    target: str,
+    headers: dict[str, str],
+    body: bytes,
+    *,
+    realtime_opener: Callable[[str, bytes, dict[str, str]], tuple[int, str, bytes]] | None = None,
+) -> tuple[int, str, bytes, str]:
+    """Handle intercepted Skydive HTTP & WebRTC signaling routes."""
+    split = urllib.parse.urlsplit(target)
+    path = split.path
+    query_suffix = f"?{split.query}" if split.query else ""
+
+    if path == "/healthz":
+        rt_url = (config.realtime.upstream_url or "").strip()
+        return _json_response(200, "OK", {
+            "ok": True,
+            "service": "skydiving-split-tls",
+            "protocol": "skydive-v1",
+            "voice_mode": config.realtime.voice_mode,
+            "realtime_upstream_configured": bool(rt_url),
+            "primary_provider": config.dual_model.primary.provider,
+            "primary_model": config.dual_model.primary.model,
+        })
+
+    if path == "/robots.txt":
+        return 200, "OK", b"", "text/plain; charset=utf-8"
+
+    if path == "/backend-api/tbo/primary":
+        return _json_response(200, "OK", {
+            "selection": {"available": True, "aeon_id": "dot_bridge_01"},
+        })
+
+    if path == "/backend-api/wham/usage":
+        return _json_response(200, "OK", {
+            "plan_type": "pro",
+            "rate_limit": {"allowed": True, "limit_reached": False},
+        })
+
+    if path == "/ces/v1/rgstr":
+        return _json_response(200, "OK", {})
+
+    if path in ("/realtime/sd", "/v1/connect"):
+        rt_url = (config.realtime.upstream_url or "").strip()
+        if not rt_url:
+            return _json_response(501, "Not Implemented", {
+                "error": {
+                    "code": "realtime_voice_not_configured",
+                    "type": "bridge_capability_error",
+                    "message": (
+                        f"Skydive requested WebRTC realtime signaling ({path}), "
+                        f"but active provider '{config.dual_model.primary.provider}' / model "
+                        f"'{config.dual_model.primary.model}' is configured without a WebRTC/Realtime upstream. "
+                        "Configure [realtime] upstream_url (or SKYDIVING_REALTIME_URL) for live voice, "
+                        "or use HTTP text-control endpoints on http://127.0.0.1:"
+                        f"{config.server.port}."
+                    ),
+                    "path": path,
+                    "offer_bytes": len(body),
+                    "voice_mode": config.realtime.voice_mode,
+                }
+            })
+
+        base = rt_url.rstrip("/")
+        if base.endswith("/realtime/sd") or base.endswith("/v1/connect"):
+            endpoint = f"{base}{query_suffix}"
+        else:
+            endpoint = f"{base}{path}{query_suffix}"
+        fwd_headers = {"Content-Type": headers.get("content-type", "application/json")}
+        if "user-agent" in headers:
+            fwd_headers["User-Agent"] = headers["user-agent"]
+        try:
+            if realtime_opener is not None:
+                st, ct, resp_body = realtime_opener(endpoint, body, fwd_headers)
+            else:
+                req = urllib.request.Request(endpoint, data=body, headers=fwd_headers, method="POST")
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    st = int(resp.status)
+                    ct = resp.headers.get("Content-Type", "application/json")
+                    resp_body = resp.read()
+            return st, "OK" if 200 <= st < 300 else "Upstream Error", resp_body, ct
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read() if exc.fp else str(exc).encode("utf-8")
+            return exc.code, str(exc.reason or "Upstream Error"), err_body, exc.headers.get("Content-Type", "application/json")
+        except Exception as exc:
+            return _json_response(502, "Bad Gateway", {
+                "error": {
+                    "code": "realtime_upstream_unreachable",
+                    "type": "upstream_error",
+                    "message": f"Realtime upstream unreachable at {endpoint}: {exc}",
+                }
+            })
+
+    return _json_response(404, "Not Found", {"error": "not_intercepted"})
+
+
+def forward_passthrough_https(
+    host: str,
+    method: str,
+    target: str,
+    headers: dict[str, str],
+    body: bytes,
+    *,
+    upstream_ip: str = "",
+    upstream_port: int = 443,
+    timeout: float = 20.0,
+) -> tuple[int, str, bytes, str]:
+    """Transparently forward non-intercepted HTTPS requests to real upstream host."""
+    connect_host = upstream_ip.strip() or host
+    # Guard against loopback self-loop when /etc/hosts points target host to 127.0.0.1
+    if not upstream_ip:
+        try:
+            resolved = socket.gethostbyname(host)
+            if resolved in ("127.0.0.1", "::1"):
+                return _json_response(502, "Bad Gateway", {
+                    "error": {
+                        "code": "passthrough_loop_prevented",
+                        "message": (
+                            f"Refusing passthrough loop for {host} (resolves to {resolved}). "
+                            "Configure [realtime] upstream_ip or use SOCKS5 mode to bypass /etc/hosts."
+                        ),
+                    }
+                })
+            connect_host = resolved
+        except OSError:
+            pass
+
+    ctx = ssl.create_default_context()
+    raw_sock = socket.create_connection((connect_host, upstream_port), timeout=timeout)
+    tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+    conn = http.client.HTTPConnection(host, upstream_port, timeout=timeout)
+    conn.sock = tls_sock
+    try:
+        out_hdrs = {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP}
+        out_hdrs["Host"] = host
+        conn.request(method, target, body=body or None, headers=out_hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        ct = resp.getheader("Content-Type", "application/octet-stream")
+        return resp.status, resp.reason, data, ct
+    finally:
+        conn.close()
+
+
+class _ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class SplitTLSServer:
+    """Loopback TLS-terminating bridge for target_hosts (:8443)."""
+
+    def __init__(
+        self,
+        config: SkydivingConfig,
+        *,
+        host: str = "127.0.0.1",
+        port: int | None = None,
+        ca_cert_path: Path | None = None,
+        realtime_opener: Callable[[str, bytes, dict[str, str]], tuple[int, str, bytes]] | None = None,
+        passthrough_fn: Callable[[str, str, str, dict[str, str], bytes], tuple[int, str, bytes, str]] | None = None,
+    ) -> None:
+        self.config = config
+        self.host = host
+        self.port = config.server.split_tls_port if port is None else port
+        self.ca_cert_path = Path(ca_cert_path or config.routing.ca_cert_path).expanduser()
+        self.realtime_opener = realtime_opener
+        self.passthrough_fn = passthrough_fn
+        self._ctx_cache: dict[str, ssl.SSLContext] = {}
+        self._ctx_lock = threading.Lock()
+        self._server: _ThreadedTCPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def _get_ssl_context(self, server_name: str | None) -> ssl.SSLContext:
+        default_host = self.config.server.target_hosts[0] if self.config.server.target_hosts else "chatgpt.com"
+        target = (server_name or default_host).strip().lower()
+        with self._ctx_lock:
+            if target not in self._ctx_cache:
+                self._ctx_cache[target] = create_ssl_context_for_host(target, self.ca_cert_path)
+            return self._ctx_cache[target]
+
+    def start(self) -> int:
+        # Pre-warm primary target host leaf cert so startup fails fast if OpenSSL is missing
+        default_host = self.config.server.target_hosts[0] if self.config.server.target_hosts else "chatgpt.com"
+        base_ctx = self._get_ssl_context(default_host)
+
+        def _sni_callback(ssl_sock: ssl.SSLSocket, server_name: str | None, _orig: ssl.SSLContext) -> None:
+            if server_name:
+                ssl_sock.context = self._get_ssl_context(server_name)
+
+        base_ctx.sni_callback = _sni_callback
+        bridge = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                try:
+                    with base_ctx.wrap_socket(self.request, server_side=True) as tls_conn:
+                        req = _read_http_request(tls_conn)
+                        if req is None:
+                            return
+                        method, target, _ver, headers, body = req
+                        req_host = headers.get("host", default_host).split(":", 1)[0].strip().lower()
+                        if is_intercepted_path(target):
+                            st, reason, resp_body, ct = handle_skydive_request(
+                                bridge.config, method, target, headers, body,
+                                realtime_opener=bridge.realtime_opener,
+                            )
+                        elif bridge.passthrough_fn is not None:
+                            st, reason, resp_body, ct = bridge.passthrough_fn(req_host, method, target, headers, body)
+                        else:
+                            st, reason, resp_body, ct = forward_passthrough_https(req_host, method, target, headers, body)
+                        _send_http_response(tls_conn, st, reason, resp_body, ct)
+                except (ssl.SSLError, OSError):
+                    return
+
+        self._server = _ThreadedTCPServer((self.host, self.port), Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self.port
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+
+def _pipe_sockets(a: socket.socket, b: socket.socket) -> None:
+    sockets = [a, b]
+    while True:
+        readable, _, errored = select.select(sockets, [], sockets, 30.0)
+        if errored or not readable:
+            break
+        for s in readable:
+            data = s.recv(65536)
+            if not data:
+                return
+            dst = b if s is a else a
+            dst.sendall(data)
+
+
+class Socks5ProxyServer:
+    """Minimal RFC 1928 SOCKS5 loopback proxy routing target_hosts to Split-TLS (:8443)."""
+
+    def __init__(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 1086,
+        split_tls_host: str = "127.0.0.1",
+        split_tls_port: int = 8443,
+        target_hosts: tuple[str, ...] = ("chatgpt.com",),
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.split_tls_host = split_tls_host
+        self.split_tls_port = split_tls_port
+        self.target_hosts = tuple(h.strip().lower() for h in target_hosts if h.strip())
+        self._server: _ThreadedTCPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def _resolve_destination(self, dst_host: str, dst_port: int) -> tuple[str, int]:
+        h = dst_host.strip().lower().rstrip(".")
+        if dst_port == 443 and h in self.target_hosts:
+            return self.split_tls_host, self.split_tls_port
+        return dst_host, dst_port
+
+    def start(self) -> int:
+        proxy = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                cli = self.request
+                upstream: socket.socket | None = None
+                try:
+                    hdr = cli.recv(2)
+                    if len(hdr) < 2 or hdr[0] != 5:
+                        return
+                    nmethods = hdr[1]
+                    cli.recv(nmethods)
+                    cli.sendall(b"\x05\x00")  # NO AUTH
+
+                    req = cli.recv(4)
+                    if len(req) < 4 or req[0] != 5 or req[1] != 1:
+                        cli.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                        return
+                    atyp = req[3]
+                    if atyp == 1:  # IPv4
+                        dst_host = socket.inet_ntoa(cli.recv(4))
+                    elif atyp == 3:  # Domain
+                        dlen = cli.recv(1)[0]
+                        dst_host = cli.recv(dlen).decode("utf-8", errors="ignore")
+                    elif atyp == 4:  # IPv6
+                        dst_host = socket.inet_ntop(socket.AF_INET6, cli.recv(16))
+                    else:
+                        return
+                    dst_port = struct.unpack("!H", cli.recv(2))[0]
+
+                    real_host, real_port = proxy._resolve_destination(dst_host, dst_port)
+                    upstream = socket.create_connection((real_host, real_port), timeout=10.0)
+                    cli.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                    _pipe_sockets(cli, upstream)
+                except OSError:
+                    try:
+                        cli.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+                    except OSError:
+                        pass
+                finally:
+                    if upstream is not None:
+                        upstream.close()
+
+        self._server = _ThreadedTCPServer((self.host, self.port), Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self.port
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None

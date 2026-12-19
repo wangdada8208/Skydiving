@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skydiving"
+version = "0.1.0"
+description = "Dual-model, provider-agnostic bridge & transactional route manager for unmodified Skydive.app"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Skydiving Contributors" }]
+keywords = ["skydive", "computer-use", "agent", "gemini", "proxy", "dual-model"]
+dependencies = []
+
+[project.scripts]
+skydiving = "skydiving.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

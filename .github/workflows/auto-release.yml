@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,6 +26,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -54,12 +58,13 @@ jobs:
             exit "$rc"
           fi
 
+          TARGET_SHA="$(git rev-parse HEAD)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${TAG}" "${GITHUB_SHA}" -m "Release ${TAG}"
+          git tag -a "${TAG}" "${TARGET_SHA}" -m "Release ${TAG}"
           git push origin "refs/tags/${TAG}"
 
-          echo "Created and pushed tag ${TAG} at ${GITHUB_SHA}."
+          echo "Created and pushed tag ${TAG} at ${TARGET_SHA}."
           echo "created=true" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 

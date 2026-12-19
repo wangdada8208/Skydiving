@@ -321,6 +321,44 @@ class TestDNSBypassAndPassthrough(unittest.TestCase):
             sock.close()
             t.join(timeout=2.0)
 
+    def test_dns_prefers_real_ip_over_fake_ip_with_fallback(self) -> None:
+        from skydiving.dns_bypass import is_fake_ip
+
+        self.assertTrue(is_fake_ip("198.18.55.204"))
+        self.assertTrue(is_fake_ip("198.19.0.1"))
+        self.assertFalse(is_fake_ip("104.18.32.47"))
+        self.assertFalse(is_fake_ip("127.0.0.1"))
+
+        sock_fake, port_fake, ev1, t1 = _start_mock_udp_dns({"chatgpt.com": ["198.18.55.204"]})
+        sock_real, port_real, ev2, t2 = _start_mock_udp_dns({"chatgpt.com": ["104.18.32.47"]})
+        try:
+            # First server returns Fake-IP, second returns real IP -> real IP wins
+            ips = resolve_real_ips(
+                "chatgpt.com",
+                dns_servers=[("127.0.0.1", port_fake), ("127.0.0.1", port_real)],
+                allow_doh=False,
+                allow_system_fallback=False,
+                use_cache=False,
+            )
+            self.assertEqual(ips, ["104.18.32.47"])
+
+            # Only Fake-IP available -> falls back to Fake-IP so Clash/Surge TUN keeps working
+            fallback_ips = resolve_real_ips(
+                "chatgpt.com",
+                dns_servers=[("127.0.0.1", port_fake)],
+                allow_doh=False,
+                allow_system_fallback=False,
+                use_cache=False,
+            )
+            self.assertEqual(fallback_ips, ["198.18.55.204"])
+        finally:
+            ev1.set()
+            ev2.set()
+            sock_fake.close()
+            sock_real.close()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+
     def test_passthrough_bypasses_hosts_loop_and_preserves_headers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ca_p = Path(td) / "ca.pem"

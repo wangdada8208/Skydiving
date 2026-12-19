@@ -154,7 +154,13 @@ def normalize_base_url(raw_url: str, kind: str) -> str:
     return urlunsplit((scheme, sp.netloc, path, "", ""))
 
 
-def resolve_realtime_endpoint(upstream_url: str, req_path: str = "/realtime/sd", req_query: str = "") -> str:
+def resolve_realtime_endpoint(
+    upstream_url: str,
+    req_path: str = "/realtime/sd",
+    req_query: str = "",
+    *,
+    default_model: str = "",
+) -> str:
     """Resolve final Realtime endpoint URL without corrupting explicit paths or ?model=... queries."""
     raw = (upstream_url or "").strip()
     if not raw:
@@ -169,6 +175,10 @@ def resolve_realtime_endpoint(upstream_url: str, req_path: str = "/realtime/sd",
     # Explicit endpoint path or query already configured (e.g. Bailian ?model=... or OpenAI /v1/realtime?model=...)
     merged_pairs = parse_qsl(sp.query, keep_blank_values=True)
     existing_keys = {k.lower() for k, _ in merged_pairs}
+    clean_model = (default_model or "").strip()
+    if clean_model and "model" not in existing_keys:
+        merged_pairs.append(("model", clean_model))
+        existing_keys.add("model")
     if req_query:
         for k, v in parse_qsl(req_query, keep_blank_values=True):
             if k.lower() not in existing_keys:

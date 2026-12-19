@@ -114,6 +114,188 @@ class TestRealtimeConfig(unittest.TestCase):
         self.assertEqual(u_custom, "https://my-agent.example/realtime/sd")
         self.assertEqual(parse_realtime_url(u_custom)["preset"], "custom")
 
+    def test_realtime_sd_json_offer_translated_to_raw_sdp_and_rewrapped(self) -> None:
+        from skydiving.split_proxy import _handle_skydive_request_full
+
+        cfg = SkydivingConfig()
+        cfg.realtime.voice_mode = "auto"
+        cfg.realtime.upstream_url = "https://api.openai.com/v1/realtime"
+        cfg.realtime.model = "gpt-realtime"
+
+        seen: list[tuple[str, bytes, dict[str, str]]] = []
+
+        def fake_opener(ep: str, body: bytes, hdrs: dict[str, str]):
+            seen.append((ep, body, dict(hdrs)))
+            return 201, "application/sdp", b"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=answer\r\nt=0 0\r\n"
+
+        # Client sends JSON-wrapped SDP with LF-only line endings & ChatGPT internal model query
+        offer_json = json.dumps({"sdp": "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=offer\nt=0 0\n", "type": "offer"}).encode("utf-8")
+        st, _, resp_body, ct, _ = _handle_skydive_request_full(
+            cfg,
+            "POST",
+            "/realtime/sd?model=chatgpt-internal-voice",
+            {"content-type": "application/json", "accept": "application/json"},
+            offer_json,
+            env={"SKYDIVING_REALTIME_API_KEY": "sk-rt-test-1234"},
+            realtime_opener=fake_opener,
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(ct, "application/json")
+        self.assertEqual(seen[0][0], "https://api.openai.com/v1/realtime?model=gpt-realtime")
+        self.assertEqual(seen[0][2]["Content-Type"], "application/sdp")
+        self.assertIn("application/sdp", seen[0][2]["Accept"])
+        self.assertEqual(seen[0][1], b"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=offer\r\nt=0 0\r\n")
+        ans = json.loads(resp_body.decode("utf-8"))
+        self.assertEqual(ans["type"], "answer")
+        self.assertTrue(ans["sdp"].startswith("v=0\r\n"))
+
+    def test_realtime_sd_multipart_gzip_and_raw_sdp_normalization(self) -> None:
+        import gzip
+        import zlib
+        from skydiving.split_proxy import _handle_skydive_request_full
+
+        # 1. Multipart form-data to Bailian /api/v1/webrtc/realtime -> extracted to raw application/sdp
+        cfg = SkydivingConfig()
+        cfg.realtime.upstream_url = "https://llm-abc.cn-beijing.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime"
+        captured: list[tuple[str, bytes, dict[str, str]]] = []
+
+        def fake_opener(ep: str, body: bytes, hdrs: dict[str, str]):
+            captured.append((ep, body, dict(hdrs)))
+            return 200, "application/sdp", b"v=0\r\ns=ok\r\n"
+
+        boundary = "----SkydiveBoundary7MA4YWxkTrZu0gW"
+        mp_body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="session"\r\n'
+            "Content-Type: application/json\r\n\r\n"
+            '{"type":"realtime"}\r\n'
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="sdp"\r\n'
+            "Content-Type: application/sdp\r\n\r\n"
+            "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=mp-offer\nt=0 0\n\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+
+        st, _, resp_body, ct, _ = _handle_skydive_request_full(
+            cfg,
+            "POST",
+            "/realtime/sd",
+            {"content-type": f"multipart/form-data; boundary={boundary}"},
+            mp_body,
+            realtime_opener=fake_opener,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(ct, "application/sdp")
+        self.assertEqual(resp_body, b"v=0\r\ns=ok\r\n")
+        self.assertEqual(captured[-1][2]["Content-Type"], "application/sdp")
+        self.assertEqual(captured[-1][1], b"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=mp-offer\r\nt=0 0\r\n")
+
+        # 2. Multipart to OpenAI GA /v1/realtime/calls stays multipart/form-data
+        cfg.realtime.upstream_url = "https://api.openai.com/v1/realtime/calls"
+        st_calls, _, _, _, _ = _handle_skydive_request_full(
+            cfg,
+            "POST",
+            "/realtime/sd",
+            {"content-type": f"multipart/form-data; boundary={boundary}"},
+            mp_body,
+            realtime_opener=fake_opener,
+        )
+        self.assertEqual(st_calls, 200)
+        self.assertIn("multipart/form-data", captured[-1][2]["Content-Type"])
+        self.assertEqual(captured[-1][1], mp_body)
+
+        # 3. Gzipped raw SDP with missing Content-Type -> decompressed & Content-Type fixed to application/sdp
+        raw_sdp = b"v=0\no=- 0 0 IN IP4 127.0.0.1\ns=gz\nt=0 0\n"
+        gz_sdp = gzip.compress(raw_sdp)
+        cfg.realtime.upstream_url = "https://api.openai.com/v1/realtime?model=gpt-realtime"
+        st_gz, _, _, _, _ = _handle_skydive_request_full(
+            cfg,
+            "POST",
+            "/realtime/sd",
+            {"content-encoding": "gzip"},
+            gz_sdp,
+            realtime_opener=fake_opener,
+        )
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(captured[-1][2]["Content-Type"], "application/sdp")
+        self.assertEqual(captured[-1][1], b"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=gz\r\nt=0 0\r\n")
+
+        # 4. Deflate-compressed nested JSON offer -> decompressed & unwrapped
+        nested_json = json.dumps({"offer": {"sdp": "v=0\ns=deflated\n", "type": "offer"}}).encode("utf-8")
+        st_df, _, resp_df, ct_df, _ = _handle_skydive_request_full(
+            cfg,
+            "POST",
+            "/realtime/sd",
+            {"content-type": "application/json; charset=utf-8", "content-encoding": "deflate"},
+            zlib.compress(nested_json),
+            realtime_opener=fake_opener,
+        )
+        self.assertEqual(st_df, 200)
+        self.assertEqual(ct_df, "application/json")
+        self.assertEqual(captured[-1][1], b"v=0\r\ns=deflated\r\n")
+        self.assertEqual(json.loads(resp_df.decode("utf-8"))["type"], "answer")
+
+    def test_realtime_non_2xx_logs_redacted_diagnostics(self) -> None:
+        from skydiving.split_proxy import _handle_skydive_request_full
+
+        cfg = SkydivingConfig()
+        cfg.realtime.upstream_url = "https://api.openai.com/v1/realtime?model=gpt-realtime"
+        logs: list[str] = []
+
+        def fake_400(_ep: str, _body: bytes, _hdrs: dict[str, str]):
+            return 400, "application/json", b'{"error":{"message":"Invalid SDP; token sk-super-secret-9999 rejected"}}'
+
+        st, _, _, _, _ = _handle_skydive_request_full(
+            cfg,
+            "POST",
+            "/realtime/sd",
+            {"content-type": "application/sdp; charset=utf-8"},
+            b"v=0\r\ns=bad\r\n",
+            env={"SKYDIVING_REALTIME_API_KEY": "sk-super-secret-9999"},
+            realtime_opener=fake_400,
+            log_fn=logs.append,
+        )
+        self.assertEqual(st, 400)
+        self.assertTrue(any("REALTIME POST /realtime/sd -> 400" in ln for ln in logs), logs)
+        self.assertTrue(any("fwd_ct=application/sdp" in ln for ln in logs), logs)
+        self.assertTrue(any("Invalid SDP" in ln for ln in logs), logs)
+        self.assertFalse(any("sk-super-secret-9999" in ln for ln in logs), logs)
+
+    def test_read_http_request_expect_100_continue_and_chunked_trailers(self) -> None:
+        import socket
+        import threading
+        from skydiving.split_proxy import _is_chunked_complete, _read_http_request
+
+        self.assertTrue(_is_chunked_complete(b"4\r\nWiki\r\n0;ext=1\r\nX-Trailer: ok\r\n\r\n"))
+        self.assertFalse(_is_chunked_complete(b"4\r\nWiki\r\n0\r\n"))
+
+        srv_sock, cli_sock = socket.socketpair()
+        try:
+            def _client() -> None:
+                cli_sock.sendall(
+                    b"POST /realtime/sd HTTP/1.1\r\n"
+                    b"Host: chatgpt.com\r\n"
+                    b"Expect: 100-continue\r\n"
+                    b"Content-Type: application/sdp\r\n"
+                    b"Content-Length: 10\r\n\r\n"
+                )
+                cont = cli_sock.recv(1024)
+                assert b"100 Continue" in cont, cont
+                cli_sock.sendall(b"v=0\r\ns=ok\n")
+
+            t = threading.Thread(target=_client, daemon=True)
+            t.start()
+            req = _read_http_request(srv_sock)
+            t.join(timeout=2.0)
+            self.assertIsNotNone(req)
+            assert req is not None
+            self.assertEqual(req[0], "POST")
+            self.assertEqual(req[1], "/realtime/sd")
+            self.assertEqual(req[4], b"v=0\r\ns=ok\n")
+        finally:
+            srv_sock.close()
+            cli_sock.close()
+
 
 if __name__ == "__main__":
     unittest.main()

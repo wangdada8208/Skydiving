@@ -756,7 +756,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
                 if self.checkHealthz() {
                     DispatchQueue.main.async {
                         self.setRunningUI(true)
-                        self.logMessage("Service healthy on http://127.0.0.1:8765/healthz")
+                        logMessage("Service healthy on http://127.0.0.1:8765/healthz")
                     }
                     return
                 }

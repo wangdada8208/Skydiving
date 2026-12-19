@@ -717,8 +717,10 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let appleScript = "do shell script \"\(escaped)\" with administrator privileges"
-        let (code, out, err) = runShell("/usr/bin/osascript", ["-e", appleScript])
-        return (code, (out + "\n" + err).trimmingCharacters(in: .whitespacesAndNewlines))
+        let (code, outData, errData) = runShell("/usr/bin/osascript", ["-e", appleScript])
+        let outStr = String(data: outData, encoding: .utf8) ?? ""
+        let errStr = String(data: errData, encoding: .utf8) ?? ""
+        return (code, (outStr + "\n" + errStr).trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     @objc private func enableRoutingAdmin() {

@@ -88,6 +88,45 @@ def clean_secret_input(value: str) -> str:
     return val
 
 
+_URL_SCHEME_RE = re.compile(r"^(?:https?|wss?)://", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"^\[([^\]]*)\]\(([^)\s]+)\)?$")
+_TRAILING_MD_CORRUPTION_RE = re.compile(
+    r"(?:\]\(|%5[dD]%28)(?:https?|wss?)(?::|%3[aA])(?://|%2[fF]%2[fF]).*$"
+)
+
+
+def clean_url_input(value: str) -> str:
+    """Sanitize pasted URLs: unwrap quotes/angle-brackets, Markdown links [label](url), and trailing ](url) corruption."""
+    val = (value or "").strip()
+    if not val:
+        return ""
+    for _ in range(4):
+        prev = val
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'", "`"):
+            val = val[1:-1].strip()
+        if len(val) >= 2 and val[0] == "<" and val[-1] == ">":
+            val = val[1:-1].strip()
+        m = _MD_LINK_RE.match(val)
+        if m:
+            label, href = m.group(1).strip(), m.group(2).strip()
+            if _URL_SCHEME_RE.match(href):
+                val = href
+            elif _URL_SCHEME_RE.match(label):
+                val = label
+            else:
+                val = href or label
+        else:
+            cleaned = _TRAILING_MD_CORRUPTION_RE.sub("", val).strip()
+            if cleaned != val:
+                val = cleaned
+            if val.startswith("[") and _URL_SCHEME_RE.match(val[1:]):
+                val = val[1:].rstrip("]").strip()
+        if val == prev:
+            break
+    return val
+
+
 def _valid_http_url(url: str) -> bool:
     p = urlparse(url)
     return p.scheme in ("http", "https") and bool(p.netloc)
@@ -300,7 +339,7 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
 
 
 def _strip_host_only(raw: str) -> str:
-    val = (raw or "").strip()
+    val = clean_url_input(raw)
     for prefix in ("https://", "http://", "wss://", "ws://"):
         if val.lower().startswith(prefix):
             val = val[len(prefix):]
@@ -317,9 +356,9 @@ def build_realtime_url(
     """Build a Realtime upstream URL from preset + host/workspace/base_url + model."""
     p = (preset or "custom").strip().lower()
     tr = (transport or "").strip().lower()
-    m = (model or "").strip()
+    m = _TRAILING_MD_CORRUPTION_RE.sub("", (model or "").strip()).strip()
     if p == "custom":
-        return (custom_url or "").strip()
+        return clean_url_input(custom_url)
 
     region = {"bailian_cn": "cn-beijing", "bailian_intl": "ap-southeast-1"}.get(p)
     if region:
@@ -343,7 +382,7 @@ def build_realtime_url(
         return f"wss://{host}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
     if p == "openai_compat":
-        raw = (host_or_workspace or "").strip().rstrip("/")
+        raw = clean_url_input(host_or_workspace).rstrip("/")
         if not raw:
             return ""
         if "://" not in raw:
@@ -370,12 +409,12 @@ def build_realtime_url(
             return f"{base_url}?model={quote(m, safe='-_.')}"
         return base_url
 
-    return (custom_url or "").strip()
+    return clean_url_input(custom_url)
 
 
 def parse_realtime_url(upstream_url: str) -> dict[str, str]:
     """Reverse-parse a Realtime upstream URL into preset/host/model (3-key contract)."""
-    raw = (upstream_url or "").strip()
+    raw = clean_url_input(upstream_url)
     if not raw:
         return {"preset": "custom", "host": "", "model": ""}
     sp = urlsplit(raw)
@@ -383,7 +422,7 @@ def parse_realtime_url(upstream_url: str) -> dict[str, str]:
     netloc = sp.netloc.strip() if sp.port else host
     path = sp.path.rstrip("/")
     qs = parse_qs(sp.query)
-    model = (qs.get("model", [""])[0] or "").strip()
+    model = _TRAILING_MD_CORRUPTION_RE.sub("", (qs.get("model", [""])[0] or "").strip()).strip()
     if path == "/api/v1/webrtc/realtime":
         if host.endswith(".cn-beijing.maas.aliyuncs.com"):
             return {"preset": "bailian_cn", "host": host, "model": model}
@@ -413,9 +452,10 @@ def resolve_realtime_dialect(
     if explicit in ("openai_webrtc", "bailian_webrtc", "passthrough"):
         return explicit
 
+    clean_url = clean_url_input(upstream_url)
     eff_preset = (preset or "").strip().lower()
     if not eff_preset or eff_preset == "custom":
-        parsed = parse_realtime_url(upstream_url)
+        parsed = parse_realtime_url(clean_url)
         detected = parsed.get("preset", "")
         if detected and detected != "custom":
             eff_preset = detected
@@ -424,6 +464,13 @@ def resolve_realtime_dialect(
         return "openai_webrtc"
     if eff_preset in ("bailian_cn", "bailian_intl"):
         return "bailian_webrtc"
+
+    # Fallback path detection for Bailian other regions or custom WebRTC proxies
+    ep_path = urlsplit(clean_url).path.rstrip("/").lower() if clean_url else ""
+    if ep_path.endswith("/webrtc/realtime"):
+        return "bailian_webrtc"
+    if ep_path.endswith("/v1/realtime") or ep_path.endswith("/v1/realtime/calls"):
+        return "openai_webrtc"
     return "passthrough"
 
 
@@ -798,7 +845,7 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
                 slot = getattr(cfg.dual_model, role)
                 _copy_fields(slot, sraw, {
                     "provider": str, "model": str, "max_output_tokens": int,
-                    "timeout_seconds": int, "base_url_override": str, "api_key_env_override": str,
+                    "timeout_seconds": int, "base_url_override": clean_url_input, "api_key_env_override": str,
                 })
                 if "thinking_level" in sraw:
                     tl = sraw["thinking_level"]
@@ -812,9 +859,10 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
         _copy_fields(cfg.trace, tr, {"enabled": bool, "dir": str, "max_sessions": int, "redact_secrets": bool})
     if rt := raw.get("realtime"):
         _copy_fields(cfg.realtime, rt, {
-            "upstream_url": str, "voice_mode": str, "api_key_env": str, "model": str,
-            "preset": str, "transport": str, "key_source": str, "host": str, "dialect": str,
+            "upstream_url": clean_url_input, "voice_mode": str, "api_key_env": str, "model": str,
+            "preset": str, "transport": str, "key_source": str, "host": clean_url_input, "dialect": str,
         })
+        cfg.realtime.model = _TRAILING_MD_CORRUPTION_RE.sub("", cfg.realtime.model.strip()).strip()
         cfg.realtime.voice_mode = cfg.realtime.voice_mode.strip().lower() or "auto"
         cfg.realtime.transport = cfg.realtime.transport.strip().lower() or "auto"
         cfg.realtime.key_source = cfg.realtime.key_source.strip().lower() or "auto"
@@ -825,7 +873,7 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
         cfg.providers[name] = ProviderConfig(
             name=name,
             kind=str(praw.get("kind", ex.kind if ex else "openai_compatible")),
-            base_url=str(praw.get("base_url", ex.base_url if ex else "")),
+            base_url=clean_url_input(str(praw.get("base_url", ex.base_url if ex else ""))),
             api_key_env=str(praw.get("api_key_env", ex.api_key_env if ex else "")),
             default_model=str(praw.get("default_model", ex.default_model if ex else "")),
             supports_thought_signatures=bool(praw.get("supports_thought_signatures", ex.supports_thought_signatures if ex else False)),
@@ -834,11 +882,11 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
 
 def _apply_env(cfg: SkydivingConfig, env: dict[str, str]) -> None:
     if v := env.get("SKYDIVING_REALTIME_URL"):
-        cfg.realtime.upstream_url = v.strip()
+        cfg.realtime.upstream_url = clean_url_input(v)
     if v := env.get("SKYDIVING_VOICE_MODE"):
         cfg.realtime.voice_mode = v.strip().lower()
     if v := env.get("SKYDIVING_REALTIME_MODEL"):
-        cfg.realtime.model = v.strip()
+        cfg.realtime.model = _TRAILING_MD_CORRUPTION_RE.sub("", v.strip()).strip()
     if v := env.get("SKYDIVING_REALTIME_PRESET"):
         cfg.realtime.preset = v.strip().lower()
     if v := env.get("SKYDIVING_REALTIME_TRANSPORT"):
@@ -846,7 +894,7 @@ def _apply_env(cfg: SkydivingConfig, env: dict[str, str]) -> None:
     if v := env.get("SKYDIVING_REALTIME_KEY_SOURCE"):
         cfg.realtime.key_source = v.strip().lower()
     if v := env.get("SKYDIVING_REALTIME_HOST"):
-        cfg.realtime.host = v.strip()
+        cfg.realtime.host = clean_url_input(v)
     if v := env.get("SKYDIVING_REALTIME_DIALECT"):
         cfg.realtime.dialect = v.strip().lower()
     mapping: tuple[tuple[str, Any, str, Any], ...] = (

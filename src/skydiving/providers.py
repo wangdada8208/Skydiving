@@ -24,6 +24,7 @@ from .config import (
     ModelSlotConfig,
     ProviderConfig,
     SkydivingConfig,
+    clean_url_input,
     resolve_realtime_dialect,
     slot_api_key_env,
 )
@@ -120,7 +121,7 @@ def _resolve_proxy(scheme: str, host: str) -> tuple[str, int] | None:
 
 def normalize_base_url(raw_url: str, kind: str) -> str:
     """Normalize provider base URL, stripping pasted endpoint paths and filling default version prefix."""
-    raw = (raw_url or "").strip().rstrip("/")
+    raw = clean_url_input(raw_url).rstrip("/")
     if not raw:
         raise ProviderAdapterError(
             "API Base URL 不能为空。",
@@ -171,7 +172,7 @@ def resolve_realtime_endpoint(
     preset: str = "",
 ) -> str:
     """Resolve final Realtime endpoint URL with dialect-aware query allowlisting."""
-    raw = (upstream_url or "").strip()
+    raw = clean_url_input(upstream_url)
     if not raw:
         return ""
     sp = urlsplit(raw)
@@ -186,7 +187,7 @@ def resolve_realtime_endpoint(
     # Explicit endpoint path or query already configured (e.g. Bailian ?model=... or OpenAI /v1/realtime?model=...)
     merged_pairs = parse_qsl(sp.query, keep_blank_values=True)
     existing_keys = {k.lower() for k, _ in merged_pairs}
-    clean_model = (default_model or "").strip()
+    clean_model = clean_url_input(default_model)
     if clean_model and "model" not in existing_keys:
         merged_pairs.append(("model", clean_model))
         existing_keys.add("model")
@@ -372,11 +373,151 @@ class HTTPConnectionPool:
 DEFAULT_CONNECTION_POOL = HTTPConnectionPool()
 
 
+def _extract_text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text" or "text" in item:
+                    t = str(item.get("text", ""))
+                    if t:
+                        parts.append(t)
+            elif isinstance(item, str) and item:
+                parts.append(item)
+        return "\n".join(parts)
+    return "" if content is None else str(content)
+
+
+def _extract_system_and_turns(
+    messages: list[dict[str, Any]],
+    system_instruction: str | None = None,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    sys_parts: list[str] = []
+    if system_instruction and system_instruction.strip():
+        sys_parts.append(system_instruction.strip())
+    turns: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "user")).strip().lower()
+        if role in ("system", "developer"):
+            txt = _extract_text_from_content(msg.get("content", "")).strip()
+            if txt and txt not in sys_parts:
+                sys_parts.append(txt)
+        else:
+            turns.append(msg)
+    return ("\n\n".join(sys_parts) if sys_parts else None), turns
+
+
+def _convert_tools_to_anthropic(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        if "input_schema" in tool and "name" in tool:
+            converted.append(tool)
+            continue
+        if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+            fn = tool["function"]
+            entry: dict[str, Any] = {
+                "name": str(fn.get("name", "")),
+                "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+            }
+            if fn.get("description"):
+                entry["description"] = str(fn["description"])
+            converted.append(entry)
+        else:
+            converted.append(tool)
+    return converted
+
+
+def _build_anthropic_messages(turns: list[dict[str, Any]], fallback_prompt: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+
+    def _append(role: str, content: str | list[dict[str, Any]]) -> None:
+        if out and out[-1]["role"] == role:
+            prev = out[-1]["content"]
+            if isinstance(prev, str) and isinstance(content, str):
+                out[-1]["content"] = f"{prev}\n{content}" if (prev and content) else (prev or content)
+                return
+            prev_blocks = [{"type": "text", "text": prev}] if isinstance(prev, str) else list(prev)
+            new_blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+            out[-1]["content"] = prev_blocks + new_blocks
+            return
+        out.append({"role": role, "content": content})
+
+    for msg in turns:
+        raw_role = str(msg.get("role", "user")).strip().lower()
+        if raw_role == "tool":
+            tool_block: dict[str, Any] = {
+                "type": "tool_result",
+                "tool_use_id": str(msg.get("tool_call_id") or ""),
+                "content": _extract_text_from_content(msg.get("content", "")),
+            }
+            _append("user", [tool_block])
+            continue
+
+        role = "assistant" if raw_role == "assistant" else "user"
+        tool_calls = msg.get("tool_calls") if role == "assistant" else None
+        text = _extract_text_from_content(msg.get("content", ""))
+        if isinstance(tool_calls, list) and tool_calls:
+            blocks: list[dict[str, Any]] = []
+            if text:
+                blocks.append({"type": "text", "text": text})
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                raw_args = fn.get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                    except json.JSONDecodeError:
+                        parsed_args = {"raw": raw_args}
+                elif isinstance(raw_args, dict):
+                    parsed_args = raw_args
+                else:
+                    parsed_args = {}
+                blocks.append({
+                    "type": "tool_use",
+                    "id": str(tc.get("id") or ""),
+                    "name": str(fn.get("name") or ""),
+                    "input": parsed_args,
+                })
+            _append(role, blocks)
+        else:
+            _append(role, text)
+
+    if not out:
+        return [{"role": "user", "content": fallback_prompt}]
+    return out
+
+
+def _build_gemini_interactions_input(turns: list[dict[str, Any]], fallback_prompt: str) -> str | list[dict[str, Any]]:
+    if not turns:
+        return fallback_prompt
+    if len(turns) == 1 and str(turns[0].get("role", "user")).strip().lower() == "user":
+        return _extract_text_from_content(turns[0].get("content", ""))
+    structured: list[dict[str, Any]] = []
+    for msg in turns:
+        raw_role = str(msg.get("role", "user")).strip().lower()
+        role = "model" if raw_role in ("assistant", "model") else "user"
+        text = _extract_text_from_content(msg.get("content", ""))
+        if raw_role == "tool":
+            call_id = str(msg.get("tool_call_id") or "").strip()
+            text = f"[tool_result:{call_id}] {text}".strip() if call_id else text
+        structured.append({"role": role, "content": text})
+    return structured or fallback_prompt
+
+
 def build_provider_request(
     provider: ProviderConfig,
     slot: ModelSlotConfig,
     prompt: str,
     *,
+    messages: list[dict[str, Any]] | None = None,
     system_instruction: str | None = None,
     previous_interaction_id: str | None = None,
     tools: list[dict[str, Any]] | None = None,
@@ -393,6 +534,11 @@ def build_provider_request(
         headers["Accept"] = "text/event-stream"
     secrets = (api_key,) if api_key else ()
     model_key = slot.model.strip().lower()
+
+    eff_system = system_instruction
+    turns: list[dict[str, Any]] = []
+    if messages:
+        eff_system, turns = _extract_system_and_turns(messages, system_instruction)
 
     if provider.kind == "gemini_interactions":
         allowed = MODEL_THINKING_RULES.get(model_key)
@@ -413,14 +559,19 @@ def build_provider_request(
             for k, v in (("temperature", temperature), ("top_p", top_p), ("top_k", top_k)):
                 if v is not None:
                     gen[k] = v
+        gem_input: str | list[dict[str, Any]] = (
+            _build_gemini_interactions_input(turns, prompt) if messages else prompt
+        )
         payload: dict[str, Any] = {
             "model": slot.model,
-            "input": prompt,
+            "input": gem_input,
             "generation_config": gen,
             "store": bool(previous_interaction_id),
         }
-        if system_instruction:
-            payload["system_instruction"] = system_instruction
+        if stream:
+            payload["stream"] = True
+        if eff_system:
+            payload["system_instruction"] = eff_system
         if previous_interaction_id:
             payload["previous_interaction_id"] = previous_interaction_id
         if tools:
@@ -433,18 +584,21 @@ def build_provider_request(
         )
 
     if provider.kind == "anthropic":
+        anth_msgs = _build_anthropic_messages(turns, prompt) if messages else [{"role": "user", "content": prompt}]
         payload = {
             "model": slot.model,
             "max_tokens": min(slot.max_output_tokens, 16384),
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": anth_msgs,
         }
-        if system_instruction:
-            payload["system"] = system_instruction
+        if eff_system:
+            payload["system"] = eff_system
         if stream:
             payload["stream"] = True
-        for k, v in (("temperature", temperature), ("top_p", top_p), ("tools", tools)):
+        for k, v in (("temperature", temperature), ("top_p", top_p)):
             if v is not None:
                 payload[k] = v
+        if tools is not None:
+            payload["tools"] = _convert_tools_to_anthropic(tools)
         headers["anthropic-version"] = "2023-06-01"
         if api_key:
             headers["x-api-key"] = api_key
@@ -453,7 +607,11 @@ def build_provider_request(
             secret_values=secrets,
         )
 
-    msgs = ([{"role": "system", "content": system_instruction}] if system_instruction else []) + [{"role": "user", "content": prompt}]
+    msgs = (
+        list(messages)
+        if messages
+        else ([{"role": "system", "content": system_instruction}] if system_instruction else []) + [{"role": "user", "content": prompt}]
+    )
     if provider.kind == "openai_compatible":
         payload = {"model": slot.model, "messages": msgs, "max_tokens": min(slot.max_output_tokens, 16384)}
         if stream:
@@ -593,37 +751,497 @@ def execute_prepared_request(req: PreparedRequest, *, pool: HTTPConnectionPool |
     return parsed
 
 
+def _build_openai_max_completion_tokens_fallback(req: PreparedRequest) -> PreparedRequest | None:
+    if req.kind != "openai_compatible" or "max_tokens" not in req.payload:
+        return None
+    new_payload = dict(req.payload)
+    max_tok = new_payload.pop("max_tokens")
+    new_payload["max_completion_tokens"] = max_tok
+    return PreparedRequest(
+        req.provider,
+        req.kind,
+        req.model,
+        req.url,
+        dict(req.headers),
+        new_payload,
+        req.timeout_seconds,
+        method=req.method,
+        secret_values=req.secret_values,
+    )
+
+
+def _build_gemini_generate_content_fallback(req: PreparedRequest, *, stream: bool = False) -> PreparedRequest | None:
+    if req.kind != "gemini_interactions":
+        return None
+    sp = urlsplit(req.url)
+    path = sp.path.rstrip("/")
+    if not path.endswith("/interactions"):
+        return None
+    base_path = path[: -len("/interactions")]
+    base = urlunsplit((sp.scheme, sp.netloc, base_path, "", ""))
+    model_quoted = quote(req.model, safe="-_.")
+    if stream:
+        gc_url = f"{base}/models/{model_quoted}:streamGenerateContent?alt=sse"
+    else:
+        gc_url = f"{base}/models/{model_quoted}:generateContent"
+
+    gc_headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+    if stream:
+        gc_headers["Accept"] = "text/event-stream"
+    if "x-goog-api-key" in req.headers:
+        gc_headers["x-goog-api-key"] = req.headers["x-goog-api-key"]
+
+    raw_input = req.payload.get("input", "")
+    contents: list[dict[str, Any]] = []
+    if isinstance(raw_input, list):
+        for turn in raw_input:
+            if not isinstance(turn, dict):
+                continue
+            raw_role = str(turn.get("role", "user")).strip().lower()
+            role = "model" if raw_role in ("assistant", "model") else "user"
+            txt = _extract_text_from_content(turn.get("content", ""))
+            contents.append({"role": role, "parts": [{"text": txt}]})
+    else:
+        contents.append({"role": "user", "parts": [{"text": str(raw_input)}]})
+    if not contents:
+        contents = [{"role": "user", "parts": [{"text": ""}]}]
+
+    gc_payload: dict[str, Any] = {"contents": contents}
+    sys_inst = req.payload.get("system_instruction")
+    if isinstance(sys_inst, str) and sys_inst.strip():
+        gc_payload["systemInstruction"] = {"parts": [{"text": sys_inst}]}
+
+    gen_cfg = req.payload.get("generation_config")
+    if isinstance(gen_cfg, dict):
+        mapped_gen: dict[str, Any] = {}
+        if "max_output_tokens" in gen_cfg and gen_cfg["max_output_tokens"] is not None:
+            mapped_gen["maxOutputTokens"] = gen_cfg["max_output_tokens"]
+        if "temperature" in gen_cfg and gen_cfg["temperature"] is not None:
+            mapped_gen["temperature"] = gen_cfg["temperature"]
+        if "top_p" in gen_cfg and gen_cfg["top_p"] is not None:
+            mapped_gen["topP"] = gen_cfg["top_p"]
+        if "top_k" in gen_cfg and gen_cfg["top_k"] is not None:
+            mapped_gen["topK"] = gen_cfg["top_k"]
+        if mapped_gen:
+            gc_payload["generationConfig"] = mapped_gen
+
+    return PreparedRequest(
+        req.provider,
+        req.kind,
+        req.model,
+        gc_url,
+        gc_headers,
+        gc_payload,
+        req.timeout_seconds,
+        method="POST",
+        secret_values=req.secret_values,
+    )
+
+
+def _select_fallback_request(
+    req: PreparedRequest,
+    exc: ProviderAdapterError,
+    *,
+    stream: bool = False,
+) -> tuple[PreparedRequest, str] | None:
+    if (
+        req.kind == "openai_compatible"
+        and exc.status_code == 400
+        and "max_completion_tokens" in (exc.raw_detail or str(exc)).lower()
+    ):
+        fb = _build_openai_max_completion_tokens_fallback(req)
+        if fb is not None:
+            return fb, "上游要求使用 max_completion_tokens 参数，已自动兼容重试通过。"
+    if req.kind == "gemini_interactions" and exc.status_code == 404:
+        fb = _build_gemini_generate_content_fallback(req, stream=stream)
+        if fb is not None:
+            return fb, "当前 Gemini 接口不支持 /interactions，已自动探测标准 :generateContent 成功！"
+    return None
+
+
+def execute_prepared_request_with_fallback(
+    req: PreparedRequest,
+    *,
+    pool: HTTPConnectionPool | None = None,
+) -> tuple[dict[str, Any], PreparedRequest, str]:
+    """Execute a prepared request, applying one-shot OpenAI 400 or Gemini 404 compatibility fallback."""
+    active = pool or DEFAULT_CONNECTION_POOL
+    try:
+        return execute_prepared_request(req, pool=active), req, ""
+    except ProviderAdapterError as exc:
+        fb = _select_fallback_request(req, exc, stream=False)
+        if fb is None:
+            raise
+        fb_req, note = fb
+        return execute_prepared_request(fb_req, pool=active), fb_req, note
+
+
+class OpenedUpstreamStream:
+    """Eagerly opened upstream HTTP stream with safe connection pool lifecycle."""
+
+    def __init__(
+        self,
+        *,
+        req: PreparedRequest,
+        pool: HTTPConnectionPool,
+        key: tuple[str, str, int, str, int],
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+        chunk_size: int = 4096,
+    ) -> None:
+        self.req = req
+        self._pool = pool
+        self._key = key
+        self._conn = conn
+        self._resp = resp
+        self.status = resp.status
+        self.content_type = resp.getheader("Content-Type", "") or ""
+        self.chunk_size = chunk_size
+        self._closed = False
+        self._completed = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._completed:
+                _release_or_close(self._pool, self._key, self._conn, self._resp)
+            else:
+                self._conn.close()
+        except Exception:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def iter_chunks(self) -> Iterator[bytes]:
+        read_fn = getattr(self._resp, "read1", self._resp.read)
+        try:
+            while True:
+                chunk = read_fn(self.chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+            self._completed = True
+        finally:
+            self.close()
+
+
+def open_prepared_stream(
+    req: PreparedRequest,
+    *,
+    pool: HTTPConnectionPool | None = None,
+    chunk_size: int = 4096,
+) -> OpenedUpstreamStream:
+    """Eagerly connect and validate HTTP status before streaming response chunks."""
+    active = pool or DEFAULT_CONNECTION_POOL
+    key, conn, resp = _send_with_retry(req, active)
+    if resp.status >= 400:
+        try:
+            detail = _redact_detail(resp.read().decode("utf-8", errors="replace"), req.secret_values)
+            status = resp.status
+        finally:
+            _release_or_close(active, key, conn, resp)
+        code, _, hint = _classify_http_error(status, detail, kind=req.kind, url=req.url)
+        raise ProviderAdapterError(
+            f"provider '{req.provider}' HTTP {status}: {detail}",
+            status_code=status,
+            error_code=code,
+            hint=hint,
+            source_url=req.url,
+            raw_detail=detail,
+        )
+    return OpenedUpstreamStream(
+        req=req,
+        pool=active,
+        key=key,
+        conn=conn,
+        resp=resp,
+        chunk_size=chunk_size,
+    )
+
+
+def open_stream_with_fallback(
+    req: PreparedRequest,
+    *,
+    pool: HTTPConnectionPool | None = None,
+    chunk_size: int = 4096,
+) -> tuple[OpenedUpstreamStream, PreparedRequest, str]:
+    """Eagerly open a streaming request with one-shot OpenAI 400 / Gemini 404 compatibility fallback."""
+    active = pool or DEFAULT_CONNECTION_POOL
+    try:
+        return open_prepared_stream(req, pool=active, chunk_size=chunk_size), req, ""
+    except ProviderAdapterError as exc:
+        fb = _select_fallback_request(req, exc, stream=True)
+        if fb is None:
+            raise
+        fb_req, note = fb
+        return open_prepared_stream(fb_req, pool=active, chunk_size=chunk_size), fb_req, note
+
+
 def stream_prepared_request(
     req: PreparedRequest,
     *,
     pool: HTTPConnectionPool | None = None,
     chunk_size: int = 4096,
 ) -> Iterator[bytes]:
-    active = pool or DEFAULT_CONNECTION_POOL
-    key, conn, resp = _send_with_retry(req, active)
-    released = False
-    try:
-        if resp.status >= 400:
-            detail = _redact_detail(resp.read().decode("utf-8", errors="replace"), req.secret_values)
-            status = resp.status
-            _release_or_close(active, key, conn, resp)
-            released = True
-            code, _, hint = _classify_http_error(status, detail, kind=req.kind, url=req.url)
-            raise ProviderAdapterError(
-                f"provider '{req.provider}' HTTP {status}: {detail}",
-                status_code=status, error_code=code, hint=hint, source_url=req.url, raw_detail=detail,
-            )
-        read_fn = getattr(resp, "read1", resp.read)
-        while True:
-            chunk = read_fn(chunk_size)
-            if not chunk:
+    opened = open_prepared_stream(req, pool=pool, chunk_size=chunk_size)
+    return opened.iter_chunks()
+
+
+def _format_openai_sse_chunk(
+    completion_id: str,
+    created: int,
+    model: str,
+    delta: dict[str, Any],
+    finish_reason: str | None = None,
+) -> bytes:
+    frame = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }],
+    }
+    return f"data: {json.dumps(frame, ensure_ascii=False, separators=(',', ':'))}\n\n".encode("utf-8")
+
+
+def _iter_sse_events(chunks: Iterator[bytes]) -> Iterator[tuple[str, str]]:
+    """Incrementally parse text/event-stream bytes into (event_name, data_str) tuples."""
+    buf = ""
+    event_name = ""
+    data_lines: list[str] = []
+    for raw in chunks:
+        buf += raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            if line == "":
+                if data_lines:
+                    yield event_name, "\n".join(data_lines)
+                    data_lines = []
+                event_name = ""
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+    if buf.strip():
+        line = buf.strip()
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip(" "))
+    if data_lines:
+        yield event_name, "\n".join(data_lines)
+
+
+def _iter_ndjson_lines(chunks: Iterator[bytes]) -> Iterator[str]:
+    buf = ""
+    for raw in chunks:
+        buf += raw.decode("utf-8", errors="replace")
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            stripped = line.strip()
+            if stripped:
+                yield stripped
+    if buf.strip():
+        yield buf.strip()
+
+
+def _map_anthropic_stop_reason(reason: str | None) -> str:
+    if reason == "max_tokens":
+        return "length"
+    if reason == "tool_use":
+        return "tool_calls"
+    return "stop"
+
+
+def _map_gemini_finish_reason(reason: str | None) -> str:
+    low = (reason or "").strip().lower()
+    if low in ("max_tokens", "length"):
+        return "length"
+    return "stop"
+
+
+def _extract_gemini_sse_delta(obj: dict[str, Any]) -> tuple[str, str | None]:
+    """Extract incremental text and optional finish_reason from Gemini Interactions or streamGenerateContent SSE."""
+    finish: str | None = None
+    # Gemini Interactions SSE: {"event_type": "content.delta", "delta": {"type": "text", "text": "..."}}
+    delta = obj.get("delta")
+    if isinstance(delta, dict):
+        if isinstance(delta.get("text"), str) and delta["text"]:
+            return delta["text"], None
+        if isinstance(delta.get("content"), str) and delta["content"]:
+            return delta["content"], None
+
+    if obj.get("event_type") in ("interaction.complete", "response.completed"):
+        finish = "stop"
+
+    # Gemini :streamGenerateContent?alt=sse: {"candidates": [{"content": {"parts": [{"text": "..."}]}, "finishReason": "STOP"}]}
+    cands = obj.get("candidates")
+    if isinstance(cands, list) and cands and isinstance(cands[0], dict):
+        cand = cands[0]
+        parts = ((cand.get("content") or {}).get("parts")) or []
+        texts = [str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")]
+        if cand.get("finishReason"):
+            finish = _map_gemini_finish_reason(str(cand["finishReason"]))
+        return "".join(texts), finish
+
+    # Fallback: Interactions outputs/output in SSE event
+    for key in ("outputs", "output"):
+        out = obj.get(key)
+        if isinstance(out, list):
+            texts = [str(x.get("text", "")) for x in out if isinstance(x, dict) and x.get("text")]
+            if texts:
+                return "".join(texts), finish
+        elif isinstance(out, dict) and out.get("text"):
+            return str(out["text"]), finish
+
+    return "", finish
+
+
+def iter_openai_sse_chunks(
+    stream: OpenedUpstreamStream,
+    *,
+    model: str,
+    completion_id: str | None = None,
+) -> Iterator[bytes]:
+    """Translate an opened upstream stream incrementally into OpenAI chat.completion.chunk SSE frames."""
+    kind = stream.req.kind
+    cid = completion_id or f"chatcmpl-skydiving-{int(time.time() * 1000)}"
+    created = int(time.time())
+    ct_low = stream.content_type.lower()
+
+    if kind == "openai_compatible":
+        if "application/json" in ct_low and "text/event-stream" not in ct_low:
+            raw = b"".join(stream.iter_chunks()).decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+                text = extract_reply_text("openai_compatible", data) if isinstance(data, dict) else ""
+            except json.JSONDecodeError:
+                text = ""
+            if text:
+                yield _format_openai_sse_chunk(cid, created, model, {"role": "assistant", "content": text})
+            yield _format_openai_sse_chunk(cid, created, model, {}, finish_reason="stop")
+            yield b"data: [DONE]\n\n"
+            return
+        yield from stream.iter_chunks()
+        return
+
+    # Non-streaming JSON fallback for providers whose endpoint ignored stream=True
+    if "application/json" in ct_low and "text/event-stream" not in ct_low and kind in ("anthropic", "gemini_interactions"):
+        raw = b"".join(stream.iter_chunks()).decode("utf-8", errors="replace")
+        text = ""
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                text = extract_reply_text(kind, data)
+        except json.JSONDecodeError:
+            text = ""
+        if text:
+            yield _format_openai_sse_chunk(cid, created, model, {"role": "assistant", "content": text})
+        yield _format_openai_sse_chunk(cid, created, model, {}, finish_reason="stop")
+        yield b"data: [DONE]\n\n"
+        return
+
+    sent_role = False
+    emitted_finish = False
+
+    if kind == "anthropic":
+        stop_reason = "stop"
+        for ev_name, data_str in _iter_sse_events(stream.iter_chunks()):
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                obj = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ev_type = str(obj.get("type") or ev_name or "")
+            if ev_type == "content_block_delta":
+                delta = obj.get("delta")
+                if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                    text = str(delta.get("text") or "")
+                    if text:
+                        d: dict[str, Any] = {"content": text}
+                        if not sent_role:
+                            d["role"] = "assistant"
+                            sent_role = True
+                        yield _format_openai_sse_chunk(cid, created, model, d)
+            elif ev_type == "message_delta":
+                delta = obj.get("delta")
+                if isinstance(delta, dict) and delta.get("stop_reason"):
+                    stop_reason = _map_anthropic_stop_reason(str(delta["stop_reason"]))
+            elif ev_type == "message_stop":
+                yield _format_openai_sse_chunk(cid, created, model, {}, finish_reason=stop_reason)
+                emitted_finish = True
                 break
-            yield chunk
-        _release_or_close(active, key, conn, resp)
-        released = True
-    finally:
-        if not released:
-            conn.close()
+        if not emitted_finish:
+            yield _format_openai_sse_chunk(cid, created, model, {}, finish_reason=stop_reason)
+        yield b"data: [DONE]\n\n"
+        return
+
+    if kind == "ollama":
+        for line in _iter_ndjson_lines(stream.iter_chunks()):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            msg = obj.get("message")
+            text = ""
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                text = msg["content"]
+            elif isinstance(obj.get("response"), str):
+                text = obj["response"]
+            if text:
+                d = {"content": text}
+                if not sent_role:
+                    d["role"] = "assistant"
+                    sent_role = True
+                yield _format_openai_sse_chunk(cid, created, model, d)
+            if obj.get("done") is True:
+                done_reason = "length" if str(obj.get("done_reason") or "").lower() == "length" else "stop"
+                yield _format_openai_sse_chunk(cid, created, model, {}, finish_reason=done_reason)
+                emitted_finish = True
+                break
+        if not emitted_finish:
+            yield _format_openai_sse_chunk(cid, created, model, {}, finish_reason="stop")
+        yield b"data: [DONE]\n\n"
+        return
+
+    if kind == "gemini_interactions":
+        finish_reason = "stop"
+        for _, data_str in _iter_sse_events(stream.iter_chunks()):
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                obj = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            text, maybe_finish = _extract_gemini_sse_delta(obj)
+            if text:
+                d = {"content": text}
+                if not sent_role:
+                    d["role"] = "assistant"
+                    sent_role = True
+                yield _format_openai_sse_chunk(cid, created, model, d)
+            if maybe_finish:
+                finish_reason = maybe_finish
+        yield _format_openai_sse_chunk(cid, created, model, {}, finish_reason=finish_reason)
+        yield b"data: [DONE]\n\n"
+        return
+
+    yield from stream.iter_chunks()
 
 
 def _is_voice_model(model_id: str, methods: list[str] | None = None) -> bool:
@@ -765,8 +1383,8 @@ def fetch_provider_models(
     }
 
 
-def extract_reply_preview(kind: str, data: dict[str, Any]) -> str:
-    """Extract short human-readable reply text from provider response JSON."""
+def extract_reply_text(kind: str, data: dict[str, Any]) -> str:
+    """Extract complete, untruncated assistant reply text from provider response JSON."""
     if not isinstance(data, dict):
         return ""
     if kind == "openai_compatible":
@@ -775,37 +1393,42 @@ def extract_reply_preview(kind: str, data: dict[str, Any]) -> str:
             msg = choices[0].get("message") or {}
             content = msg.get("content")
             if isinstance(content, str):
-                return content.strip()[:200]
+                return content
             delta = choices[0].get("text")
             if isinstance(delta, str):
-                return delta.strip()[:200]
+                return delta
     if kind == "anthropic":
         parts = data.get("content") or []
         texts = [str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("type") == "text"]
         if texts:
-            return "".join(texts).strip()[:200]
+            return "".join(texts)
     if kind == "gemini_interactions":
         for key in ("outputs", "output"):
             out = data.get(key)
             if isinstance(out, list):
                 texts = [str(x.get("text", "")) for x in out if isinstance(x, dict) and x.get("text")]
                 if texts:
-                    return "".join(texts).strip()[:200]
+                    return "".join(texts)
             elif isinstance(out, dict) and out.get("text"):
-                return str(out["text"]).strip()[:200]
+                return str(out["text"])
         cands = data.get("candidates") or []
         if cands and isinstance(cands[0], dict):
             parts = ((cands[0].get("content") or {}).get("parts")) or []
             texts = [str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")]
             if texts:
-                return "".join(texts).strip()[:200]
+                return "".join(texts)
     if kind == "ollama":
         msg = data.get("message") or {}
         if isinstance(msg, dict) and msg.get("content"):
-            return str(msg["content"]).strip()[:200]
+            return str(msg["content"])
         if data.get("response"):
-            return str(data["response"]).strip()[:200]
+            return str(data["response"])
     return ""
+
+
+def extract_reply_preview(kind: str, data: dict[str, Any]) -> str:
+    """Extract short human-readable reply text (max 200 chars) from provider response JSON."""
+    return extract_reply_text(kind, data).strip()[:200]
 
 
 def _auth_header_label(kind: str, has_key: bool) -> str:
@@ -891,43 +1514,13 @@ def test_model_connection(
     used_endpoint = req.url
     note = ""
     try:
-        try:
-            data = execute_prepared_request(req, pool=active)
-        except ProviderAdapterError as exc:
-            # Handle OpenAI newer reasoning models requiring max_completion_tokens
-            if (
-                provider.kind == "openai_compatible"
-                and exc.status_code == 400
-                and "max_completion_tokens" in exc.raw_detail.lower()
-            ):
-                req.payload.pop("max_tokens", None)
-                req.payload["max_completion_tokens"] = min(test_slot.max_output_tokens, 64)
-                data = execute_prepared_request(req, pool=active)
-                note = "上游要求使用 max_completion_tokens 参数，已自动兼容重试通过。"
-            # Handle standard Gemini API keys/proxies that only expose :generateContent
-            elif provider.kind == "gemini_interactions" and exc.status_code == 404:
-                base = normalize_base_url(test_slot.base_url_override or provider.base_url, provider.kind)
-                gc_url = f"{base}/models/{quote(test_slot.model, safe='-_.')}:generateContent"
-                gc_headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
-                if api_key:
-                    gc_headers["x-goog-api-key"] = api_key
-                gc_payload = {
-                    "contents": [{"role": "user", "parts": [{"text": "Reply with OK only."}]}],
-                    "generationConfig": {"maxOutputTokens": 32},
-                }
-                gc_req = PreparedRequest(
-                    provider.name, provider.kind, test_slot.model, gc_url, gc_headers, gc_payload,
-                    test_slot.timeout_seconds, secret_values=secrets,
-                )
-                data = execute_prepared_request(gc_req, pool=active)
-                used_endpoint = gc_url
-                note = "当前 Gemini 接口不支持 /interactions，已自动探测标准 :generateContent 成功！"
-            else:
-                raise
+        data, used_req, note = execute_prepared_request_with_fallback(req, pool=active)
+        used_endpoint = used_req.url
     except ProviderAdapterError as exc:
         latency_ms = int((time.monotonic() - t0) * 1000)
+        eff_endpoint = exc.source_url or used_endpoint
         code, msg, hint = (
-            _classify_http_error(exc.status_code, exc.raw_detail, kind=provider.kind, url=exc.source_url or used_endpoint)
+            _classify_http_error(exc.status_code, exc.raw_detail, kind=provider.kind, url=eff_endpoint)
             if (exc.status_code and exc.status_code >= 400)
             else (exc.error_code, str(exc), exc.hint)
         )
@@ -937,7 +1530,7 @@ def test_model_connection(
             "provider": provider.name,
             "kind": provider.kind,
             "model": test_slot.model,
-            "endpoint": used_endpoint,
+            "endpoint": eff_endpoint,
             "auth_header": auth_label,
             "status_code": exc.status_code,
             "error_code": code,

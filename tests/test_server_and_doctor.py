@@ -1,14 +1,17 @@
+import http.client
 import json
+import socket
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from skydiving.config import SkydivingConfig
+from skydiving.config import ProviderConfig, SkydivingConfig
 from skydiving.doctor import run_doctor
 from skydiving.server import create_server
 from skydiving.trace import TrajectoryRecorder
@@ -90,6 +93,305 @@ class TestTraceServerDoctor(unittest.TestCase):
             self.assertTrue(doc["dual_model"]["primary"]["api_key_configured"])
             self.assertNotIn("sk-test-secret-do-not-print", str(doc))
             self.assertTrue(doc["environment"]["loaded_env_files"])
+
+    def test_chat_completions_protocol_adapters_sse_fallbacks_and_secondary_routing(self) -> None:
+        long_reply = "LINE_" + ("X" * 320) + "_TAIL_MARKER"
+        recorded: list[dict[str, object]] = []
+
+        class MockUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args: object) -> None:
+                return
+
+            def _send(self, code: int, payload: object, ct: str = "application/json") -> None:
+                raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                recorded.append({"path": self.path, "headers": dict(self.headers.items()), "body": body})
+
+                # Anthropic mock
+                if self.path == "/anth/v1/messages":
+                    if body.get("model") == "err-401":
+                        self._send(401, {"error": f"bad key {self.headers.get('x-api-key', '')}"})
+                        return
+                    if body.get("model") == "err-429":
+                        self._send(429, {"error": "rate limited"})
+                        return
+                    if body.get("model") == "err-500":
+                        self._send(500, {"error": "server exploded"})
+                        return
+                    if body.get("stream"):
+                        sse = (
+                            'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n'
+                            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}\n\n'
+                            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Anthropic!"}}\n\n'
+                            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
+                            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+                        ).encode("utf-8")
+                        self._send(200, sse, ct="text/event-stream")
+                        return
+                    self._send(200, {"id": "msg_long", "content": [{"type": "text", "text": long_reply}]})
+                    return
+
+                # Ollama mock
+                if self.path == "/ollama/api/chat":
+                    if body.get("stream"):
+                        ndjson = (
+                            json.dumps({"message": {"role": "assistant", "content": "Hello "}, "done": False}) + "\n"
+                            + json.dumps({"message": {"role": "assistant", "content": "Ollama!"}, "done": False}) + "\n"
+                            + json.dumps({"message": {"role": "assistant", "content": ""}, "done": True}) + "\n"
+                        ).encode("utf-8")
+                        self._send(200, ndjson, ct="application/x-ndjson")
+                        return
+                    self._send(200, {"message": {"role": "assistant", "content": long_reply}, "done": True})
+                    return
+
+                # Gemini Interactions mock (supports Interactions SSE, JSON fallback, or 404 -> generateContent fallback)
+                if self.path == "/gem/v1beta/interactions":
+                    model = str(body.get("model") or "")
+                    if model == "gem-fallback":
+                        self._send(404, {"error": "interactions not supported"})
+                        return
+                    if model == "gem-json-fallback":
+                        self._send(200, {"outputs": [{"text": "Gemini JSON fallback reply"}]})
+                        return
+                    if body.get("stream"):
+                        sse = (
+                            'data: {"event_type":"content.delta","delta":{"type":"text","text":"Hello "}}\n\n'
+                            'data: {"event_type":"content.delta","delta":{"type":"text","text":"Gemini!"}}\n\n'
+                            'data: {"event_type":"interaction.complete"}\n\n'
+                        ).encode("utf-8")
+                        self._send(200, sse, ct="text/event-stream")
+                        return
+                    self._send(200, {"id": "int_1", "outputs": [{"text": long_reply}]})
+                    return
+
+                if self.path == "/gem/v1beta/models/gem-fallback:generateContent":
+                    self._send(200, {"candidates": [{"content": {"parts": [{"text": long_reply}]}}]})
+                    return
+
+                if self.path == "/gem/v1beta/models/gem-fallback:streamGenerateContent?alt=sse":
+                    sse = (
+                        'data: {"candidates":[{"content":{"parts":[{"text":"Streamed "}]}}]}\n\n'
+                        'data: {"candidates":[{"content":{"parts":[{"text":"Fallback!"}]},"finishReason":"STOP"}]}\n\n'
+                    ).encode("utf-8")
+                    self._send(200, sse, ct="text/event-stream")
+                    return
+
+                # OpenAI reasoning 400 max_completion_tokens retry + dual-model routing mock
+                if self.path == "/oa/v1/chat/completions":
+                    if body.get("model") == "o3-reasoning" and "max_tokens" in body:
+                        self._send(400, {"error": {"message": "Use 'max_completion_tokens' instead of 'max_tokens'."}})
+                        return
+                    if body.get("stream"):
+                        sse = (
+                            f'data: {{"id":"cmpl_1","object":"chat.completion.chunk","model":"{body.get("model")}","choices":[{{"index":0,"delta":{{"content":"OA_STREAM_OK"}},"finish_reason":null}}]}}\n\n'
+                            'data: [DONE]\n\n'
+                        ).encode("utf-8")
+                        self._send(200, sse, ct="text/event-stream")
+                        return
+                    self._send(200, {
+                        "id": "cmpl_oa",
+                        "object": "chat.completion",
+                        "model": body.get("model"),
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": f"MODEL={body.get('model')}"}, "finish_reason": "stop"}],
+                    })
+                    return
+
+                self._send(404, {"error": f"unknown path {self.path}"})
+
+        up_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream)
+        up_port = int(up_srv.server_address[1])
+        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+
+        # Allocate a closed port for connection-refused test
+        closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = int(closed_sock.getsockname()[1])
+        closed_sock.close()
+
+        def _post_chat(srv_port: int, payload: dict[str, object]) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+            try:
+                raw = json.dumps(payload).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=raw, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                data = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                return resp.status, hdrs, data
+            finally:
+                conn.close()
+
+        def _parse_openai_sse(raw: bytes) -> tuple[str, bool, list[dict[str, object]]]:
+            text_chunks: list[str] = []
+            frames: list[dict[str, object]] = []
+            saw_done = False
+            for block in raw.decode("utf-8").split("\n\n"):
+                for line in block.splitlines():
+                    if not line.startswith("data:"):
+                        continue
+                    val = line[5:].strip()
+                    if val == "[DONE]":
+                        saw_done = True
+                        continue
+                    obj = json.loads(val)
+                    self.assertEqual(obj["object"], "chat.completion.chunk")
+                    frames.append(obj)
+                    delta = obj["choices"][0].get("delta") or {}
+                    if "content" in delta:
+                        text_chunks.append(delta["content"])
+            return "".join(text_chunks), saw_done, frames
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SkydivingConfig()
+            cfg.server.host = "127.0.0.1"
+            cfg.server.port = 0
+            cfg.trace.dir = str(Path(tmp) / "traces")
+            cfg.routing.state_dir = str(Path(tmp) / "state")
+            cfg.routing.hosts_file = str(Path(tmp) / "hosts")
+            cfg.providers["anthropic"] = ProviderConfig("anthropic", "anthropic", f"http://127.0.0.1:{up_port}/anth/v1", "ANTHROPIC_API_KEY")
+            cfg.providers["ollama"] = ProviderConfig("ollama", "ollama", f"http://127.0.0.1:{up_port}/ollama", "")
+            cfg.providers["gemini"] = ProviderConfig("gemini", "gemini_interactions", f"http://127.0.0.1:{up_port}/gem/v1beta", "GEMINI_API_KEY")
+            cfg.providers["openai"] = ProviderConfig("openai", "openai_compatible", f"http://127.0.0.1:{up_port}/oa/v1", "OPENAI_API_KEY")
+            cfg.providers["dead"] = ProviderConfig("dead", "openai_compatible", f"http://127.0.0.1:{closed_port}/v1", "")
+
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "ANTHROPIC_API_KEY=sk-ant-secret-9999\n"
+                "GEMINI_API_KEY=AIzaGeminiSecret9999\n"
+                "OPENAI_API_KEY=sk-openai-secret-9999\n",
+                encoding="utf-8",
+            )
+            srv = create_server(cfg, env_path=env_path)
+            srv_port = int(srv.server_address[1])
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                multiturn = [
+                    {"role": "system", "content": "Be exact."},
+                    {"role": "user", "content": "First"},
+                    {"role": "assistant", "content": "Ack"},
+                    {"role": "user", "content": "Second"},
+                ]
+
+                # 1. Untruncated (>200 chars) non-streaming replies for Anthropic, Ollama, Gemini (direct + 404 fallback)
+                for prov_name, model_name in (
+                    ("anthropic", "claude-sonnet-4"),
+                    ("ollama", "qwen2.5:7b"),
+                    ("gemini", "gemini-2.5-pro"),
+                    ("gemini", "gem-fallback"),
+                ):
+                    cfg.dual_model.enabled = False
+                    cfg.dual_model.primary.provider = prov_name
+                    cfg.dual_model.primary.model = model_name
+                    cfg.dual_model.primary.thinking_level = None
+                    status, _, raw = _post_chat(srv_port, {"model": model_name, "messages": multiturn, "stream": False})
+                    self.assertEqual(status, 200, f"failed for {prov_name}/{model_name}: {raw!r}")
+                    obj = json.loads(raw.decode("utf-8"))
+                    self.assertEqual(obj["choices"][0]["message"]["content"], long_reply)
+                    self.assertGreater(len(obj["choices"][0]["message"]["content"]), 300)
+
+                # Verify Anthropic & Gemini received structured multi-turn history
+                anth_calls = [r for r in recorded if r["path"] == "/anth/v1/messages"]
+                self.assertEqual(anth_calls[0]["body"]["system"], "Be exact.")
+                self.assertEqual(len(anth_calls[0]["body"]["messages"]), 3)
+                gem_calls = [r for r in recorded if r["path"] == "/gem/v1beta/interactions" and r["body"].get("model") == "gemini-2.5-pro"]
+                self.assertEqual(gem_calls[0]["body"]["system_instruction"], "Be exact.")
+                self.assertEqual(len(gem_calls[0]["body"]["input"]), 3)
+                self.assertEqual(gem_calls[0]["body"]["input"][1]["role"], "model")
+
+                # 2. Streaming OpenAI SSE translation for Anthropic, Ollama, Gemini Interactions SSE, Gemini 404->streamGenerateContent, Gemini JSON fallback
+                for prov_name, model_name, expected_text in (
+                    ("anthropic", "claude-sonnet-4", "Hello Anthropic!"),
+                    ("ollama", "qwen2.5:7b", "Hello Ollama!"),
+                    ("gemini", "gemini-2.5-pro", "Hello Gemini!"),
+                    ("gemini", "gem-fallback", "Streamed Fallback!"),
+                    ("gemini", "gem-json-fallback", "Gemini JSON fallback reply"),
+                ):
+                    cfg.dual_model.enabled = False
+                    cfg.dual_model.primary.provider = prov_name
+                    cfg.dual_model.primary.model = model_name
+                    status, hdrs, raw = _post_chat(srv_port, {"model": model_name, "messages": multiturn, "stream": True})
+                    self.assertEqual(status, 200, f"stream failed for {prov_name}/{model_name}: {raw!r}")
+                    self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+                    full_text, saw_done, frames = _parse_openai_sse(raw)
+                    self.assertEqual(full_text, expected_text)
+                    self.assertTrue(saw_done)
+                    self.assertTrue(any(f["choices"][0].get("finish_reason") == "stop" for f in frames))
+
+                # 3. Pre-stream errors (401, 429, 500, connection refused) return clean HTTP error JSON with no 200 OK
+                cfg.dual_model.enabled = False
+                cfg.dual_model.primary.provider = "anthropic"
+                for err_model, expected_code in (("err-401", 401), ("err-429", 429), ("err-500", 500)):
+                    cfg.dual_model.primary.model = err_model
+                    status, hdrs, raw = _post_chat(srv_port, {"model": err_model, "messages": [{"role": "user", "content": "hi"}], "stream": True})
+                    self.assertEqual(status, expected_code)
+                    self.assertIn("application/json", hdrs.get("content-type", ""))
+                    self.assertNotIn(b"sk-ant-secret-9999", raw)
+                    err_obj = json.loads(raw.decode("utf-8"))
+                    self.assertIn("error", err_obj)
+
+                cfg.dual_model.primary.provider = "dead"
+                cfg.dual_model.primary.model = "any-model"
+                status, hdrs, raw = _post_chat(srv_port, {"model": "any-model", "messages": [{"role": "user", "content": "hi"}], "stream": True})
+                self.assertEqual(status, 502)
+                self.assertIn("application/json", hdrs.get("content-type", ""))
+                self.assertIn("error", json.loads(raw.decode("utf-8")))
+
+                # 4. Runtime OpenAI 400 max_completion_tokens fallback (non-streaming and streaming)
+                cfg.dual_model.primary.provider = "openai"
+                cfg.dual_model.primary.model = "o3-reasoning"
+                status, _, raw = _post_chat(srv_port, {"model": "o3-reasoning", "messages": [{"role": "user", "content": "hi"}], "stream": False})
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(raw.decode("utf-8"))["choices"][0]["message"]["content"], "MODEL=o3-reasoning")
+
+                status, _, raw = _post_chat(srv_port, {"model": "o3-reasoning", "messages": [{"role": "user", "content": "hi"}], "stream": True})
+                self.assertEqual(status, 200)
+                full_text, saw_done, _ = _parse_openai_sse(raw)
+                self.assertEqual(full_text, "OA_STREAM_OK")
+                self.assertTrue(saw_done)
+
+                # 5. Dual-model secondary routing preserves secondary model ID when req_model == primary.model
+                cfg.dual_model.enabled = True
+                cfg.dual_model.primary.provider = "openai"
+                cfg.dual_model.primary.model = "primary-pro-model"
+                cfg.dual_model.secondary.provider = "openai"
+                cfg.dual_model.secondary.model = "secondary-fast-model"
+
+                status, _, raw = _post_chat(
+                    srv_port,
+                    {
+                        "model": "primary-pro-model",
+                        "task_kind": "code_edit",
+                        "messages": [{"role": "user", "content": "quick edit"}],
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(raw.decode("utf-8"))["choices"][0]["message"]["content"], "MODEL=secondary-fast-model")
+
+                # Explicit non-primary model override still works
+                status, _, raw = _post_chat(
+                    srv_port,
+                    {
+                        "model": "explicit-override-model",
+                        "task_kind": "code_edit",
+                        "messages": [{"role": "user", "content": "override"}],
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(raw.decode("utf-8"))["choices"][0]["message"]["content"], "MODEL=explicit-override-model")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                up_srv.shutdown()
+                up_srv.server_close()
 
 
 if __name__ == "__main__":

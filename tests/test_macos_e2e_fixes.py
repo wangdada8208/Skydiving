@@ -538,7 +538,7 @@ class TestDNSBypassAndPassthrough(unittest.TestCase):
                 "skydiving.dns_bypass.socket.create_connection",
                 side_effect=lambda addr, timeout=None: real_conn(("127.0.0.1", bad_port), timeout=timeout),
             ):
-                with self.assertRaises(ssl.SSLError):
+                with self.assertRaises((ssl.SSLError, OSError)):
                     open_upstream_tls_socket(
                         "evict.example",
                         443,

@@ -471,6 +471,228 @@ class TestRealtimeConfig(unittest.TestCase):
             cfg_env = load_config(cp, env={"SKYDIVING_REALTIME_DIALECT": "passthrough"})
             self.assertEqual(cfg_env.realtime.dialect, "passthrough")
 
+    def test_markdown_corrupted_url_sanitization(self) -> None:
+        from skydiving.config import clean_url_input, parse_realtime_url
+        from skydiving.providers import normalize_base_url, resolve_realtime_endpoint
+
+        clean_bailian = (
+            "https://llm-737nrdf00zwo97g9.cn-beijing.maas.aliyuncs.com"
+            "/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime"
+        )
+        corrupted_variants = [
+            f"[{clean_bailian}]({clean_bailian})",
+            f"[Bailian Realtime]({clean_bailian})",
+            f"{clean_bailian}]({clean_bailian})",
+            f"{clean_bailian}]({clean_bailian}",
+            (
+                "https://llm-737nrdf00zwo97g9.cn-beijing.maas.aliyuncs.com"
+                "/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime"
+                "%5D%28https%3A%2F%2Fllm-737nrdf00zwo97g9.cn-beijing.maas.aliyuncs.com"
+                "%2Fapi%2Fv1%2Fwebrtc%2Frealtime%3Fmodel%3Dqwen3.8-omni-flash-realtime"
+            ),
+            f"<{clean_bailian}>",
+            f'"{clean_bailian}"',
+            f"`[{clean_bailian}]({clean_bailian})`",
+        ]
+        for bad in corrupted_variants:
+            self.assertEqual(clean_url_input(bad), clean_bailian, f"failed to clean: {bad}")
+            parsed = parse_realtime_url(bad)
+            self.assertEqual(parsed["preset"], "bailian_cn")
+            self.assertEqual(parsed["model"], "qwen3.8-omni-flash-realtime")
+            ep = resolve_realtime_endpoint(bad, "/realtime/sd", "dcid=0")
+            self.assertEqual(ep, clean_bailian)
+            self.assertNotIn("%5D%28", ep)
+
+        # Provider base_url normalization also unwraps Markdown links
+        self.assertEqual(
+            normalize_base_url("[https://api.openai.com/v1](https://api.openai.com/v1)", "openai_compatible"),
+            "https://api.openai.com/v1",
+        )
+        self.assertEqual(
+            normalize_base_url("https://api.openai.com/v1](https://api.openai.com/v1)", "openai_compatible"),
+            "https://api.openai.com/v1",
+        )
+
+        # TOML, env, and UI config save all sanitize Markdown-corrupted URLs
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cp = root / "config" / "skydiving.toml"
+            ep_file = root / ".env"
+            cp.parent.mkdir(parents=True)
+            cp.write_text(
+                '[dual_model.primary]\nprovider = "custom"\n'
+                f'base_url_override = "[https://api.example.com/v1](https://api.example.com/v1)"\n\n'
+                '[realtime]\nvoice_mode = "auto"\n'
+                f'upstream_url = "{clean_bailian}]({clean_bailian}"\n',
+                encoding="utf-8",
+            )
+            loaded = load_config(cp, env={})
+            self.assertEqual(loaded.dual_model.primary.base_url_override, "https://api.example.com/v1")
+            self.assertEqual(loaded.realtime.upstream_url, clean_bailian)
+
+            loaded_env = load_config(cp, env={"SKYDIVING_REALTIME_URL": f"[{clean_bailian}]({clean_bailian})"})
+            self.assertEqual(loaded_env.realtime.upstream_url, clean_bailian)
+
+            cfg_ui = SkydivingConfig()
+            apply_ui_config_update(
+                cfg_ui,
+                {
+                    "provider": "custom",
+                    "primary_model": "my-model",
+                    "base_url": "<https://relay.example.com/v1>",
+                    "voice_mode": "auto",
+                    "realtime_upstream_url": f"[{clean_bailian}]({clean_bailian})",
+                },
+                config_path=cp,
+                env_path=ep_file,
+            )
+            self.assertEqual(cfg_ui.providers["custom"].base_url, "https://relay.example.com/v1")
+            self.assertEqual(cfg_ui.realtime.upstream_url, clean_bailian)
+
+    def test_skydive_bootstrap_envelope_bailian_and_openai(self) -> None:
+        from skydiving.split_proxy import _handle_skydive_request_full
+
+        skydive_offer_sdp = (
+            "v=0\no=- 12345 2 IN IP4 127.0.0.1\ns=-\nt=0 0\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\na=rtpmap:111 opus/48000/2\n"
+        )
+        # Exact Skydive BootstrapOfferEnvelope shape (matching OpenGCUA/SkyBridge)
+        skydive_envelope = json.dumps({
+            "session": {
+                "model": "skydive-internal",
+                "reasoning_effort": "medium",
+                "confirm": True,
+                "canvas": True,
+                "ink": True,
+                "inspect": True,
+            },
+            "transport": {
+                "type": "webrtc",
+                "dcid": 0,
+                "sdp": skydive_offer_sdp,
+                "instant_connect": True,
+            },
+        }).encode("utf-8")
+
+        answer_sdp = (
+            "v=0\no=- 999 2 IN IP4 203.0.113.10\ns=answer\nt=0 0\n"
+            "a=candidate:1 1 UDP 2122252543 203.0.113.10 50000 typ host\n"
+        )
+
+        # 1. Bailian /api/v1/webrtc/realtime (even with Markdown-corrupted upstream_url)
+        cfg = SkydivingConfig()
+        clean_bailian = (
+            "https://llm-737nrdf00zwo97g9.cn-beijing.maas.aliyuncs.com"
+            "/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime"
+        )
+        cfg.realtime.upstream_url = f"{clean_bailian}]({clean_bailian})"
+        seen_bailian: list[tuple[str, bytes, dict[str, str]]] = []
+
+        def fake_bailian(ep: str, body: bytes, hdrs: dict[str, str]):
+            seen_bailian.append((ep, body, dict(hdrs)))
+            return 200, "application/sdp", answer_sdp.encode("utf-8")
+
+        st, reason, resp_body, ct, _ = _handle_skydive_request_full(
+            cfg,
+            "POST",
+            "/realtime/sd?dcid=0",
+            {"content-type": "application/json", "accept": "application/json"},
+            skydive_envelope,
+            env={"SKYDIVING_REALTIME_API_KEY": "sk-bailian-key"},
+            realtime_opener=fake_bailian,
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(reason, "Created")
+        self.assertEqual(ct, "application/json")
+        self.assertEqual(seen_bailian[0][0], clean_bailian)
+        self.assertEqual(seen_bailian[0][2]["Content-Type"], "application/sdp")
+        self.assertEqual(seen_bailian[0][2]["Authorization"], "Bearer sk-bailian-key")
+        self.assertNotIn("OpenAI-Beta", seen_bailian[0][2])
+        self.assertTrue(seen_bailian[0][1].startswith(b"v=0\r\n"))
+        self.assertNotIn(b'"transport"', seen_bailian[0][1])
+
+        ans_env = json.loads(resp_body.decode("utf-8"))
+        self.assertTrue(ans_env["session"]["id"])
+        self.assertEqual(ans_env["transport"]["type"], "webrtc")
+        self.assertIn("\r\na=candidate:", ans_env["transport"]["sdp"])
+
+        # 2. OpenAI /v1/realtime with Skydive BootstrapOfferEnvelope
+        cfg_oai = SkydivingConfig()
+        cfg_oai.realtime.upstream_url = "https://api.openai.com/v1/realtime?model=gpt-realtime"
+        seen_oai: list[tuple[str, bytes, dict[str, str]]] = []
+
+        def fake_oai(ep: str, body: bytes, hdrs: dict[str, str]):
+            seen_oai.append((ep, body, dict(hdrs)))
+            return 201, "application/sdp", answer_sdp.encode("utf-8")
+
+        st_oai, reason_oai, resp_oai, ct_oai, _ = _handle_skydive_request_full(
+            cfg_oai,
+            "POST",
+            "/realtime/sd?dcid=0",
+            {"content-type": "application/json"},
+            skydive_envelope,
+            env={"SKYDIVING_REALTIME_API_KEY": "sk-oai-key"},
+            realtime_opener=fake_oai,
+        )
+        self.assertEqual(st_oai, 201)
+        self.assertEqual(reason_oai, "Created")
+        self.assertEqual(ct_oai, "application/json")
+        self.assertEqual(seen_oai[0][0], "https://api.openai.com/v1/realtime?model=gpt-realtime")
+        self.assertEqual(seen_oai[0][2]["Content-Type"], "application/sdp")
+        self.assertEqual(seen_oai[0][2]["OpenAI-Beta"], "realtime=v1")
+        self.assertTrue(seen_oai[0][1].startswith(b"v=0\r\n"))
+        ans_oai = json.loads(resp_oai.decode("utf-8"))
+        self.assertEqual(ans_oai["transport"]["type"], "webrtc")
+        self.assertTrue(ans_oai["transport"]["sdp"].startswith("v=0\r\n"))
+
+        # 3. Bailian non-default region (/api/v1/webrtc/realtime path fallback)
+        cfg_other_region = SkydivingConfig()
+        cfg_other_region.realtime.upstream_url = (
+            "https://llm-xyz.cn-shanghai.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime"
+        )
+        seen_other: list[tuple[str, bytes, dict[str, str]]] = []
+
+        def fake_other(ep: str, body: bytes, hdrs: dict[str, str]):
+            seen_other.append((ep, body, dict(hdrs)))
+            return 200, "application/sdp", answer_sdp.encode("utf-8")
+
+        st_other, _, _, _, _ = _handle_skydive_request_full(
+            cfg_other_region,
+            "POST",
+            "/realtime/sd?dcid=0",
+            {"content-type": "application/json"},
+            skydive_envelope,
+            realtime_opener=fake_other,
+        )
+        self.assertEqual(st_other, 201)
+        self.assertEqual(seen_other[0][2]["Content-Type"], "application/sdp")
+        self.assertTrue(seen_other[0][1].startswith(b"v=0\r\n"))
+
+        # 4. Local passthrough gateway (e.g. SkyBridge) keeps full Skydive envelope untouched
+        cfg_local = SkydivingConfig()
+        cfg_local.realtime.upstream_url = "http://127.0.0.1:19999"
+        seen_local: list[tuple[str, bytes, dict[str, str]]] = []
+
+        def fake_local(ep: str, body: bytes, hdrs: dict[str, str]):
+            seen_local.append((ep, body, dict(hdrs)))
+            return 201, "application/json", json.dumps({
+                "session": {"id": "local-sess-1"},
+                "transport": {"type": "webrtc", "sdp": answer_sdp},
+            }).encode("utf-8")
+
+        st_loc, _, resp_loc, _, _ = _handle_skydive_request_full(
+            cfg_local,
+            "POST",
+            "/realtime/sd?dcid=0",
+            {"content-type": "application/json"},
+            skydive_envelope,
+            realtime_opener=fake_local,
+        )
+        self.assertEqual(st_loc, 201)
+        self.assertEqual(seen_local[0][0], "http://127.0.0.1:19999/realtime/sd?dcid=0")
+        self.assertEqual(seen_local[0][1], skydive_envelope)
+        self.assertEqual(json.loads(resp_loc.decode("utf-8"))["session"]["id"], "local-sess-1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -751,7 +751,17 @@ def open_upstream_tls_socket(
     try:
         tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
         return tls_sock, via, connect_target
+    except (ssl.SSLError, OSError):
+        evict_dns_cache(host)
+        try:
+            raw_sock.close()
+        except OSError:
+            pass
+        raise
     except Exception:
         evict_dns_cache(host)
-        raw_sock.close()
+        try:
+            raw_sock.close()
+        except OSError:
+            pass
         raise

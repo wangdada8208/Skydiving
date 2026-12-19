@@ -3,7 +3,7 @@
 Default assignment:
 - Primary (主模型): Gemini 4 Neon (`thinking_level="high"`)
   Handles high-level planning, complex reasoning, UI/screen strategy, and error recovery.
-- Secondary (副模型): Gemini Helium (`thinking_level="medium"`)
+- Secondary (副模型): Gemini Helium (`thinking_level="xhigh"`)
   Handles fast action execution, code/text edits, routine tool calls, and parallel subtasks.
 """
 

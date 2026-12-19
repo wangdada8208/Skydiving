@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -32,11 +33,12 @@ from .providers import (
     DEFAULT_CONNECTION_POOL,
     ProviderAdapterError,
     build_provider_request,
-    execute_prepared_request,
-    extract_reply_preview,
+    execute_prepared_request_with_fallback,
+    extract_reply_text,
     fetch_provider_models,
+    iter_openai_sse_chunks,
     normalize_base_url,
-    stream_prepared_request,
+    open_stream_with_fallback,
     test_model_connection,
     test_realtime_connection,
 )
@@ -525,7 +527,7 @@ def create_server(
             eff_slot = ModelSlotConfig(
                 role=slot.role,
                 provider=decision.provider,
-                model=req_model or decision.model,
+                model=decision.model,
                 thinking_level=slot.thinking_level,
                 max_output_tokens=int(body.get("max_tokens") or body.get("max_completion_tokens") or slot.max_output_tokens),
                 timeout_seconds=slot.timeout_seconds,
@@ -545,42 +547,30 @@ def create_server(
                 return
 
             stream = bool(body.get("stream", False))
-            sys_inst, prompt = _extract_messages_parts(messages)
+            _, prompt = _extract_messages_parts(messages)
             secrets = (api_key,) if api_key else ()
             try:
                 req = build_provider_request(
                     prov,
                     eff_slot,
                     prompt,
-                    system_instruction=sys_inst,
+                    messages=messages,
                     tools=body.get("tools"),
                     api_key=api_key,
                     temperature=body.get("temperature"),
                     top_p=body.get("top_p"),
                     stream=stream,
                 )
-                # Preserve original multi-turn messages verbatim for OpenAI-compatible & Ollama backends
-                if prov.kind in ("openai_compatible", "ollama"):
-                    req.payload["messages"] = messages
-                    if prov.kind == "openai_compatible" and "max_completion_tokens" in body:
-                        req.payload.pop("max_tokens", None)
-                        req.payload["max_completion_tokens"] = int(body["max_completion_tokens"])
+                if prov.kind == "openai_compatible" and "max_completion_tokens" in body:
+                    req.payload.pop("max_tokens", None)
+                    req.payload["max_completion_tokens"] = int(body["max_completion_tokens"])
             except ProviderAdapterError as exc:
                 self._send_json(400, {"error": {"message": str(exc), "code": exc.error_code, "hint": exc.hint}})
                 return
 
             if stream:
                 try:
-                    iterator = stream_prepared_request(req, pool=DEFAULT_CONNECTION_POOL)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "close")
-                    self.close_connection = True
-                    self.end_headers()
-                    for chunk in iterator:
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
+                    opened_stream, _, _ = open_stream_with_fallback(req, pool=DEFAULT_CONNECTION_POOL)
                 except ProviderAdapterError as exc:
                     status = exc.status_code or 502
                     self._send_json(status, {
@@ -589,14 +579,29 @@ def create_server(
                             "type": "upstream_error",
                             "code": exc.error_code,
                             "hint": exc.hint,
+                            "source_url": exc.source_url,
                         }
                     }, close=True)
-                except OSError:
+                    return
+
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
                     self.close_connection = True
+                    self.end_headers()
+                    for chunk in iter_openai_sse_chunks(opened_stream, model=eff_slot.model):
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (OSError, ProviderAdapterError, http.client.HTTPException):
+                    self.close_connection = True
+                finally:
+                    opened_stream.close()
                 return
 
             try:
-                data = execute_prepared_request(req, pool=DEFAULT_CONNECTION_POOL)
+                data, _, _ = execute_prepared_request_with_fallback(req, pool=DEFAULT_CONNECTION_POOL)
             except ProviderAdapterError as exc:
                 status = exc.status_code or 502
                 self._send_json(status, {
@@ -614,7 +619,7 @@ def create_server(
                 self._send_json(200, data)
                 return
 
-            text = extract_reply_preview(prov.kind, data)
+            text = extract_reply_text(prov.kind, data)
             self._send_json(200, {
                 "id": str(data.get("id") or f"chatcmpl-skydiving-{int(time.time() * 1000)}"),
                 "object": "chat.completion",

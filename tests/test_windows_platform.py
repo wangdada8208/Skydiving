@@ -390,6 +390,114 @@ class TestWindowsPlatform(unittest.TestCase):
             self.assertEqual(by_id["ca_trust"]["status"], "fail")
             self.assertIn("sudo skydiving ca-trust --apply", by_id["ca_trust"]["hint"])
 
+    def test_windows_route_manager_executes_netsh_and_rolls_back_on_failure(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hosts = root / "hosts"
+            original = UTF8_BOM + b"127.0.0.1 localhost\r\n"
+            hosts.write_bytes(original)
+
+            mgr = TransactionalRouteManager(
+                state_dir=root / "state",
+                hosts_file=hosts,
+                target_hosts=("chatgpt.com",),
+                split_tls_port=8443,
+                socks5_port=1086,
+                target_platform="win32",
+            )
+
+            # 1) Apply executes netsh portproxy (v4/v6), firewall, and ipconfig /flushdns
+            apply_cmds: list[list[str]] = []
+
+            def _ok_run(cmd: list[str], **kwargs):
+                apply_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch("skydiving.routes.subprocess.run", side_effect=_ok_run):
+                applied = mgr.apply(dry_run=False, execute_platform_commands=True)
+
+            self.assertEqual(applied["status"], "applied")
+            self.assertTrue(any("v4tov4" in c and "add" in c for c in apply_cmds), apply_cmds)
+            self.assertTrue(any("v6tov4" in c and "add" in c for c in apply_cmds), apply_cmds)
+            self.assertTrue(any("firewall" in c and "add" in c for c in apply_cmds), apply_cmds)
+            self.assertTrue(any("ipconfig" in c and "/flushdns" in c for c in apply_cmds), apply_cmds)
+
+            # 2) Rollback executes delete commands and restores hosts
+            rb_cmds: list[list[str]] = []
+
+            def _rb_run(cmd: list[str], **kwargs):
+                rb_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch("skydiving.routes.subprocess.run", side_effect=_rb_run):
+                rb = mgr.rollback(dry_run=False, execute_platform_commands=True)
+
+            self.assertEqual(rb["status"], "rolled_back")
+            self.assertEqual(hosts.read_bytes(), original)
+            self.assertTrue(any("v4tov4" in c and "delete" in c for c in rb_cmds), rb_cmds)
+            self.assertTrue(any("v6tov4" in c and "delete" in c for c in rb_cmds), rb_cmds)
+            self.assertTrue(any("firewall" in c and "delete" in c for c in rb_cmds), rb_cmds)
+            self.assertTrue(any("ipconfig" in c and "/flushdns" in c for c in rb_cmds), rb_cmds)
+
+            # 3) Failure during netsh apply automatically rolls back hosts and rules
+            fail_cmds: list[list[str]] = []
+
+            def _fail_on_fw(cmd: list[str], **kwargs):
+                fail_cmds.append(list(cmd))
+                if "firewall" in cmd and "add" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Access is denied.")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch("skydiving.routes.subprocess.run", side_effect=_fail_on_fw):
+                with self.assertRaises(RuntimeError):
+                    mgr.apply(dry_run=False, execute_platform_commands=True)
+
+            self.assertEqual(hosts.read_bytes(), original)
+            self.assertTrue(any("v4tov4" in c and "delete" in c for c in fail_cmds), fail_cmds)
+
+    def test_windows_tray_and_cmd_launchers_wave4_fixes(self) -> None:
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        ps1_path = scripts_dir / "Skydiving_Tray.ps1"
+        raw = ps1_path.read_bytes()
+        # UTF-8 BOM MUST be preserved for Windows PowerShell 5.1 CJK compatibility
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "Skydiving_Tray.ps1 must keep UTF-8 BOM")
+        ps1 = raw.decode("utf-8-sig")
+
+        self.assertEqual(ps1.count("{"), ps1.count("}"), "unbalanced braces in Skydiving_Tray.ps1")
+        self.assertEqual(ps1.count("("), ps1.count(")"), "unbalanced parens in Skydiving_Tray.ps1")
+
+        # Separate stdout/stderr log files
+        self.assertIn("service.out.log", ps1)
+        self.assertIn("service.err.log", ps1)
+        # Python -> py resolver
+        self.assertIn("Resolve-PythonExe", ps1)
+        self.assertIn("Get-Command py", ps1)
+        # Aligned Windows config path (%APPDATA%\Skydiving)
+        self.assertIn("$env:APPDATA", ps1)
+        # Elevated helper sets explicit PYTHONPATH
+        self.assertIn("Invoke-ElevatedPython", ps1)
+        self.assertIn("PYTHONPATH", ps1)
+        # Shared version constant, no stale hardcoded 0.1.7
+        self.assertIn("$script:TrayVersion", ps1)
+        self.assertNotIn('"0.1.7"', ps1)
+        # All 6 voice presets and realtime key preservation
+        for preset in ("bailian_cn", "bailian_intl", "openai_realtime", "gemini_live", "openai_compat", "custom"):
+            self.assertIn(preset, ps1)
+        for key in ("realtime_preset", "realtime_transport", "realtime_host", "realtime_key_source"):
+            self.assertIn(key, ps1)
+        # Live status & Control Panel menu item
+        self.assertIn("/healthz", ps1)
+        self.assertIn("Open Control Panel", ps1)
+
+        # .cmd launchers fall back to py -3 / py
+        for cmd_name in ("Start_Skydiving.cmd", "Stop_Skydiving.cmd"):
+            cmd_txt = (scripts_dir / cmd_name).read_text(encoding="utf-8")
+            self.assertIn("where py", cmd_txt)
+            self.assertIn("PY_CMD", cmd_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -89,24 +89,122 @@ private func resolveAppRoot() -> String {
     return FileManager.default.currentDirectoryPath
 }
 
+private func shellSingleQuote(_ s: String) -> String {
+    return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+private var cachedPython3Path: String? = nil
+private let pythonProbeLock = NSLock()
+
+private func isPython311OrNewer(_ path: String, timeout: TimeInterval = 2.0) -> Bool {
+    let fm = FileManager.default
+    guard fm.isExecutableFile(atPath: path) else { return false }
+    if path == "/usr/bin/python3" {
+        let hasCLT = fm.isExecutableFile(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3")
+            || fm.isExecutableFile(atPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/python3")
+        if !hasCLT {
+            return false
+        }
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: path)
+    proc.arguments = ["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"]
+    proc.standardInput = FileHandle.nullDevice
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+
+    let sem = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in sem.signal() }
+    do {
+        try proc.run()
+    } catch {
+        return false
+    }
+    let waitResult = sem.wait(timeout: .now() + timeout)
+    if waitResult == .timedOut {
+        if proc.isRunning { proc.terminate() }
+        return false
+    }
+    return proc.terminationStatus == 0
+}
+
 private func findPython3() -> String? {
-    let candidates = [
-        "/opt/homebrew/bin/python3.13",
-        "/opt/homebrew/bin/python3.12",
-        "/opt/homebrew/bin/python3.11",
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3.13",
-        "/usr/local/bin/python3.12",
-        "/usr/local/bin/python3.11",
-        "/usr/local/bin/python3",
-        "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
-        "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
-        "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3",
-        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
-        "/usr/bin/python3",
-    ]
+    pythonProbeLock.lock()
+    if let cached = cachedPython3Path, FileManager.default.isExecutableFile(atPath: cached) {
+        pythonProbeLock.unlock()
+        return cached
+    }
+    pythonProbeLock.unlock()
+
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser.path
+    var candidates: [String] = []
+    var seen = Set<String>()
+
+    func appendCandidate(_ p: String) {
+        let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !seen.contains(trimmed) else { return }
+        seen.insert(trimmed)
+        candidates.append(trimmed)
+    }
+
+    // 1. PATH directories first
+    let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+    for dir in envPath.split(separator: ":").map(String.init) where !dir.isEmpty {
+        for bin in ["python3.14", "python3.13", "python3.12", "python3.11", "python3"] {
+            appendCandidate(dir + "/" + bin)
+        }
+    }
+
+    // 2. Homebrew (Apple Silicon & Intel)
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        for bin in ["python3.14", "python3.13", "python3.12", "python3.11", "python3"] {
+            appendCandidate(dir + "/" + bin)
+        }
+    }
+
+    // 3. Python.org Frameworks
+    for ver in ["3.14", "3.13", "3.12", "3.11", "Current"] {
+        appendCandidate("/Library/Frameworks/Python.framework/Versions/\(ver)/bin/python3")
+    }
+
+    // 4. pyenv
+    appendCandidate("\(home)/.pyenv/shims/python3")
+    let pyenvVersionsDir = "\(home)/.pyenv/versions"
+    if let entries = try? fm.contentsOfDirectory(atPath: pyenvVersionsDir) {
+        for entry in entries.sorted().reversed() {
+            appendCandidate("\(pyenvVersionsDir)/\(entry)/bin/python3")
+        }
+    }
+
+    // 5. uv
+    appendCandidate("\(home)/.local/bin/python3")
+    let uvPythonDir = "\(home)/.local/share/uv/python"
+    if let entries = try? fm.contentsOfDirectory(atPath: uvPythonDir) {
+        for entry in entries.sorted().reversed() {
+            appendCandidate("\(uvPythonDir)/\(entry)/bin/python3")
+        }
+    }
+
+    // 6. conda / mamba
+    for condaPath in [
+        "\(home)/miniconda3/bin/python3",
+        "\(home)/anaconda3/bin/python3",
+        "\(home)/miniforge3/bin/python3",
+        "\(home)/mambaforge/bin/python3",
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python3",
+    ] {
+        appendCandidate(condaPath)
+    }
+
+    // 7. System python3 as last resort (only accepted if >= 3.11)
+    appendCandidate("/usr/bin/python3")
+
     for path in candidates {
-        if FileManager.default.isExecutableFile(atPath: path) {
+        if isPython311OrNewer(path) {
+            pythonProbeLock.lock()
+            cachedPython3Path = path
+            pythonProbeLock.unlock()
             return path
         }
     }
@@ -205,6 +303,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     private var lang: String
     private let onStatusChange: (String) -> Void
     private let onOpenWebUI: () -> Void
+    private let onRollbackRequested: (@escaping (Bool, String) -> Void) -> Void
 
     // Preserve fields managed primarily in the Web Control Panel so quick save never clobbers them.
     private var loadedVoicePreset: String = "custom"
@@ -251,12 +350,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         appRoot: String,
         lang: String,
         onStatusChange: @escaping (String) -> Void,
-        onOpenWebUI: @escaping () -> Void
+        onOpenWebUI: @escaping () -> Void,
+        onRollbackRequested: @escaping (@escaping (Bool, String) -> Void) -> Void
     ) {
         self.appRoot = appRoot
         self.lang = lang
         self.onStatusChange = onStatusChange
         self.onOpenWebUI = onOpenWebUI
+        self.onRollbackRequested = onRollbackRequested
 
         let rect = NSRect(x: 0, y: 0, width: 560, height: 760)
         self.window = NSWindow(
@@ -466,8 +567,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         onOpenWebUI()
     }
 
+    private func setControlsBusy(_ busy: Bool) {
+        btnSave.isEnabled = !busy
+        btnDoctor.isEnabled = !busy
+        btnRollback.isEnabled = !busy
+    }
+
     private func loadCurrentState() {
         let paths = resolveUserConfigPaths(appRoot: appRoot)
+        let root = appRoot
+        setControlsBusy(true)
         let pyScript = """
         import json, sys
         from pathlib import Path
@@ -480,71 +589,77 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         st = build_ui_state(cfg, env_path=ep, trace_stats={}, pool_stats={}, route_status={})
         print(json.dumps(st, ensure_ascii=False))
         """
-        let (code, out) = runPythonScriptJSON(
-            appRoot: appRoot,
-            envPath: paths.envPath,
-            script: pyScript,
-            stdinPayload: ["config_path": paths.configPath, "env_path": paths.envPath]
-        )
-        guard code == 0,
-              let data = out.data(using: .utf8),
-              let st = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return
-        }
-        if let prov = st["provider"] as? String {
-            popProvider.selectItem(withTitle: prov)
-        }
-        txtBaseURL.stringValue = (st["base_url"] as? String) ?? ""
-        txtPrimary.stringValue = (st["primary_model"] as? String) ?? ""
-        let dual = (st["dual_model_enabled"] as? Bool) ?? false
-        chkDual.state = dual ? .on : .off
-        txtSecondary.stringValue = (st["secondary_model"] as? String) ?? ""
-        txtSecondary.isEnabled = dual
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (code, out) = runPythonScriptJSON(
+                appRoot: root,
+                envPath: paths.envPath,
+                script: pyScript,
+                stdinPayload: ["config_path": paths.configPath, "env_path": paths.envPath]
+            )
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.setControlsBusy(false)
+                guard code == 0,
+                      let data = out.data(using: .utf8),
+                      let st = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return
+                }
+                if let prov = st["provider"] as? String {
+                    self.popProvider.selectItem(withTitle: prov)
+                }
+                self.txtBaseURL.stringValue = (st["base_url"] as? String) ?? ""
+                self.txtPrimary.stringValue = (st["primary_model"] as? String) ?? ""
+                let dual = (st["dual_model_enabled"] as? Bool) ?? false
+                self.chkDual.state = dual ? .on : .off
+                self.txtSecondary.stringValue = (st["secondary_model"] as? String) ?? ""
+                self.txtSecondary.isEnabled = dual
 
-        let envName = (st["api_key_env"] as? String) ?? ""
-        let keySet = (st["api_key_set"] as? Bool) ?? false
-        let hint = (st["api_key_hint"] as? String) ?? ""
-        if envName.isEmpty {
-            lblKeyHint.stringValue = t("当前提供商无需 API Key", "No API key required for this provider")
-        } else if keySet {
-            lblKeyHint.stringValue = t("已配置 (\(envName): \(hint.isEmpty ? "****" : hint))", "Configured (\(envName): \(hint.isEmpty ? "****" : hint))")
-        } else {
-            lblKeyHint.stringValue = t("未配置 (\(envName))", "Not set (\(envName))")
-        }
+                let envName = (st["api_key_env"] as? String) ?? ""
+                let keySet = (st["api_key_set"] as? Bool) ?? false
+                let hint = (st["api_key_hint"] as? String) ?? ""
+                if envName.isEmpty {
+                    self.lblKeyHint.stringValue = self.t("当前提供商无需 API Key", "No API key required for this provider")
+                } else if keySet {
+                    self.lblKeyHint.stringValue = self.t("已配置 (\(envName): \(hint.isEmpty ? "****" : hint))", "Configured (\(envName): \(hint.isEmpty ? "****" : hint))")
+                } else {
+                    self.lblKeyHint.stringValue = self.t("未配置 (\(envName))", "Not set (\(envName))")
+                }
 
-        let vm = (st["voice_mode"] as? String) ?? "auto"
-        if popVoiceMode.itemTitles.contains(vm) {
-            popVoiceMode.selectItem(withTitle: vm)
-        }
-        txtRealtimeURL.stringValue = (st["realtime_upstream_url"] as? String) ?? ""
-        let parsed = st["realtime_parsed"] as? [String: Any]
-        let pKey = ((st["realtime_preset"] as? String) ?? ((parsed?["preset"] as? String) ?? "custom")).lowercased()
-        let pHost = (st["realtime_host"] as? String) ?? ((parsed?["host"] as? String) ?? "")
-        let pModel = (st["realtime_model"] as? String) ?? ((parsed?["model"] as? String) ?? "")
-        let pTransport = (st["realtime_transport"] as? String) ?? "auto"
-        let pKeySource = (st["realtime_key_source"] as? String) ?? "auto"
+                let vm = (st["voice_mode"] as? String) ?? "auto"
+                if self.popVoiceMode.itemTitles.contains(vm) {
+                    self.popVoiceMode.selectItem(withTitle: vm)
+                }
+                self.txtRealtimeURL.stringValue = (st["realtime_upstream_url"] as? String) ?? ""
+                let parsed = st["realtime_parsed"] as? [String: Any]
+                let pKey = ((st["realtime_preset"] as? String) ?? ((parsed?["preset"] as? String) ?? "custom")).lowercased()
+                let pHost = (st["realtime_host"] as? String) ?? ((parsed?["host"] as? String) ?? "")
+                let pModel = (st["realtime_model"] as? String) ?? ((parsed?["model"] as? String) ?? "")
+                let pTransport = (st["realtime_transport"] as? String) ?? "auto"
+                let pKeySource = (st["realtime_key_source"] as? String) ?? "auto"
 
-        self.loadedVoicePreset = pKey.isEmpty ? "custom" : pKey
-        self.loadedVoiceTransport = pTransport.isEmpty ? "auto" : pTransport
-        self.loadedVoiceHost = pHost
-        self.loadedVoiceKeySource = pKeySource.isEmpty ? "auto" : pKeySource
-        self.voicePresetModified = false
+                self.loadedVoicePreset = pKey.isEmpty ? "custom" : pKey
+                self.loadedVoiceTransport = pTransport.isEmpty ? "auto" : pTransport
+                self.loadedVoiceHost = pHost
+                self.loadedVoiceKeySource = pKeySource.isEmpty ? "auto" : pKeySource
+                self.voicePresetModified = false
 
-        let presetIdx = kVoicePresetKeys.firstIndex(of: self.loadedVoicePreset) ?? 0
-        popVoicePreset.selectItem(at: presetIdx)
-        txtRealtimeHost.stringValue = pHost
-        cmbVoiceModel.stringValue = pModel
-        let isCustom = (presetIdx == 0)
-        txtRealtimeHost.isEnabled = !isCustom
-        cmbVoiceModel.isEnabled = true
-        txtRealtimeURL.isEditable = isCustom
-        let rtEnv = (st["realtime_api_key_env"] as? String) ?? "SKYDIVING_REALTIME_API_KEY"
-        let rtSet = (st["realtime_api_key_set"] as? Bool) ?? false
-        let rtHint = (st["realtime_api_key_hint"] as? String) ?? ""
-        if rtSet {
-            lblRealtimeKeyHint.stringValue = t("已配置 (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint)) · 来源: \(pKeySource)", "Configured (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint)) · source: \(pKeySource)")
-        } else {
-            lblRealtimeKeyHint.stringValue = t("未单独配置 (\(rtEnv)) · 当前来源: \(pKeySource)", "Not set (\(rtEnv)) · source: \(pKeySource)")
+                let presetIdx = kVoicePresetKeys.firstIndex(of: self.loadedVoicePreset) ?? 0
+                self.popVoicePreset.selectItem(at: presetIdx)
+                self.txtRealtimeHost.stringValue = pHost
+                self.cmbVoiceModel.stringValue = pModel
+                let isCustom = (presetIdx == 0)
+                self.txtRealtimeHost.isEnabled = !isCustom
+                self.cmbVoiceModel.isEnabled = true
+                self.txtRealtimeURL.isEditable = isCustom
+                let rtEnv = (st["realtime_api_key_env"] as? String) ?? "SKYDIVING_REALTIME_API_KEY"
+                let rtSet = (st["realtime_api_key_set"] as? Bool) ?? false
+                let rtHint = (st["realtime_api_key_hint"] as? String) ?? ""
+                if rtSet {
+                    self.lblRealtimeKeyHint.stringValue = self.t("已配置 (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint)) · 来源: \(pKeySource)", "Configured (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint)) · source: \(pKeySource)")
+                } else {
+                    self.lblRealtimeKeyHint.stringValue = self.t("未单独配置 (\(rtEnv)) · 当前来源: \(pKeySource)", "Not set (\(rtEnv)) · source: \(pKeySource)")
+                }
+            }
         }
     }
 
@@ -720,22 +835,32 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         st = build_ui_state(cfg, env_path=ep, trace_stats={}, pool_stats={}, route_status={})
         print(json.dumps({"status": "saved", "config_path": str(cp), "api_key_set": st["api_key_set"], "api_key_hint": st["api_key_hint"], "warnings": warns}, ensure_ascii=False))
         """
-        let (code, out) = runPythonScriptJSON(appRoot: appRoot, envPath: paths.envPath, script: pyScript, stdinPayload: payload)
-        txtApiKey.stringValue = ""
-        txtRealtimeKey.stringValue = ""
-        if code == 0 {
-            logMessage("Settings saved to \(paths.configPath) (secret masked).")
-            loadCurrentState()
-            txtOutput.string = t("已保存配置并写入本地 .env（0600 权限，密钥已脱敏）。\n", "Settings saved and key written to local .env (0600, masked).\n") + out
-            onStatusChange(t("配置已保存", "Settings saved"))
-        } else {
-            logMessage("Settings save failed: \(out)")
-            txtOutput.string = t("保存失败：\n", "Save failed:\n") + out
+        let root = appRoot
+        setControlsBusy(true)
+        txtOutput.string = t("正在保存配置…", "Saving settings…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (code, out) = runPythonScriptJSON(appRoot: root, envPath: paths.envPath, script: pyScript, stdinPayload: payload)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.setControlsBusy(false)
+                self.txtApiKey.stringValue = ""
+                self.txtRealtimeKey.stringValue = ""
+                if code == 0 {
+                    logMessage("Settings saved to \(paths.configPath) (secret masked).")
+                    self.loadCurrentState()
+                    self.txtOutput.string = self.t("已保存配置并写入本地 .env（0600 权限，密钥已脱敏）。\n", "Settings saved and key written to local .env (0600, masked).\n") + out
+                    self.onStatusChange(self.t("配置已保存", "Settings saved"))
+                } else {
+                    logMessage("Settings save failed: \(out)")
+                    self.txtOutput.string = self.t("保存失败：\n", "Save failed:\n") + out
+                }
+            }
         }
     }
 
     @objc private func doctorClicked() {
         let paths = resolveUserConfigPaths(appRoot: appRoot)
+        let root = appRoot
         let pyScript = """
         import json, sys
         from pathlib import Path
@@ -747,31 +872,31 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         cfg = load_config(cfg_p)
         print(json.dumps(run_skydive_e2e_check(cfg, config_path=cfg_p), ensure_ascii=False, indent=2))
         """
-        let (_, out) = runPythonScriptJSON(appRoot: appRoot, envPath: paths.envPath, script: pyScript, stdinPayload: ["config_path": paths.configPath])
-        txtOutput.string = out
+        setControlsBusy(true)
+        txtOutput.string = t("正在运行全链路体检…", "Running E2E diagnostics…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (_, out) = runPythonScriptJSON(appRoot: root, envPath: paths.envPath, script: pyScript, stdinPayload: ["config_path": paths.configPath])
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.setControlsBusy(false)
+                self.txtOutput.string = out
+            }
+        }
     }
 
     @objc private func rollbackClicked() {
-        let paths = resolveUserConfigPaths(appRoot: appRoot)
-        let pyScript = """
-        import json, sys
-        from pathlib import Path
-        from skydiving.config import load_config
-        from skydiving.routes import TransactionalRouteManager
-        req = json.loads(sys.stdin.read())
-        cp = Path(req["config_path"])
-        cfg = load_config(cp if cp.is_file() else None)
-        mgr = TransactionalRouteManager(
-            state_dir=cfg.routing.state_dir, hosts_file=cfg.routing.hosts_file,
-            pf_anchor=cfg.routing.pf_anchor, pf_anchor_file=cfg.routing.pf_anchor_file,
-            target_hosts=cfg.server.target_hosts, split_tls_port=cfg.server.split_tls_port,
-            socks5_port=cfg.server.socks5_port, ca_cert_path=cfg.routing.ca_cert_path,
-        )
-        print(json.dumps(mgr.rollback(dry_run=False), ensure_ascii=False, indent=2))
-        """
-        let (_, out) = runPythonScriptJSON(appRoot: appRoot, envPath: paths.envPath, script: pyScript, stdinPayload: ["config_path": paths.configPath])
-        txtOutput.string = out
-        onStatusChange(t("已执行回滚", "Rollback executed"))
+        setControlsBusy(true)
+        txtOutput.string = t("正在请求管理员权限以停止 443 转发、回滚 /etc/hosts 并刷新 DNS…", "Requesting admin privileges to stop port 443 forwarder, roll back /etc/hosts, and flush DNS…")
+        onRollbackRequested { [weak self] ok, out in
+            guard let self = self else { return }
+            self.setControlsBusy(false)
+            if ok {
+                self.txtOutput.string = self.t("已完成回滚（443 转发已停止、/etc/hosts 已还原、DNS 已刷新）。\n", "Rollback completed (forwarder stopped, /etc/hosts restored, DNS flushed).\n") + out
+                self.onStatusChange(self.t("已执行回滚", "Rollback executed"))
+            } else {
+                self.txtOutput.string = self.t("回滚未完成或已取消：\n", "Rollback failed or cancelled:\n") + out
+            }
+        }
     }
 }
 
@@ -788,6 +913,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private var isServiceRunning: Bool = false
     private var isRefreshingStatus: Bool = false
+    private var isTerminatingAfterCleanup: Bool = false
     private var snapshot = RuntimeStatusSnapshot()
     private var serverProcess: Process?
     private var serverLogHandle: FileHandle?
@@ -808,7 +934,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.3.7). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.3.8). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -964,12 +1090,64 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         refreshStatusAsync()
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        if let proc = serverProcess, proc.isRunning {
-            proc.terminate()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isTerminatingAfterCleanup {
+            return .terminateNow
         }
-        try? serverLogHandle?.close()
-        serverLogHandle = nil
+        let hasActiveRoutes = isHostsRouted()
+            || snapshot.forwarderRunning
+            || (!snapshot.pidFile.isEmpty && FileManager.default.fileExists(atPath: snapshot.pidFile))
+            || FileManager.default.fileExists(atPath: "/etc/pf.anchors/com.skydiving.local")
+
+        if !hasActiveRoutes {
+            let port = snapshot.httpPort
+            stopManagedServerProcessSync()
+            stopExternalServeProcessesSync(port: port)
+            return .terminateNow
+        }
+
+        statusLine?.title = t("状态：退出前正在清理路由…", "Status: Cleaning up routes before quitting…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
+                return
+            }
+            let snap = self.loadSnapshotFromPython() ?? self.snapshot
+            self.stopAllServerProcessesSync(port: snap.httpPort)
+            let (code, output) = self.runElevatedTeardownSync(snap: snap)
+            DispatchQueue.main.async {
+                if code == 0 {
+                    self.isTerminatingAfterCleanup = true
+                    self.setRunningUI(false)
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                    return
+                }
+                logMessage("Quit teardown failed/cancelled (code=\(code)): \(output)")
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = self.t("退出前清理路由未完成", "Route Cleanup Not Completed")
+                alert.informativeText = self.t(
+                    "检测到 /etc/hosts 接管或 443 端口转发仍处于启用状态。若此时强制退出，可能导致 chatgpt.com 无法访问。\n\n\(output)",
+                    "/etc/hosts routing or the port 443 forwarder is still active. Quitting now may leave chatgpt.com unreachable.\n\n\(output)"
+                )
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: self.t("取消退出", "Cancel Quit"))
+                alert.addButton(withTitle: self.t("仍然退出", "Quit Anyway"))
+                let resp = alert.runModal()
+                if resp == .alertSecondButtonReturn {
+                    self.isTerminatingAfterCleanup = true
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                } else {
+                    self.refreshStatusAsync()
+                    NSApp.reply(toApplicationShouldTerminate: false)
+                }
+            }
+        }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopManagedServerProcessSync()
         logMessage("Skydiving menu bar exiting.")
     }
 
@@ -1187,10 +1365,6 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let title = customTitle {
             self.statusLine?.title = title
         }
-    }
-
-    private func shellSingleQuote(_ s: String) -> String {
-        return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private func stripANSIEscapes(_ text: String) -> String {
@@ -1419,6 +1593,13 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             },
             onOpenWebUI: { [weak self] in
                 self?.openControlPanel()
+            },
+            onRollbackRequested: { [weak self] completion in
+                guard let self = self else {
+                    completion(false, "App unavailable")
+                    return
+                }
+                self.performElevatedRollbackAsync(completion: completion)
             }
         )
         settingsController = sc
@@ -1539,19 +1720,19 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
 
             let paths = resolveUserConfigPaths(appRoot: self.rootDir)
-            let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(self.shellSingleQuote(paths.configPath)) " : ""
-            let pyPath = self.shellSingleQuote(self.rootDir + "/src")
+            let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(shellSingleQuote(paths.configPath)) " : ""
+            let pyPath = shellSingleQuote(self.rootDir + "/src")
             let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
             let fwdLog = self.forwarderLogURL().path
-            let pidQuoted = self.shellSingleQuote(snap.pidFile)
-            let fwdLogQuoted = self.shellSingleQuote(fwdLog)
+            let pidQuoted = shellSingleQuote(snap.pidFile)
+            let fwdLogQuoted = shellSingleQuote(fwdLog)
 
             // Step 3: Single admin prompt — apply /etc/hosts, launch loopback TCP 443 -> splitTLSPort
             // forwarder (100% reliable on macOS 13-27 Apple Silicon), and flush DNS.
             let cmd = [
-                "cd \(self.shellSingleQuote(dataDir))",
-                "PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)routes apply --apply",
-                "PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)forwarder start --listen-port 443 --target-port \(snap.splitTLSPort) --pid-file \(pidQuoted) --log-file \(fwdLogQuoted) --restart",
+                "cd \(shellSingleQuote(dataDir))",
+                "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes apply --apply",
+                "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)forwarder start --listen-port 443 --target-port \(snap.splitTLSPort) --pid-file \(pidQuoted) --log-file \(fwdLogQuoted) --restart",
                 "(dscacheutil -flushcache || true)",
                 "(killall -HUP mDNSResponder || true)",
             ].joined(separator: " && ")
@@ -1637,6 +1818,10 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                         self.setRunningUI(true)
                         if thenOpenUI { self.openControlPanelURL(port: port) }
                         onHealthy?()
+                    } else {
+                        logMessage("Existing serverProcess pid=\(proc.processIdentifier) is unhealthy; terminating and restarting.")
+                        self.stopManagedServerProcessSync()
+                        self.startService(thenOpenUI: thenOpenUI, onHealthy: onHealthy)
                     }
                 }
             }
@@ -1736,7 +1921,25 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 Thread.sleep(forTimeInterval: 0.25)
             }
             let tail = self.tailServiceLog(lines: 12)
+            if task.isRunning {
+                let hungPid = task.processIdentifier
+                task.terminate()
+                let deadline = Date().addingTimeInterval(1.5)
+                while task.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                if task.isRunning {
+                    _ = self.runShell("/bin/kill", ["-9", "\(hungPid)"])
+                }
+            }
             DispatchQueue.main.async {
+                if self.serverProcess === task {
+                    self.serverProcess = nil
+                }
+                try? logHandle?.close()
+                if self.serverLogHandle === logHandle {
+                    self.serverLogHandle = nil
+                }
                 self.setRunningUI(false, customTitle: self.t("状态：启动超时", "Status: Start timed out"))
                 self.showAlert(
                     title: self.t("启动超时", "Start Timed Out"),
@@ -1746,8 +1949,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    @objc private func stopService() {
-        statusLine?.title = t("状态：正在停止并回滚…", "Status: Stopping & rolling back…")
+    private func stopManagedServerProcessSync() {
         if let proc = serverProcess, proc.isRunning {
             let pid = proc.processIdentifier
             proc.terminate()
@@ -1762,39 +1964,98 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         serverProcess = nil
         try? serverLogHandle?.close()
         serverLogHandle = nil
+    }
 
+    private func stopExternalServeProcessesSync(port: Int) {
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        let (code, outData, _) = runShell("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"])
+        guard code == 0, let raw = String(data: outData, encoding: .utf8) else { return }
+        let pids = Set(raw.split(whereSeparator: \.isNewline).compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) })
+        for pid in pids where pid > 1 && pid != myPid {
+            let (psCode, psData, _) = runShell("/bin/ps", ["-p", "\(pid)", "-o", "command="])
+            guard psCode == 0, let cmdline = String(data: psData, encoding: .utf8)?.lowercased() else { continue }
+            guard cmdline.contains("skydiving") && !cmdline.contains("forwarder") else { continue }
+            logMessage("Stopping external skydiving server pid=\(pid) on port \(port)")
+            _ = runShell("/bin/kill", ["-TERM", "\(pid)"])
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline {
+                let (chk, _, _) = runShell("/bin/kill", ["-0", "\(pid)"])
+                if chk != 0 { break }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            let (stillAlive, _, _) = runShell("/bin/kill", ["-0", "\(pid)"])
+            if stillAlive == 0 {
+                _ = runShell("/bin/kill", ["-9", "\(pid)"])
+            }
+        }
+    }
+
+    private func stopAllServerProcessesSync(port: Int) {
+        stopManagedServerProcessSync()
+        stopExternalServeProcessesSync(port: port)
+    }
+
+    private func runElevatedTeardownSync(snap: RuntimeStatusSnapshot) -> (Int32, String) {
+        let needAdmin = isHostsRouted()
+            || snap.forwarderRunning
+            || (!snap.pidFile.isEmpty && FileManager.default.fileExists(atPath: snap.pidFile))
+            || FileManager.default.fileExists(atPath: "/etc/pf.anchors/com.skydiving.local")
+
+        guard needAdmin else {
+            return (0, "")
+        }
+        guard let py = findPython3() else {
+            return (1, "python3 (3.11+) not found")
+        }
+
+        let paths = resolveUserConfigPaths(appRoot: rootDir)
+        let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(shellSingleQuote(paths.configPath)) " : ""
+        let pyPath = shellSingleQuote(rootDir + "/src")
+        let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
+        let pidArg = snap.pidFile.isEmpty ? "" : " --pid-file \(shellSingleQuote(snap.pidFile))"
+        let cmd = [
+            "cd \(shellSingleQuote(dataDir))",
+            "(PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)forwarder stop\(pidArg) >/dev/null 2>&1 || true)",
+            "(/sbin/pfctl -a com.apple/com.skydiving.local -F nat >/dev/null 2>&1 || true)",
+            "(/sbin/pfctl -a com.skydiving.local -F all >/dev/null 2>&1 || true)",
+            "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes rollback --apply",
+            "(dscacheutil -flushcache || true)",
+            "(killall -HUP mDNSResponder || true)",
+        ].joined(separator: " && ")
+
+        let (code, output) = runAdminShell(cmd)
+        if code == 0 {
+            logMessage("Forwarder stopped, legacy pf cleared, hosts rolled back, DNS flushed.")
+        }
+        return (code, output)
+    }
+
+    private func performElevatedRollbackAsync(completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion(false, "App unavailable") }
+                return
+            }
+            let snap = self.loadSnapshotFromPython() ?? self.snapshot
+            let (code, output) = self.runElevatedTeardownSync(snap: snap)
+            DispatchQueue.main.async {
+                self.refreshStatusAsync()
+                completion(code == 0, output)
+            }
+        }
+    }
+
+    @objc private func stopService() {
+        statusLine?.title = t("状态：正在停止并回滚…", "Status: Stopping & rolling back…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let snap = self.loadSnapshotFromPython() ?? self.snapshot
-            let needAdmin = self.isHostsRouted()
-                || snap.forwarderRunning
-                || (!snap.pidFile.isEmpty && FileManager.default.fileExists(atPath: snap.pidFile))
-                || FileManager.default.fileExists(atPath: "/etc/pf.anchors/com.skydiving.local")
-
-            if needAdmin, let py = findPython3() {
-                let paths = resolveUserConfigPaths(appRoot: self.rootDir)
-                let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(self.shellSingleQuote(paths.configPath)) " : ""
-                let pyPath = self.shellSingleQuote(self.rootDir + "/src")
-                let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
-                let pidArg = snap.pidFile.isEmpty ? "" : " --pid-file \(self.shellSingleQuote(snap.pidFile))"
-                let cmd = [
-                    "cd \(self.shellSingleQuote(dataDir))",
-                    "(PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)forwarder stop\(pidArg) >/dev/null 2>&1 || true)",
-                    "(/sbin/pfctl -a com.apple/com.skydiving.local -F nat >/dev/null 2>&1 || true)",
-                    "(/sbin/pfctl -a com.skydiving.local -F all >/dev/null 2>&1 || true)",
-                    "PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)routes rollback --apply",
-                    "(dscacheutil -flushcache || true)",
-                    "(killall -HUP mDNSResponder || true)",
-                ].joined(separator: " && ")
-
-                let (code, output) = self.runAdminShell(cmd)
-                if code != 0 {
-                    logMessage("Admin rollback failed/cancelled (code=\(code)): \(output)")
-                    DispatchQueue.main.async {
-                        self.showAlert(title: self.t("回滚未完成", "Rollback Failed"), message: output)
-                    }
-                } else {
-                    logMessage("Forwarder stopped, legacy pf cleared, hosts rolled back, DNS flushed.")
+            self.stopAllServerProcessesSync(port: snap.httpPort)
+            let (code, output) = self.runElevatedTeardownSync(snap: snap)
+            if code != 0 {
+                logMessage("Admin rollback failed/cancelled (code=\(code)): \(output)")
+                DispatchQueue.main.async {
+                    self.showAlert(title: self.t("回滚未完成", "Rollback Failed"), message: output)
                 }
             }
             DispatchQueue.main.async {
@@ -1813,7 +2074,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.3.7"
+        return "0.3.8"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {
@@ -2165,15 +2426,43 @@ final class AppUpdateDownloader: NSObject, URLSessionDownloadDelegate {
             }
 
             let pid = ProcessInfo.processInfo.processIdentifier
+            let parentDir = URL(fileURLWithPath: bundlePath).deletingLastPathComponent().path
+            let backupApp = bundlePath + ".bak.\(pid)"
+            let swapHelper = tmpDir.appendingPathComponent("swap_bundle.sh")
+            let swapScript = """
+            #!/bin/sh
+            set -eu
+            BUNDLE=\(shellSingleQuote(bundlePath))
+            NEW_APP=\(shellSingleQuote(newApp))
+            BACKUP_APP=\(shellSingleQuote(backupApp))
+            rm -rf "$BACKUP_APP"
+            mv "$BUNDLE" "$BACKUP_APP"
+            if ! mv "$NEW_APP" "$BUNDLE"; then
+              mv "$BACKUP_APP" "$BUNDLE" 2>/dev/null || true
+              exit 1
+            fi
+            xattr -cr "$BUNDLE" 2>/dev/null || true
+            rm -rf "$BACKUP_APP"
+            """
+            try swapScript.write(to: swapHelper, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: swapHelper.path)
+
             let helper = tmpDir.appendingPathComponent("apply.sh")
             let sh = """
             #!/bin/sh
+            set -eu
+            BUNDLE=\(shellSingleQuote(bundlePath))
+            PARENT_DIR=\(shellSingleQuote(parentDir))
+            SWAP_SCRIPT=\(shellSingleQuote(swapHelper.path))
+            TMP_DIR=\(shellSingleQuote(tmpDir.path))
             while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
-            rm -rf "\(bundlePath)"
-            mv "\(newApp)" "\(bundlePath)"
-            xattr -cr "\(bundlePath)" 2>/dev/null || true
-            rm -rf "\(tmpDir.path)"
-            open -n "\(bundlePath)"
+            if [ -w "$PARENT_DIR" ] && [ -w "$BUNDLE" ]; then
+              /bin/sh "$SWAP_SCRIPT"
+            else
+              /usr/bin/osascript -e 'on run argv' -e 'do shell script "/bin/sh " & quoted form of (item 1 of argv) with administrator privileges' -e 'end run' "$SWAP_SCRIPT"
+            fi
+            rm -rf "$TMP_DIR"
+            open -n "$BUNDLE"
             """
             try sh.write(to: helper, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)

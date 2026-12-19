@@ -111,6 +111,30 @@ class TestVersionConsistencyCheck(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid version format"):
                 check_version.check_versions(root)
 
+    def test_ps1_tray_version_constant_and_stale_cur_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fixture_repo(root)
+            ps1 = root / "scripts" / "Skydiving_Tray.ps1"
+            ps1.write_bytes(
+                b"\xef\xbb\xbf"
+                + b'$script:TrayVersion = "1.2.3"\n'
+                + b'Write-TrayLog "Starting Skydiving tray (v$script:TrayVersion). RootDir=$RootDir"\n'
+            )
+            ver, versions = check_version.check_versions(root)
+            self.assertEqual(ver, "1.2.3")
+            self.assertEqual(versions["scripts/Skydiving_Tray.ps1"], "1.2.3")
+
+            # Stale hardcoded $cur = "0.1.7" must fail the check
+            ps1.write_bytes(
+                b"\xef\xbb\xbf"
+                + b'$script:TrayVersion = "1.2.3"\n'
+                + b'$cur = "0.1.7"\n'
+                + b'Write-TrayLog "Starting Skydiving tray (v$script:TrayVersion). RootDir=$RootDir"\n'
+            )
+            with self.assertRaisesRegex(ValueError, "hardcoded updater"):
+                check_version.check_versions(root)
+
 
 if __name__ == "__main__":
     unittest.main()

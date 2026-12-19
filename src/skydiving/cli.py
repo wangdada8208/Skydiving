@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import signal
 import sys
 import traceback
@@ -27,7 +28,15 @@ from .forwarder import (
     start_forwarder_daemon,
     stop_forwarder,
 )
-from .lifecycle import ServerStack, ensure_config_file, ensure_local_ca, run_down, run_up
+from .lifecycle import (
+    ServerStack,
+    _pid_file,
+    _write_pid_record,
+    ensure_config_file,
+    ensure_local_ca,
+    run_down,
+    run_up,
+)
 from .platform_ops import build_ca_trust_commands, default_ca_cert_path, default_hosts_file, normalize_platform
 from .router import DualModelRouter
 from .routes import TransactionalRouteManager
@@ -295,14 +304,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg.server.host = args.host or cfg.server.host
         cfg.server.port = args.port or cfg.server.port
         resolved_cfg = ensure_config_file(args.config)
-        stack = ServerStack(cfg, config_path=resolved_cfg, allow_degraded=True)
+        shutdown_token = secrets.token_hex(16)
+        stack = ServerStack(cfg, config_path=resolved_cfg, shutdown_token=shutdown_token, allow_degraded=True)
         stack.start()
+        pf = _pid_file(cfg.routing.state_dir)
+        _write_pid_record(
+            pf,
+            pid=os.getpid(),
+            control_host=cfg.server.host,
+            control_port=stack.control_port,
+            shutdown_token=shutdown_token,
+        )
         try:
             stack.serve_forever()
         except KeyboardInterrupt:
             print("Skydiving shutting down cleanly...", flush=True)
         finally:
             stack.stop()
+            pf.unlink(missing_ok=True)
     else:
         return 1
     return 0

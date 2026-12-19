@@ -277,6 +277,46 @@ class TestLifecycleOneClick(unittest.TestCase):
                     srv.shutdown()
                 t.join(timeout=2.0)
 
+    def test_serve_writes_and_cleans_up_structured_pid_file(self) -> None:
+        from unittest.mock import patch
+        from skydiving.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = self._cfg(tmp)
+            cfg_path = Path(tmp) / "skydiving.toml"
+            cfg_path.write_text(
+                f'[routing]\nstate_dir = "{Path(cfg.routing.state_dir).as_posix()}"\n'
+                f'hosts_file = "{Path(cfg.routing.hosts_file).as_posix()}"\n'
+                f'ca_cert_path = "{Path(cfg.routing.ca_cert_path).as_posix()}"\n'
+                f'[trace]\ndir = "{Path(cfg.trace.dir).as_posix()}"\n'
+                f'[server]\nport = 18765\nsplit_tls_port = 18443\n',
+                encoding="utf-8",
+            )
+            pid_file = Path(cfg.routing.state_dir) / "skydiving.pid"
+            seen_pid_payload: dict = {}
+
+            def _fake_serve_forever(self_stack):
+                self.assertTrue(pid_file.is_file())
+                seen_pid_payload.update(json.loads(pid_file.read_text(encoding="utf-8")))
+                raise KeyboardInterrupt
+
+            def _fake_stack_start(self_stack):
+                self_stack.control_port = 18765
+                self_stack.split_tls_port = 18443
+                self_stack.socks5_port = 11086
+                return {"control_port": 18765, "split_tls_port": 18443, "socks5_port": 11086, "degraded": False}
+
+            with patch("skydiving.cli.ServerStack.start", _fake_stack_start), patch(
+                "skydiving.cli.ServerStack.serve_forever", _fake_serve_forever
+            ), patch("skydiving.cli.ServerStack.stop"):
+                rc = cli_main(["--config", str(cfg_path), "serve"])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_pid_payload.get("pid"), os.getpid())
+            self.assertEqual(seen_pid_payload.get("control_port"), 18765)
+            self.assertTrue(seen_pid_payload.get("shutdown_token"))
+            self.assertFalse(pid_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

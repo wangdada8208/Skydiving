@@ -137,6 +137,16 @@ def build_ca_trust_commands(ca_cert_path: str, *, platform_name: str | None = No
         u = ["-user"] if scope == "user" else []
         return {"platform": "win32", "scope": scope, "requires_admin": scope == "machine", "apply": ["certutil", "-addstore", *u, "Root", ca_cert_path], "rollback": ["certutil", "-delstore", *u, "Root", cert_identifier]}
     if plat == "darwin":
-        kc = "/Library/Keychains/System.keychain" if scope == "machine" else "~/Library/Keychains/login.keychain-db"
-        return {"platform": "darwin", "scope": scope, "requires_admin": scope == "machine", "apply": ["security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", kc, ca_cert_path], "rollback": ["security", "remove-trusted-cert", "-d", ca_cert_path]}
+        if scope not in ("user", "machine"):
+            raise ValueError(f"unsupported macOS cert store scope: {scope!r} (use 'user' or 'machine')")
+        is_machine = scope == "machine"
+        kc = "/Library/Keychains/System.keychain" if is_machine else "~/Library/Keychains/login.keychain-db"
+        domain_flag = ["-d"] if is_machine else []
+        return {
+            "platform": "darwin",
+            "scope": scope,
+            "requires_admin": is_machine,
+            "apply": ["security", "add-trusted-cert", *domain_flag, "-r", "trustRoot", "-k", kc, ca_cert_path],
+            "rollback": ["security", "remove-trusted-cert", *domain_flag, ca_cert_path],
+        }
     return {"platform": plat, "scope": scope, "requires_admin": False, "apply": [], "rollback": [], "note": "Root CA trust installation is only applicable on macOS or Windows hosts."}

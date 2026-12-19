@@ -331,7 +331,7 @@ function Show-SettingsDialog {
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.3.1). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v0.3.2). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application

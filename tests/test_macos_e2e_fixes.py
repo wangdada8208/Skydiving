@@ -25,8 +25,12 @@ from skydiving.certs import (
     ensure_local_ca,
     inspect_ca_cert,
     inspect_leaf_cert,
+    install_ca_system_trust,
+    resolve_macos_user_keychain,
     verify_cert_chain,
+    verify_cert_system_trust,
 )
+from skydiving.platform_ops import build_ca_trust_commands
 from skydiving.config import SkydivingConfig
 from skydiving.dns_bypass import (
     PassthroughLoopError,
@@ -545,6 +549,137 @@ class TestRouteJournalAndE2ECheck(unittest.TestCase):
                 srv.server_close()
                 fwd.stop()
                 bridge.stop()
+
+
+class TestMacOSCATrustAndVerification(unittest.TestCase):
+    def test_build_ca_trust_commands_darwin_user_vs_machine_scope(self) -> None:
+        ca_path = "/Users/alice/Library/Application Support/Skydiving/certs/skydiving-ca.pem"
+        user_plan = build_ca_trust_commands(ca_path, platform_name="darwin", scope="user")
+        self.assertEqual(user_plan["platform"], "darwin")
+        self.assertEqual(user_plan["scope"], "user")
+        self.assertFalse(user_plan["requires_admin"])
+        self.assertNotIn("-d", user_plan["apply"])
+        self.assertNotIn("-d", user_plan["rollback"])
+        self.assertIn("login.keychain-db", " ".join(user_plan["apply"]))
+        self.assertEqual(user_plan["apply"][-1], ca_path)
+
+        machine_plan = build_ca_trust_commands(ca_path, platform_name="darwin", scope="machine")
+        self.assertEqual(machine_plan["scope"], "machine")
+        self.assertTrue(machine_plan["requires_admin"])
+        self.assertIn("-d", machine_plan["apply"])
+        self.assertIn("-d", machine_plan["rollback"])
+        self.assertIn("/Library/Keychains/System.keychain", machine_plan["apply"])
+
+        with self.assertRaises(ValueError):
+            build_ca_trust_commands(ca_path, platform_name="darwin", scope="invalid")
+
+    def test_verify_cert_system_trust_strips_ansi_and_separates_streams(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            leaf_p = Path(td) / "chatgpt.com.pem"
+            leaf_p.write_text("dummy", encoding="utf-8")
+            fake_out = (
+                "---\n"
+                "No extended validation result found\n"
+                "Certificate Transparency (CT) status: \x1b[31mnot verified\x1b[0m\n"
+                "Cert Verify Result: CSSMERR_TP_NOT_TRUSTED"
+            )
+            fake_err = "SecTrustEvaluateWithError: untrusted root"
+            calls: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 1, stdout=fake_out, stderr=fake_err)
+
+            with patch("skydiving.certs.shutil.which", return_value=sys.executable), patch(
+                "skydiving.certs.subprocess.run", side_effect=_fake_run
+            ):
+                res = verify_cert_system_trust(leaf_p, host="chatgpt.com", platform_name="darwin")
+
+            self.assertTrue(res["checked"])
+            self.assertFalse(res["trusted"])
+            self.assertEqual(res["returncode"], 1)
+            self.assertEqual(calls[0][1:3], ["verify-cert", "-c"])
+            self.assertIn("-p", calls[0])
+            self.assertIn("ssl", calls[0])
+            self.assertIn("-s", calls[0])
+            self.assertIn("chatgpt.com", calls[0])
+            # ANSI escape codes stripped and stdout/stderr separated by newline
+            self.assertNotIn("\x1b[", res["detail"])
+            self.assertIn("not verified", res["detail"])
+            self.assertIn("CSSMERR_TP_NOT_TRUSTED\nSecTrustEvaluateWithError", res["detail"])
+
+    def test_install_ca_system_trust_darwin_user_scope_uses_login_keychain_without_d(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ca_p = Path(td) / "skydiving-ca.pem"
+            leaf_p = Path(td) / "chatgpt.com.pem"
+            ca_p.write_text("ca", encoding="utf-8")
+            leaf_p.write_text("leaf", encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **kwargs):
+                calls.append(cmd)
+                if "default-keychain" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='    "/Users/alice/Library/Keychains/login.keychain-db"\n', stderr="")
+                if "add-trusted-cert" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "verify-cert" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="...certificate verification successful.\n", stderr="")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with patch("skydiving.certs.shutil.which", return_value=sys.executable), patch(
+                "skydiving.certs.subprocess.run", side_effect=_fake_run
+            ):
+                res = install_ca_system_trust(
+                    ca_p,
+                    scope="user",
+                    platform_name="darwin",
+                    verify_leaf_path=leaf_p,
+                    verify_host="chatgpt.com",
+                )
+
+            self.assertEqual(res["status"], "trusted")
+            self.assertTrue(res["trusted"])
+            self.assertEqual(res["scope"], "user")
+            self.assertEqual(res["keychain"], "/Users/alice/Library/Keychains/login.keychain-db")
+            add_cmd = [c for c in calls if "add-trusted-cert" in c][0]
+            self.assertNotIn("-d", add_cmd)
+            self.assertIn("/Users/alice/Library/Keychains/login.keychain-db", add_cmd)
+            verify_cmd = [c for c in calls if "verify-cert" in c][0]
+            self.assertIn(str(leaf_p.resolve()), verify_cmd)
+            self.assertIn("chatgpt.com", verify_cmd)
+
+    def test_install_ca_system_trust_darwin_interaction_denied_returns_actionable_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ca_p = Path(td) / "skydiving-ca.pem"
+            ca_p.write_text("ca", encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="",
+                    stderr="SecTrustSettingsSetTrustSettings: The authorization was denied since no user interaction was possible.\n",
+                )
+
+            with patch("skydiving.certs.shutil.which", return_value=sys.executable), patch(
+                "skydiving.certs.subprocess.run", side_effect=_fake_run
+            ):
+                res = install_ca_system_trust(ca_p, scope="machine", platform_name="darwin")
+
+            self.assertEqual(res["status"], "install_failed")
+            self.assertFalse(res["trusted"])
+            self.assertTrue(res["interaction_denied"])
+            self.assertEqual(res["returncode"], 1)
+            self.assertIn("-d", calls[0])
+            self.assertIn("/Library/Keychains/System.keychain", calls[0])
+            self.assertIn("sudo /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain", res["hint"])
+
+    def test_resolve_macos_user_keychain_fallback(self) -> None:
+        with patch("skydiving.certs.subprocess.run", side_effect=OSError("no security")):
+            kc = resolve_macos_user_keychain("/usr/bin/security")
+        self.assertTrue(kc.endswith("Library/Keychains/login.keychain-db"))
 
 
 if __name__ == "__main__":

@@ -808,7 +808,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.3.1). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.3.2). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -1193,15 +1193,131 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    private func stripANSIEscapes(_ text: String) -> String {
+        return text.replacingOccurrences(of: "\u{001B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
+    }
+
+    private func combineShellOutput(_ outData: Data, _ errData: Data) -> String {
+        let outStr = stripANSIEscapes(String(data: outData, encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let errStr = stripANSIEscapes(String(data: errData, encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return [outStr, errStr].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
     private func runAdminShell(_ command: String) -> (Int32, String) {
         let escaped = command
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let appleScript = "do shell script \"\(escaped)\" with administrator privileges"
         let (code, outData, errData) = runShell("/usr/bin/osascript", ["-e", appleScript])
-        let outStr = String(data: outData, encoding: .utf8) ?? ""
-        let errStr = String(data: errData, encoding: .utf8) ?? ""
-        return (code, (outStr + "\n" + errStr).trimmingCharacters(in: .whitespacesAndNewlines))
+        return (code, combineShellOutput(outData, errData))
+    }
+
+    private func resolveUserLoginKeychain() -> String {
+        let fallback = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Keychains/login.keychain-db").path
+        let (code, outData, _) = runShell("/usr/bin/security", ["default-keychain", "-d", "user"])
+        if code == 0, let raw = String(data: outData, encoding: .utf8) {
+            let trimmed = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return fallback
+    }
+
+    private func verifyCATrust(snap: RuntimeStatusSnapshot) -> (Int32, String) {
+        let targetVerify = snap.leafExists ? snap.leafCertPath : snap.caCertPath
+        var verifyArgs = ["verify-cert", "-c", targetVerify]
+        if snap.leafExists {
+            verifyArgs += ["-p", "ssl", "-s", snap.primaryHost]
+        }
+        let (code, outData, errData) = runShell("/usr/bin/security", verifyArgs)
+        return (code, combineShellOutput(outData, errData))
+    }
+
+    private func isInteractionDeniedError(_ text: String) -> Bool {
+        let low = text.lowercased()
+        return low.contains("no user interaction was possible")
+            || low.contains("errauthorizationinteractionnotallowed")
+            || low.contains("(-60007)")
+    }
+
+    private func manualTrustCommand(caCertPath: String) -> String {
+        return "sudo /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \(shellSingleQuote(caCertPath))"
+    }
+
+    /// Trust the local Root CA in the current user's login keychain directly from this GUI app's
+    /// Aqua session (NO osascript, NO -d admin flag). Running `security add-trusted-cert -d` inside
+    /// `osascript ... with administrator privileges` fails on macOS with:
+    /// `SecTrustSettingsSetTrustSettings: The authorization was denied since no user interaction was possible.`
+    private func trustCAInteractively(snap: RuntimeStatusSnapshot) -> (trustCode: Int32, trustOut: String, verifyCode: Int32, verifyOut: String, keychain: String) {
+        if Thread.isMainThread {
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            DispatchQueue.main.sync {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        let userKC = resolveUserLoginKeychain()
+        logMessage("Importing local CA into user login keychain interactively: \(snap.caCertPath) -> \(userKC)")
+        let (trustCode, trustOutData, trustErrData) = runShell(
+            "/usr/bin/security",
+            ["add-trusted-cert", "-r", "trustRoot", "-k", userKC, snap.caCertPath]
+        )
+        let trustOut = combineShellOutput(trustOutData, trustErrData)
+        let (verifyCode, verifyOut) = verifyCATrust(snap: snap)
+        logMessage("CA trust result: trustExit=\(trustCode), verifyExit=\(verifyCode), keychain=\(userKC), trustOut=\(trustOut), verifyOut=\(verifyOut)")
+        return (trustCode, trustOut, verifyCode, verifyOut, userKC)
+    }
+
+    private func showTrustIncompleteAlert(
+        trustCode: Int32,
+        trustOut: String,
+        verifyCode: Int32,
+        verifyOut: String,
+        caCertPath: String
+    ) {
+        let manualCmd = manualTrustCommand(caCertPath: caCertPath)
+        let interactionDenied = isInteractionDeniedError(trustOut)
+        var sections: [String] = [
+            t("授权退出码：\(trustCode)\n校验退出码：\(verifyCode)", "Trust exit: \(trustCode)\nVerify exit: \(verifyCode)")
+        ]
+        if interactionDenied {
+            sections.append(t(
+                "当前环境无法弹出 macOS 钥匙串授权窗口（例如远程 SSH/后台会话）。请在「终端 (Terminal)」中手动运行以下命令完成系统信任：",
+                "macOS could not display an interactive Keychain authorization prompt in this session. Run this command in Terminal to trust the CA:"
+            ))
+        }
+        if !trustOut.isEmpty {
+            sections.append(trustOut)
+        }
+        if !verifyOut.isEmpty {
+            sections.append("---\n\(verifyOut)")
+        }
+        sections.append(t("终端手动信任命令：\n\(manualCmd)", "Terminal fallback command:\n\(manualCmd)"))
+        let msg = sections.joined(separator: "\n\n")
+        let title = t("信任 CA 证书未完成", "CA Trust Incomplete")
+        logMessage("ALERT: \(title) — \(msg)")
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = msg
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: self.t("复制终端命令", "Copy Terminal Command"))
+            let resp = alert.runModal()
+            if resp == .alertSecondButtonReturn {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(manualCmd, forType: .string)
+            }
+        }
     }
 
     private func runCAInitAsUser() -> (Int32, String) {
@@ -1335,14 +1451,9 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 return
             }
 
-            let targetVerify = snap.leafExists ? snap.leafCertPath : snap.caCertPath
-            var verifyArgs = ["verify-cert", "-c", targetVerify]
-            if snap.leafExists {
-                verifyArgs += ["-p", "ssl", "-s", snap.primaryHost]
-            }
-            let (preCode, _, _) = self.runShell("/usr/bin/security", verifyArgs)
+            let (preCode, _) = self.verifyCATrust(snap: snap)
             if preCode == 0 {
-                logMessage("Local CA & leaf cert already trusted by macOS System keychain.")
+                logMessage("Local CA & leaf cert already trusted by macOS Keychain.")
                 DispatchQueue.main.async {
                     self.refreshStatusAsync()
                     self.showAlert(
@@ -1356,29 +1467,25 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 return
             }
 
-            let trustCmd = "/usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \(self.shellSingleQuote(snap.caCertPath))"
-            logMessage("Importing local CA into System.keychain via admin authorization: \(snap.caCertPath)")
-            let (admCode, admOut) = self.runAdminShell(trustCmd)
-            let (postCode, postOut, postErr) = self.runShell("/usr/bin/security", verifyArgs)
-            let postDetail = (String(data: postOut, encoding: .utf8) ?? "") + (String(data: postErr, encoding: .utf8) ?? "")
-            logMessage("CA trust result: adminExit=\(admCode), verifyExit=\(postCode), detail=\(postDetail.trimmingCharacters(in: .whitespacesAndNewlines))")
-
+            let res = self.trustCAInteractively(snap: snap)
             DispatchQueue.main.async {
                 self.refreshStatusAsync()
-                if admCode == 0 && postCode == 0 {
+                if res.trustCode == 0 && res.verifyCode == 0 {
                     self.showAlert(
                         title: self.t("本地 CA 已导入并受系统信任", "Local CA Trusted"),
                         message: self.t(
-                            "已将 \(snap.caCertPath) 导入系统钥匙串（System.keychain），并且 \(snap.primaryHost) 叶子证书已通过 SSL 信任校验。",
-                            "Imported \(snap.caCertPath) into System.keychain. Leaf cert for \(snap.primaryHost) passed SSL verification."
+                            "已将 \(snap.caCertPath) 导入当前用户登录钥匙串（\(res.keychain)），并且 \(snap.primaryHost) 叶子证书已通过 SSL 信任校验。",
+                            "Imported \(snap.caCertPath) into your login keychain (\(res.keychain)). Leaf cert for \(snap.primaryHost) passed SSL verification."
                         )
                     )
                 } else {
-                    let msg = self.t(
-                        "授权退出码：\(admCode)\n校验退出码：\(postCode)\n\(admOut)\n\(postDetail)",
-                        "Admin exit: \(admCode)\nVerify exit: \(postCode)\n\(admOut)\n\(postDetail)"
-                    ).trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.showAlert(title: self.t("信任 CA 证书未完成", "CA Trust Incomplete"), message: msg)
+                    self.showTrustIncompleteAlert(
+                        trustCode: res.trustCode,
+                        trustOut: res.trustOut,
+                        verifyCode: res.verifyCode,
+                        verifyOut: res.verifyOut,
+                        caCertPath: snap.caCertPath
+                    )
                 }
             }
         }
@@ -1410,32 +1517,46 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 return
             }
 
+            // Step 2: Ensure CA is trusted in macOS Keychain BEFORE elevating via osascript.
+            // Invoking `security add-trusted-cert -d` inside `osascript ... with administrator privileges`
+            // fails on macOS with `SecTrustSettingsSetTrustSettings: The authorization was denied since no user interaction was possible.`
+            let (preTrustCode, _) = self.verifyCATrust(snap: snap)
+            if preTrustCode != 0 {
+                let trustRes = self.trustCAInteractively(snap: snap)
+                if trustRes.trustCode != 0 || trustRes.verifyCode != 0 {
+                    DispatchQueue.main.async {
+                        self.refreshStatusAsync()
+                        self.showTrustIncompleteAlert(
+                            trustCode: trustRes.trustCode,
+                            trustOut: trustRes.trustOut,
+                            verifyCode: trustRes.verifyCode,
+                            verifyOut: trustRes.verifyOut,
+                            caCertPath: snap.caCertPath
+                        )
+                    }
+                    return
+                }
+            }
+
             let paths = resolveUserConfigPaths(appRoot: self.rootDir)
             let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(self.shellSingleQuote(paths.configPath)) " : ""
             let pyPath = self.shellSingleQuote(self.rootDir + "/src")
             let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
             let fwdLog = self.forwarderLogURL().path
-            let caQuoted = self.shellSingleQuote(snap.caCertPath)
-            let leafQuoted = self.shellSingleQuote(snap.leafCertPath)
-            let hostQuoted = self.shellSingleQuote(snap.primaryHost)
             let pidQuoted = self.shellSingleQuote(snap.pidFile)
             let fwdLogQuoted = self.shellSingleQuote(fwdLog)
 
-            // Step 2: Single admin prompt — trust CA in System.keychain (if needed), apply /etc/hosts,
-            // launch loopback TCP 443 -> splitTLSPort forwarder (100% reliable on macOS 13-27 Apple Silicon), flush DNS.
-            let trustCheck = snap.leafExists
-                ? "/usr/bin/security verify-cert -c \(leafQuoted) -p ssl -s \(hostQuoted) >/dev/null 2>&1"
-                : "/usr/bin/security verify-cert -c \(caQuoted) >/dev/null 2>&1"
+            // Step 3: Single admin prompt — apply /etc/hosts, launch loopback TCP 443 -> splitTLSPort
+            // forwarder (100% reliable on macOS 13-27 Apple Silicon), and flush DNS.
             let cmd = [
                 "cd \(self.shellSingleQuote(dataDir))",
-                "(\(trustCheck) || /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \(caQuoted))",
                 "PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)routes apply --apply",
                 "PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)forwarder start --listen-port 443 --target-port \(snap.splitTLSPort) --pid-file \(pidQuoted) --log-file \(fwdLogQuoted) --restart",
                 "(dscacheutil -flushcache || true)",
                 "(killall -HUP mDNSResponder || true)",
             ].joined(separator: " && ")
 
-            logMessage("Requesting admin privileges: trust CA + hosts + loopback 443->\(snap.splitTLSPort) forwarder + flush DNS.")
+            logMessage("Requesting admin privileges: hosts + loopback 443->\(snap.splitTLSPort) forwarder + flush DNS.")
             let (code, output) = self.runAdminShell(cmd)
             if code != 0 {
                 logMessage("Enable routing failed/cancelled (code=\(code)): \(output)")
@@ -1449,18 +1570,15 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 return
             }
 
-            // Step 3: Ensure local service is running so we can verify real TLS handshake over 127.0.0.1:443.
+            // Step 4: Ensure local service is running so we can verify real TLS handshake over 127.0.0.1:443.
             let finishVerify: () -> Void = {
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let verifyTarget = snap.leafExists ? snap.leafCertPath : snap.caCertPath
-                    var vArgs = ["verify-cert", "-c", verifyTarget]
-                    if snap.leafExists { vArgs += ["-p", "ssl", "-s", snap.primaryHost] }
-                    let (trustCode, _, _) = self.runShell("/usr/bin/security", vArgs)
+                    let (trustCode, _) = self.verifyCATrust(snap: snap)
                     let (tls443Ok, tls443Err) = self.verifyTLSOverPort(port: 443, host: snap.primaryHost, caPath: snap.caCertPath)
                     let (tlsSplitOk, tlsSplitErr) = self.verifyTLSOverPort(port: snap.splitTLSPort, host: snap.primaryHost, caPath: snap.caCertPath)
 
                     let summaryZh = [
-                        (trustCode == 0 ? "✅" : "❌") + " 本地 CA 系统信任（System.keychain）",
+                        (trustCode == 0 ? "✅" : "❌") + " 本地 CA 系统信任（macOS 钥匙串）",
                         "✅ Hosts 已接管（\(snap.primaryHost) -> 127.0.0.1 / ::1）",
                         (tlsSplitOk ? "✅" : "❌") + " Split-TLS (:\(snap.splitTLSPort)) \(tlsSplitOk ? "TLS 握手正常" : tlsSplitErr)",
                         (tls443Ok ? "✅" : "❌") + " 443 回环转发 (127.0.0.1:443 -> :\(snap.splitTLSPort)) \(tls443Ok ? "TLS 握手实测通过" : tls443Err)",
@@ -1471,7 +1589,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                     ].joined(separator: "\n")
 
                     let summaryEn = [
-                        (trustCode == 0 ? "✅" : "❌") + " Local CA trusted (System.keychain)",
+                        (trustCode == 0 ? "✅" : "❌") + " Local CA trusted (macOS Keychain)",
                         "✅ Hosts routed (\(snap.primaryHost) -> 127.0.0.1 / ::1)",
                         (tlsSplitOk ? "✅" : "❌") + " Split-TLS (:\(snap.splitTLSPort)) \(tlsSplitOk ? "TLS OK" : tlsSplitErr)",
                         (tls443Ok ? "✅" : "❌") + " Port 443 forward (127.0.0.1:443 -> :\(snap.splitTLSPort)) \(tls443Ok ? "TLS OK" : tls443Err)",
@@ -1695,7 +1813,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.3.1"
+        return "0.3.2"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

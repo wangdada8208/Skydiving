@@ -6,6 +6,7 @@ import ipaddress
 import os
 import re
 import secrets
+import shlex
 import shutil
 import ssl
 import subprocess
@@ -17,6 +18,49 @@ from typing import Any
 from .platform_ops import build_ca_trust_commands, normalize_platform
 
 APPLE_LEAF_MAX_DAYS = 398
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _clean_command_output(stdout: str | None, stderr: str | None, *, max_len: int = 800) -> str:
+    """Strip ANSI escape codes and join non-empty stdout/stderr cleanly with newlines."""
+    parts: list[str] = []
+    for raw in (stdout, stderr):
+        if not raw:
+            continue
+        cleaned = _ANSI_ESCAPE_RE.sub("", raw).strip()
+        if cleaned:
+            parts.append(cleaned)
+    combined = "\n".join(parts)
+    return combined[:max_len]
+
+
+def _is_macos_interaction_denied(output: str) -> bool:
+    """Detect macOS SecTrustSettingsSetTrustSettings non-interactive authorization denial."""
+    low = (output or "").lower()
+    return (
+        "no user interaction was possible" in low
+        or "errauthorizationinteractionnotallowed" in low
+        or "(-60007)" in low
+    )
+
+
+def resolve_macos_user_keychain(security_bin: str = "/usr/bin/security") -> str:
+    """Resolve the active macOS user login keychain path, falling back to login.keychain-db."""
+    fallback = str(Path.home() / "Library/Keychains/login.keychain-db")
+    try:
+        res = subprocess.run(
+            [security_bin, "default-keychain", "-d", "user"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if res.returncode == 0:
+            candidate = (res.stdout or "").strip().strip('"').strip()
+            if candidate:
+                return candidate
+    except Exception:
+        pass
+    return fallback
 
 
 def _chmod_secret(path: Path) -> None:
@@ -400,10 +444,11 @@ def verify_cert_system_trust(
             cmd += ["-p", "ssl", "-s", host.strip().lower().rstrip(".")]
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
-            detail = (res.stdout + "\n" + res.stderr).strip()[:400]
+            detail = _clean_command_output(res.stdout, res.stderr, max_len=400)
             return {
                 "checked": True,
                 "trusted": res.returncode == 0,
+                "returncode": res.returncode,
                 "platform": plat,
                 "path": str(cp),
                 "host": host or "",
@@ -437,17 +482,41 @@ def install_ca_system_trust(
         return {"status": "ca_missing", "trusted": False, "path": str(abs_ca)}
 
     if plat == "darwin":
-        kc = "/Library/Keychains/System.keychain" if scope == "machine" else str((Path.home() / "Library/Keychains/login.keychain-db"))
-        cmd = ["security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", kc, str(abs_ca)]
+        if scope not in ("user", "machine"):
+            raise ValueError(f"unsupported macOS cert store scope: {scope!r} (use 'user' or 'machine')")
+        sec = shutil.which("security") or "/usr/bin/security"
+        if not Path(sec).exists():
+            return {"status": "install_error", "trusted": False, "error": "security CLI not found", "path": str(abs_ca)}
+        is_machine = scope == "machine"
+        kc = "/Library/Keychains/System.keychain" if is_machine else resolve_macos_user_keychain(sec)
+        domain_flag = ["-d"] if is_machine else []
+        cmd = [sec, "add-trusted-cert", *domain_flag, "-r", "trustRoot", "-k", kc, str(abs_ca)]
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0)
         except Exception as exc:
-            return {"status": "install_error", "trusted": False, "error": str(exc), "command": cmd}
+            return {"status": "install_error", "trusted": False, "error": str(exc), "scope": scope, "keychain": kc, "command": cmd}
         if res.returncode != 0:
+            err_text = _clean_command_output(res.stdout, res.stderr, max_len=400)
+            interaction_denied = _is_macos_interaction_denied(err_text)
+            sudo_cmd = f"sudo /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain {shlex.quote(str(abs_ca))}"
+            if interaction_denied:
+                hint = (
+                    "macOS SecTrustSettingsSetTrustSettings requires an interactive GUI or Terminal session. "
+                    f"Run in Terminal: {sudo_cmd}"
+                )
+            elif is_machine:
+                hint = f"Run in Terminal with sudo: {sudo_cmd} (or retry with --scope user in an interactive GUI session)."
+            else:
+                hint = f"Ensure your login keychain is unlocked, or run in Terminal: {sudo_cmd}"
             return {
                 "status": "install_failed",
                 "trusted": False,
-                "error": (res.stderr or res.stdout).strip()[:400],
+                "returncode": res.returncode,
+                "scope": scope,
+                "keychain": kc,
+                "interaction_denied": interaction_denied,
+                "error": err_text,
+                "hint": hint,
                 "command": cmd,
             }
         verify_target = verify_leaf_path if (verify_leaf_path and Path(verify_leaf_path).is_file()) else abs_ca
@@ -459,6 +528,7 @@ def install_ca_system_trust(
         return {
             "status": "trusted" if ver.get("trusted") else "installed_verify_failed",
             "trusted": bool(ver.get("trusted")),
+            "scope": scope,
             "keychain": kc,
             "path": str(abs_ca),
             "verification": ver,

@@ -23,7 +23,7 @@ class TestRouterAndProviders(unittest.TestCase):
         edit = self.router.route(TaskKind.CODE_EDIT)
         self.assertEqual(edit.role, "secondary")
         self.assertEqual(edit.model, "gemini-helium")
-        self.assertEqual(edit.thinking_level, "medium")
+        self.assertEqual(edit.thinking_level, "xhigh")
 
     def test_escalation_on_error_and_low_confidence(self) -> None:
         err_dec = self.router.route("tool_call", previous_error="HTTP 502")

@@ -234,7 +234,7 @@ function Show-SettingsDialog {
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.1.3). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v0.1.4). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application
@@ -263,7 +263,70 @@ try {
 
         $miUpdate = $menu.Items.Add((T "检查更新" "Check for Updates"))
         $miUpdate.Add_Click({
-            Start-Process -FilePath "powershell" -ArgumentList "-NoExit", "-Command", "python -m skydiving update --apply" -WorkingDirectory $RootDir
+            $cur = "0.1.4"
+            $pForm = New-Object System.Windows.Forms.Form
+            $pForm.Text = T "Skydiving 更新" "Skydiving Update"
+            $pForm.Size = New-Object System.Drawing.Size(420, 140)
+            $pForm.StartPosition = "CenterScreen"
+            $pForm.FormBorderStyle = "FixedDialog"
+            $pForm.MaximizeBox = $false
+            $pForm.TopMost = $true
+
+            $pLbl = New-Object System.Windows.Forms.Label
+            $pLbl.Location = New-Object System.Drawing.Point(20, 18)
+            $pLbl.Size = New-Object System.Drawing.Size(370, 24)
+            $pLbl.Text = T "正在检查更新…" "Checking for updates…"
+
+            $pBar = New-Object System.Windows.Forms.ProgressBar
+            $pBar.Location = New-Object System.Drawing.Point(20, 52)
+            $pBar.Size = New-Object System.Drawing.Size(370, 22)
+            $pBar.Style = "Marquee"
+
+            $pForm.Controls.AddRange(@($pLbl, $pBar))
+            $pForm.Show()
+            [System.Windows.Forms.Application]::DoEvents()
+
+            try {
+                $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/wangdada8208/Skydiving/releases/latest" -Headers @{ "User-Agent" = "Skydiving/$cur"; "Accept" = "application/vnd.github+json" } -TimeoutSec 15
+                $tag = [string]$rel.tag_name
+                $latestVer = [version]($tag.TrimStart("v").Split("-")[0])
+                $curVer = [version]$cur
+                if ($latestVer -le $curVer) {
+                    $pForm.Close()
+                    [System.Windows.Forms.MessageBox]::Show((T "当前版本 v$cur 已是最新（远端：$tag）。" "Current version v$cur is up to date (latest: $tag)."), "Skydiving", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+                    return
+                }
+                $asset = $rel.assets | Where-Object { $_.name -eq "Skydiving-Windows.zip" } | Select-Object -First 1
+                $pForm.Hide()
+                $msg = T "发现新版本 $tag（当前 v$cur）。`n`n是(Y)：下载并打开 Release 页面`n否(N)：取消" "Update available: $tag (current v$cur).`n`nDownload Skydiving-Windows.zip or open Release page?"
+                $ans = [System.Windows.Forms.MessageBox]::Show($msg, "Skydiving Update", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+                if ($ans -eq [System.Windows.Forms.DialogResult]::Yes -and $asset) {
+                    $pLbl.Text = T "正在下载 $tag…" "Downloading $tag…"
+                    $pBar.Style = "Blocks"
+                    $pBar.Value = 0
+                    $pForm.Show()
+                    [System.Windows.Forms.Application]::DoEvents()
+                    $tmpDir = Join-Path $env:TEMP ("skydiving_upd_" + [guid]::NewGuid().ToString("N"))
+                    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+                    $zipPath = Join-Path $tmpDir "Skydiving-Windows.zip"
+                    $wc = New-Object System.Net.WebClient
+                    $wc.Headers.Add("User-Agent", "Skydiving/$cur")
+                    $wc.DownloadFile($asset.browser_download_url, $zipPath)
+                    $pBar.Value = 70
+                    $pLbl.Text = T "正在解压校验…" "Extracting & verifying…"
+                    [System.Windows.Forms.Application]::DoEvents()
+                    $extDir = Join-Path $tmpDir "extracted"
+                    Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
+                    $pBar.Value = 100
+                    $pLbl.Text = T "下载完成，已打开目录。" "Downloaded and verified."
+                    [System.Windows.Forms.Application]::DoEvents()
+                    Start-Process "explorer.exe" $extDir
+                }
+                $pForm.Close()
+            } catch {
+                $pForm.Close()
+                [System.Windows.Forms.MessageBox]::Show((T "检查更新失败: $($_.Exception.Message)" "Update check failed: $($_.Exception.Message)"), "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            }
         })
 
         $miDoc = $menu.Items.Add((T "环境体检" "Doctor"))

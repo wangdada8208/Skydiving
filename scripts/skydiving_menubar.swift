@@ -439,6 +439,8 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     private var statusLine: NSMenuItem!
     private var serverProcess: Process?
     private var settingsController: SettingsWindowController?
+    private var updateProgressController: UpdateProgressWindowController?
+    private var activeDownloader: AppUpdateDownloader?
     private var lang: String
     private let rootDir: String
 
@@ -453,7 +455,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.1.3). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.1.4). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -623,9 +625,195 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func currentVersion() -> String {
+        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
+            return v
+        }
+        return "0.1.4"
+    }
+
+    private func parseSemver(_ s: String) -> (Int, Int, Int)? {
+        let cleaned = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^v", with: "", options: .regularExpression)
+            .split(separator: "-", maxSplits: 1).first.map(String.init) ?? ""
+        let parts = cleaned.split(separator: ".").compactMap { Int($0) }
+        guard parts.count >= 3 else { return nil }
+        return (parts[0], parts[1], parts[2])
+    }
+
+    private func isNewer(_ latest: String, than current: String) -> Bool {
+        guard let l = parseSemver(latest), let c = parseSemver(current) else { return false }
+        return l > c
+    }
+
+    private func runShell(_ exe: String, _ args: [String]) -> (Int32, Data, Data) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: exe)
+        proc.arguments = args
+        let outP = Pipe()
+        let errP = Pipe()
+        proc.standardOutput = outP
+        proc.standardError = errP
+        do {
+            try proc.run()
+            let outData = outP.fileHandleForReading.readDataToEndOfFile()
+            let errData = errP.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return (proc.terminationStatus, outData, errData)
+        } catch {
+            return (1, Data(), Data(error.localizedDescription.utf8))
+        }
+    }
+
+    private func ensureProgressController() -> UpdateProgressWindowController {
+        if let pc = updateProgressController {
+            pc.applyLanguage(lang)
+            return pc
+        }
+        let pc = UpdateProgressWindowController(lang: lang)
+        self.updateProgressController = pc
+        return pc
+    }
+
     @objc private func checkUpdates() {
+        let cur = currentVersion()
         statusLine.title = t("状态：正在检查更新…", "Status: Checking updates…")
-        runPython(["update", "--apply"])
+        logMessage("Checking for updates (current=v\(cur))")
+
+        let pc = ensureProgressController()
+        pc.showIndeterminate(t("正在检查更新…", "Checking for updates…"))
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let url = "https://api.github.com/repos/wangdada8208/Skydiving/releases/latest"
+            let (code, out, err) = self.runShell("/usr/bin/curl", [
+                "-fsSL", "--max-time", "15",
+                "-H", "Accept: application/vnd.github+json",
+                "-H", "User-Agent: Skydiving/\(cur)",
+                url
+            ])
+
+            DispatchQueue.main.async {
+                pc.hide()
+                guard code == 0,
+                      let obj = try? JSONSerialization.jsonObject(with: out) as? [String: Any],
+                      let tag = obj["tag_name"] as? String else {
+                    let errMsg = String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Unknown error"
+                    self.statusLine.title = self.t("状态：检查更新失败", "Status: Update check failed")
+                    self.showAlert(
+                        title: self.t("检查更新失败", "Update Check Failed"),
+                        message: self.t("无法获取 GitHub Release 信息：\n\(errMsg)", "Could not fetch GitHub Release info:\n\(errMsg)")
+                    )
+                    return
+                }
+
+                let releaseURL = (obj["html_url"] as? String) ?? "https://github.com/wangdada8208/Skydiving/releases"
+                var macZipURL: String? = nil
+                if let assets = obj["assets"] as? [[String: Any]] {
+                    for a in assets {
+                        if (a["name"] as? String) == "Skydiving-macOS.zip",
+                           let dl = a["browser_download_url"] as? String {
+                            macZipURL = dl
+                            break
+                        }
+                    }
+                }
+
+                if !self.isNewer(tag, than: cur) {
+                    self.statusLine.title = self.t("状态：已是最新 (v\(cur))", "Status: Up to date (v\(cur))")
+                    self.showAlert(
+                        title: self.t("已是最新版本", "You're Up to Date"),
+                        message: self.t("当前版本 v\(cur) 已是最新（远端最新：\(tag)）。", "Current version v\(cur) is the latest (GitHub latest: \(tag)).")
+                    )
+                    return
+                }
+
+                self.statusLine.title = self.t("状态：发现新版本 \(tag)", "Status: Update available (\(tag))")
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = self.t("发现新版本 \(tag)", "Update Available: \(tag)")
+                alert.informativeText = self.t(
+                    "当前版本：v\(cur)\n最新版本：\(tag)\n\n点击「立即更新并重启」将自动下载并替换 Skydiving.app，您的配置与密钥（~/Library/Application Support/Skydiving/）将被完整保留。",
+                    "Current: v\(cur)\nLatest: \(tag)\n\nUpdate & Restart will replace Skydiving.app while preserving your settings and API keys in ~/Library/Application Support/Skydiving/."
+                )
+                alert.alertStyle = .informational
+                alert.addButton(withTitle: self.t("立即更新并重启", "Update & Restart"))
+                alert.addButton(withTitle: self.t("打开 Release 页面", "Open Releases"))
+                alert.addButton(withTitle: self.t("取消", "Cancel"))
+                let resp = alert.runModal()
+                if resp == .alertFirstButtonReturn {
+                    guard let zipURL = macZipURL else {
+                        if let u = URL(string: releaseURL) { NSWorkspace.shared.open(u) }
+                        return
+                    }
+                    self.performMacAppUpdate(zipURL: zipURL, tag: tag)
+                } else if resp == .alertSecondButtonReturn {
+                    if let u = URL(string: releaseURL) { NSWorkspace.shared.open(u) }
+                }
+            }
+        }
+    }
+
+    private func performMacAppUpdate(zipURL: String, tag: String) {
+        let bundlePath = Bundle.main.bundlePath
+        guard bundlePath.hasSuffix(".app") else {
+            showAlert(
+                title: t("无法自动替换", "Cannot Auto-Replace"),
+                message: t("当前不是 .app 包运行环境，请通过命令行运行 skydiving update --apply。", "Not running from a .app bundle. Run: skydiving update --apply")
+            )
+            return
+        }
+        guard let url = URL(string: zipURL) else { return }
+
+        let pc = ensureProgressController()
+        pc.showDeterminate(t("正在下载 \(tag)（0%）…", "Downloading \(tag) (0%)…"), percent: 0)
+        statusLine.title = t("状态：正在下载 \(tag)…", "Status: Downloading \(tag)…")
+        logMessage("Downloading update \(tag) from \(zipURL)")
+
+        let dl = AppUpdateDownloader(
+            tag: tag,
+            lang: lang,
+            bundlePath: bundlePath,
+            onProgress: { [weak self] pct, written, expected in
+                guard let self = self else { return }
+                let kbDone = written / 1024
+                let label: String
+                if expected > 0 {
+                    let kbTotal = max(1, expected / 1024)
+                    label = self.t("正在下载 \(tag)（\(Int(pct))% · \(kbDone) KB / \(kbTotal) KB）", "Downloading \(tag) (\(Int(pct))% · \(kbDone) KB / \(kbTotal) KB)")
+                } else {
+                    label = self.t("正在下载 \(tag)（\(kbDone) KB）…", "Downloading \(tag) (\(kbDone) KB)…")
+                }
+                DispatchQueue.main.async {
+                    pc.showDeterminate(label, percent: pct)
+                }
+            },
+            onExtracting: { [weak self] in
+                guard let self = self else { return }
+                DispatchQueue.main.async {
+                    pc.showIndeterminate(self.t("正在解压校验…", "Verifying & extracting…"))
+                }
+            },
+            onRestarting: { [weak self] in
+                guard let self = self else { return }
+                DispatchQueue.main.async {
+                    pc.showIndeterminate(self.t("即将自动重启…", "Restarting…"))
+                    logMessage("Spawned update swap helper for \(tag); terminating.")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        NSApp.terminate(nil)
+                    }
+                }
+            },
+            onError: { [weak self] msg in
+                guard let self = self else { return }
+                DispatchQueue.main.async {
+                    pc.hide()
+                    self.statusLine.title = self.t("状态：更新失败", "Status: Update failed")
+                    self.showAlert(title: self.t("更新失败", "Update Failed"), message: msg)
+                }
+            }
+        )
+        self.activeDownloader = dl
+        dl.start(url: url)
     }
 
     @objc private func switchToZh() {
@@ -647,6 +835,165 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApp() { NSApp.terminate(nil) }
+}
+
+final class UpdateProgressWindowController: NSObject {
+    let window: NSWindow
+    private var lang: String
+    private let label = NSTextField(labelWithString: "")
+    private let bar = NSProgressIndicator()
+
+    init(lang: String) {
+        self.lang = lang
+        let rect = NSRect(x: 0, y: 0, width: 420, height: 120)
+        self.window = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        super.init()
+        self.window.isReleasedWhenClosed = false
+        self.window.center()
+        self.window.level = .floating
+
+        guard let content = window.contentView else { return }
+        label.frame = NSRect(x: 24, y: 66, width: 372, height: 24)
+        label.font = NSFont.systemFont(ofSize: 13)
+        bar.frame = NSRect(x: 24, y: 34, width: 372, height: 20)
+        bar.style = .bar
+        bar.minValue = 0
+        bar.maxValue = 100
+        bar.isIndeterminate = true
+        content.addSubview(label)
+        content.addSubview(bar)
+        applyLanguage(lang)
+    }
+
+    func applyLanguage(_ newLang: String) {
+        self.lang = newLang
+        window.title = (lang == "zh") ? "Skydiving 更新" : "Skydiving Update"
+    }
+
+    func showIndeterminate(_ text: String) {
+        label.stringValue = text
+        bar.isIndeterminate = true
+        bar.startAnimation(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func showDeterminate(_ text: String, percent: Double) {
+        label.stringValue = text
+        bar.stopAnimation(nil)
+        bar.isIndeterminate = false
+        bar.doubleValue = max(0, min(100, percent))
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func hide() {
+        bar.stopAnimation(nil)
+        window.orderOut(nil)
+    }
+}
+
+final class AppUpdateDownloader: NSObject, URLSessionDownloadDelegate {
+    private let tag: String
+    private let lang: String
+    private let bundlePath: String
+    private let onProgress: (Double, Int64, Int64) -> Void
+    private let onExtracting: () -> Void
+    private let onRestarting: () -> Void
+    private let onError: (String) -> Void
+    private var session: URLSession?
+
+    init(
+        tag: String,
+        lang: String,
+        bundlePath: String,
+        onProgress: @escaping (Double, Int64, Int64) -> Void,
+        onExtracting: @escaping () -> Void,
+        onRestarting: @escaping () -> Void,
+        onError: @escaping (String) -> Void
+    ) {
+        self.tag = tag
+        self.lang = lang
+        self.bundlePath = bundlePath
+        self.onProgress = onProgress
+        self.onExtracting = onExtracting
+        self.onRestarting = onRestarting
+        self.onError = onError
+        super.init()
+    }
+
+    func start(url: URL) {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 180
+        let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        self.session = s
+        var req = URLRequest(url: url)
+        req.setValue("Skydiving/updater", forHTTPHeaderField: "User-Agent")
+        s.downloadTask(with: req).resume()
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        let pct = totalBytesExpectedToWrite > 0 ? (Double(totalBytesWritten) * 100.0 / Double(totalBytesExpectedToWrite)) : 0
+        onProgress(pct, totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        onExtracting()
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("skydiving_upd_\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            let zipURL = tmpDir.appendingPathComponent("Skydiving-macOS.zip")
+            try fm.moveItem(at: location, to: zipURL)
+
+            let extDir = tmpDir.appendingPathComponent("extracted", isDirectory: true)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            proc.arguments = ["-x", "-k", zipURL.path, extDir.path]
+            try proc.run()
+            proc.waitUntilExit()
+
+            let newApp = extDir.appendingPathComponent("Skydiving.app").path
+            guard proc.terminationStatus == 0, fm.fileExists(atPath: newApp + "/Contents/MacOS/skydiving-menubar") else {
+                onError(lang == "zh" ? "解压或校验 Skydiving.app 失败。" : "Failed to extract or verify Skydiving.app.")
+                return
+            }
+
+            let pid = ProcessInfo.processInfo.processIdentifier
+            let helper = tmpDir.appendingPathComponent("apply.sh")
+            let sh = """
+            #!/bin/sh
+            while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
+            rm -rf "\(bundlePath)"
+            mv "\(newApp)" "\(bundlePath)"
+            xattr -cr "\(bundlePath)" 2>/dev/null || true
+            rm -rf "\(tmpDir.path)"
+            open -n "\(bundlePath)"
+            """
+            try sh.write(to: helper, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+
+            let applyProc = Process()
+            applyProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            applyProc.arguments = [helper.path]
+            try applyProc.run()
+            onRestarting()
+        } catch {
+            onError(error.localizedDescription)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let err = error {
+            onError(err.localizedDescription)
+        }
+    }
 }
 
 private let appRoot = resolveAppRoot()

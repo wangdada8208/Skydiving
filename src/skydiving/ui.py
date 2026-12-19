@@ -127,6 +127,7 @@ def write_toml_config(path: Path, cfg: SkydivingConfig) -> None:
         f"split_tls_port = {cfg.server.split_tls_port}",
         f"socks5_port = {cfg.server.socks5_port}",
         f"intercept_process = {_q(cfg.server.intercept_process)}",
+        f"per_process_passthrough = {'true' if cfg.server.per_process_passthrough else 'false'}",
         f"target_hosts = [{hosts}]",
         f"request_timeout_seconds = {cfg.server.request_timeout_seconds}",
         f"json_logs = {'true' if cfg.server.json_logs else 'false'}",
@@ -1557,6 +1558,11 @@ function buildRealtimePreview(preset, hostRaw, modelRaw, customUrl, transport) {
   const m = (modelRaw || "").trim();
   const tr = (transport || "auto").toLowerCase();
   if (p === "custom") return (customUrl || "").trim();
+  if (p === "skybridge_agent") {
+    let raw = (hostRaw || "").trim().replace(/\/+$/, "") || "http://127.0.0.1:8765";
+    if (!raw.includes("://")) raw = "http://" + raw;
+    return raw;
+  }
   const stripHost = r => {
     let v = (r || "").trim();
     for (const pfx of ["https://", "http://", "wss://", "ws://"]) {
@@ -1725,10 +1731,26 @@ function updateVoiceUrlDisplay() {
     note.textContent = "当前为 WebSocket 协议：可一键做真实 WS 握手测试；若让 Skydive 桌面端发 HTTP WebRTC 通话，需配 WebRTC 网关。";
     note.classList.add("warn");
   } else if (/^https?:\/\//i.test(u)) {
-    protoPill.className = "pill ok";
-    protoPill.textContent = "WebRTC HTTPS";
-    note.textContent = "可直接承接 Skydive /realtime/sd 与 /v1/connect 信令（已有 path 与 ?model=... 会完整保留）。";
-    note.classList.add("ok");
+    const isOaiEvents = (
+      activeVoicePreset === "openai_realtime"
+      || activeVoicePreset === "openai_compat"
+      || activeVoicePreset === "bailian_cn"
+      || activeVoicePreset === "bailian_intl"
+      || /\/(v1\/realtime|webrtc\/realtime)(\/calls)?(\?|$)/i.test(u)
+    );
+    if (isOaiEvents && activeVoicePreset !== "skybridge_agent") {
+      protoPill.className = "pill warn";
+      protoPill.textContent = "oai-events (非 skydive-events)";
+      note.textContent = "注意：此端点使用 oai-events，未实现 Skydive 所需的 skydive-events (id=0 DataChannel + session.created + H.264/Opus)，Skydive.app 在 201 Created 后会断开重试；推荐切到「Skydive / SkyBridge Agent Server」预设。";
+      note.classList.add("warn");
+    } else {
+      protoPill.className = "pill ok";
+      protoPill.textContent = activeVoicePreset === "skybridge_agent" ? "Skydive Passthrough" : "WebRTC HTTPS";
+      note.textContent = activeVoicePreset === "skybridge_agent"
+        ? "采用 passthrough 方言完整透传 Skydive BootstrapOfferEnvelope JSON，原生兼容 skydive-events Agent Server。"
+        : "可直接承接 Skydive /realtime/sd 与 /v1/connect 信令（已有 path 与 ?model=... 会完整保留）。";
+      note.classList.add("ok");
+    }
   } else {
     protoPill.className = "pill danger";
     protoPill.textContent = "地址无效";
@@ -1799,8 +1821,9 @@ function selectVoicePreset(presetId, userTriggered) {
     if (userTriggered && !($("voiceHost").value || "").trim() && meta.default_host) {
       $("voiceHost").value = meta.default_host;
     }
-    if (userTriggered && meta.default_host && (presetId === "openai_realtime" || presetId === "gemini_live")) {
-      if (!$("voiceHost").value || $("voiceHost").value.includes("maas.aliyuncs.com")) {
+    if (userTriggered && meta.default_host && (presetId === "skybridge_agent" || presetId === "openai_realtime" || presetId === "gemini_live")) {
+      const curHost = ($("voiceHost").value || "").trim();
+      if (!curHost || presetId === "skybridge_agent" || curHost.includes("maas.aliyuncs.com") || curHost.includes("127.0.0.1:8765")) {
         $("voiceHost").value = meta.default_host;
       }
     }
@@ -1827,7 +1850,12 @@ function selectVoicePreset(presetId, userTriggered) {
     li.textContent = line;
     ol.appendChild(li);
   });
-  $("voiceCompatNote").textContent = meta.skydive_compat || "";
+  const compatEl = $("voiceCompatNote");
+  compatEl.textContent = meta.skydive_compat || "";
+  compatEl.className = "hint-line" + (
+    presetId === "skybridge_agent" ? " ok" :
+    ["openai_realtime", "openai_compat", "bailian_cn", "bailian_intl"].includes(presetId) ? " warn" : ""
+  );
   updateVoiceUrlDisplay();
 }
 

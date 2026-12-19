@@ -616,10 +616,14 @@ def run_up(
 
         # 2. Start loopback port 443 forwarder on macOS and Linux BEFORE touching hosts
         if plat in ("darwin", "linux"):
+            primary_target = config.server.target_hosts[0] if config.server.target_hosts else "chatgpt.com"
             fwd_res = start_forwarder_daemon(
                 listen_port=443,
                 target_port=int(stack_info["split_tls_port"]),
                 pid_file=fwd_pid_file,
+                per_process_passthrough=(config.server.per_process_passthrough if plat == "darwin" else False),
+                intercept_processes=config.server.intercept_process,
+                upstream_host=primary_target,
             )
             summary["forwarder"] = fwd_res
             if not fwd_res.get("running"):

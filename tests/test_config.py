@@ -18,7 +18,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.dual_model.primary.thinking_level, "high")
         self.assertEqual(cfg.dual_model.secondary.provider, "gemini")
         self.assertEqual(cfg.dual_model.secondary.model, "gemini-helium")
-        self.assertEqual(cfg.dual_model.secondary.thinking_level, "medium")
+        self.assertEqual(cfg.dual_model.secondary.thinking_level, "xhigh")
 
     def test_neon_rejects_minimal_thinking_level(self) -> None:
         cfg = SkydivingConfig()

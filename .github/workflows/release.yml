@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.3.2)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -33,6 +41,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -46,6 +56,8 @@ jobs:
 
       - name: Build Skydiving.app bundle
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           APP="dist/Skydiving.app"
@@ -61,9 +73,13 @@ jobs:
           swiftc -O scripts/skydiving_menubar.swift -o "$MACOS_DIR/skydiving-menubar"
           chmod +x "$MACOS_DIR/skydiving-menubar"
 
-          # Determine bundle version from git tag (fallback 0.1.0)
-          VER="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF" != refs/tags/v* || -z "$VER" ]]; then
+          # Determine bundle version from workflow_call tag or git tag (fallback 0.1.0)
+          TAG="${RELEASE_TAG:-}"
+          if [[ -z "$TAG" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          fi
+          VER="${TAG#v}"
+          if [[ -z "$VER" ]]; then
             VER="0.1.0"
           fi
 
@@ -126,6 +142,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -192,7 +210,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [test-linux, build-macos, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_call' && startsWith(inputs.tag, 'v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -209,5 +227,6 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: release-assets/*
           generate_release_notes: true

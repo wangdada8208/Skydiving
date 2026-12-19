@@ -60,9 +60,7 @@ def _encode_hosts(text: str, bom: bool) -> bytes:
 
 
 def _is_path_writable(path: Path) -> bool:
-    """Return True if path can be atomically replaced by the current user."""
-    if path.exists():
-        return os.access(path, os.W_OK) and os.access(path.parent, os.W_OK)
+    """Return True if path can be atomically replaced (parent dir is writable)."""
     parent = path.parent
     while not parent.exists() and parent != parent.parent:
         parent = parent.parent

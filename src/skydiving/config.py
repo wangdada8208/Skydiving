@@ -47,6 +47,7 @@ SUPPORTED_PROVIDER_KINDS: tuple[str, ...] = ("gemini_interactions", "openai_comp
 SUPPORTED_VOICE_MODES: tuple[str, ...] = ("off", "auto", "webrtc_upstream")
 SUPPORTED_REALTIME_TRANSPORTS: tuple[str, ...] = ("auto", "webrtc", "websocket", "http")
 SUPPORTED_REALTIME_KEY_SOURCES: tuple[str, ...] = ("auto", "primary", "custom")
+SUPPORTED_REALTIME_DIALECTS: tuple[str, ...] = ("auto", "openai_webrtc", "bailian_webrtc", "passthrough")
 
 _PLACEHOLDER_SECRET_RE = re.compile(
     r"^(?:your_[a-z0-9_]+_here|your-[a-z0-9-]+|<[^>]+>|replace[-_]?me|changeme|placeholder|sk-your-[a-z0-9_-]*)$",
@@ -395,7 +396,35 @@ def parse_realtime_url(upstream_url: str) -> dict[str, str]:
     if path.endswith("/v1/realtime") and netloc:
         prefix_path = path[:-len("/realtime")]
         return {"preset": "openai_compat", "host": f"{sp.scheme}://{netloc}{prefix_path}", "model": model}
+    if path.endswith("/v1/realtime/calls") and netloc:
+        prefix_path = path[:-len("/realtime/calls")]
+        return {"preset": "openai_compat", "host": f"{sp.scheme}://{netloc}{prefix_path}", "model": model}
     return {"preset": "custom", "host": "", "model": model}
+
+
+def resolve_realtime_dialect(
+    upstream_url: str,
+    *,
+    preset: str = "",
+    dialect: str = "",
+) -> str:
+    """Resolve realtime signaling dialect: 'openai_webrtc', 'bailian_webrtc', or 'passthrough'."""
+    explicit = (dialect or "").strip().lower()
+    if explicit in ("openai_webrtc", "bailian_webrtc", "passthrough"):
+        return explicit
+
+    eff_preset = (preset or "").strip().lower()
+    if not eff_preset or eff_preset == "custom":
+        parsed = parse_realtime_url(upstream_url)
+        detected = parsed.get("preset", "")
+        if detected and detected != "custom":
+            eff_preset = detected
+
+    if eff_preset in ("openai_realtime", "openai_compat"):
+        return "openai_webrtc"
+    if eff_preset in ("bailian_cn", "bailian_intl"):
+        return "bailian_webrtc"
+    return "passthrough"
 
 
 @dataclass(slots=True)
@@ -408,6 +437,7 @@ class RealtimeConfig:
     transport: str = "auto"  # auto | webrtc | websocket | http
     key_source: str = "auto"  # auto | primary | custom
     host: str = ""
+    dialect: str = "auto"  # auto | openai_webrtc | bailian_webrtc | passthrough
 
     def active_key_info(self, primary_key_env: str = "", env: Mapping[str, str] | None = None) -> tuple[str, str, str]:
         """Return (source_kind, env_var_name, resolved_value) respecting key_source."""
@@ -503,6 +533,8 @@ class SkydivingConfig:
             raise ConfigError(f"realtime.transport '{self.realtime.transport}' must be one of {SUPPORTED_REALTIME_TRANSPORTS}")
         if self.realtime.key_source not in SUPPORTED_REALTIME_KEY_SOURCES:
             raise ConfigError(f"realtime.key_source '{self.realtime.key_source}' must be one of {SUPPORTED_REALTIME_KEY_SOURCES}")
+        if self.realtime.dialect not in SUPPORTED_REALTIME_DIALECTS:
+            raise ConfigError(f"realtime.dialect '{self.realtime.dialect}' must be one of {SUPPORTED_REALTIME_DIALECTS}")
         rt_url = (self.realtime.upstream_url or "").strip()
         if rt_url and not _valid_realtime_url(rt_url):
             raise ConfigError(f"realtime.upstream_url must be a valid http(s)/ws(s) URL: {rt_url}")
@@ -572,6 +604,7 @@ class SkydivingConfig:
                 "transport": self.realtime.transport,
                 "key_source": self.realtime.key_source,
                 "host": self.realtime.host,
+                "dialect": self.realtime.dialect,
                 "active_key_source": rt_source,
                 "active_key_env": rt_active_env,
                 "api_key_configured": bool(rt_active_val),
@@ -780,12 +813,13 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
     if rt := raw.get("realtime"):
         _copy_fields(cfg.realtime, rt, {
             "upstream_url": str, "voice_mode": str, "api_key_env": str, "model": str,
-            "preset": str, "transport": str, "key_source": str, "host": str,
+            "preset": str, "transport": str, "key_source": str, "host": str, "dialect": str,
         })
         cfg.realtime.voice_mode = cfg.realtime.voice_mode.strip().lower() or "auto"
         cfg.realtime.transport = cfg.realtime.transport.strip().lower() or "auto"
         cfg.realtime.key_source = cfg.realtime.key_source.strip().lower() or "auto"
         cfg.realtime.preset = cfg.realtime.preset.strip().lower()
+        cfg.realtime.dialect = cfg.realtime.dialect.strip().lower() or "auto"
     for name, praw in (raw.get("providers") or {}).items():
         ex = cfg.providers.get(name)
         cfg.providers[name] = ProviderConfig(
@@ -813,6 +847,8 @@ def _apply_env(cfg: SkydivingConfig, env: dict[str, str]) -> None:
         cfg.realtime.key_source = v.strip().lower()
     if v := env.get("SKYDIVING_REALTIME_HOST"):
         cfg.realtime.host = v.strip()
+    if v := env.get("SKYDIVING_REALTIME_DIALECT"):
+        cfg.realtime.dialect = v.strip().lower()
     mapping: tuple[tuple[str, Any, str, Any], ...] = (
         ("SKYDIVING_HOST", cfg.server, "host", str.strip),
         ("SKYDIVING_PORT", cfg.server, "port", int),

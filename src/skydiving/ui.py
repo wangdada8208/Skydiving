@@ -187,6 +187,7 @@ def write_toml_config(path: Path, cfg: SkydivingConfig) -> None:
         f"transport = {_q(cfg.realtime.transport)}",
         f"key_source = {_q(cfg.realtime.key_source)}",
         f"host = {_q(cfg.realtime.host)}",
+        f"dialect = {_q(cfg.realtime.dialect)}",
     ]
     for pname, p in cfg.providers.items():
         lines += [

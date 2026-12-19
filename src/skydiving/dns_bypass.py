@@ -29,6 +29,8 @@ _DOH_ENDPOINTS: tuple[tuple[str, str], ...] = (
 _CACHE_LOCK = threading.Lock()
 _DNS_CACHE: dict[str, tuple[float, list[str]]] = {}
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_DEFAULT_SELF_PROXY_PORTS: tuple[int, ...] = (1086, 8443)
 
 
 def is_fake_ip(value: str) -> bool:
@@ -38,6 +40,31 @@ def is_fake_ip(value: str) -> bool:
     except ValueError:
         return False
     return isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET
+
+
+def is_public_ip(value: str) -> bool:
+    """Return True if value is a globally routable public IPv4/IPv6 address.
+
+    Rejects Fake-IP (198.18.0.0/15), loopback, private, link-local, CGNAT
+    (100.64.0.0/10), multicast, unspecified, and reserved ranges.
+    """
+    try:
+        ip = ipaddress.ip_address((value or "").strip())
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address) and (ip in _FAKE_IP_NET or ip in _CGNAT_NET):
+        return False
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_unspecified
+            or ip.is_reserved
+        )
+    )
 
 
 def is_non_loopback_ip(value: str) -> bool:
@@ -62,6 +89,14 @@ def is_loopback_host(host: str) -> bool:
 def clear_dns_cache() -> None:
     with _CACHE_LOCK:
         _DNS_CACHE.clear()
+
+
+def evict_dns_cache(host: str) -> None:
+    clean = (host or "").strip().lower().rstrip(".")
+    if not clean:
+        return
+    with _CACHE_LOCK:
+        _DNS_CACHE.pop(clean, None)
 
 
 def _parse_upstream_ip_override(host: str, env: Mapping[str, str] | None = None) -> str:
@@ -166,12 +201,12 @@ def parse_dns_response(packet: bytes, *, expected_tx_id: int | None = None) -> t
             continue
         if rtype == 1 and rdlength == 4:
             ip_str = socket.inet_ntop(socket.AF_INET, rdata)
-            if is_non_loopback_ip(ip_str) and ip_str not in ips:
+            if is_public_ip(ip_str) and ip_str not in ips:
                 ips.append(ip_str)
                 ttls.append(max(0, ttl))
         elif rtype == 28 and rdlength == 16:
             ip_str = socket.inet_ntop(socket.AF_INET6, rdata)
-            if is_non_loopback_ip(ip_str) and ip_str not in ips:
+            if is_public_ip(ip_str) and ip_str not in ips:
                 ips.append(ip_str)
                 ttls.append(max(0, ttl))
         # CNAME (rtype == 5) is naturally skipped while subsequent A/AAAA answers are collected.
@@ -180,14 +215,17 @@ def parse_dns_response(packet: bytes, *, expected_tx_id: int | None = None) -> t
 
 
 def read_nameservers(platform_name: str | None = None) -> list[str]:
-    """Read non-loopback DNS servers from /etc/resolv.conf (and macOS scutil --dns), plus public fallbacks."""
+    """Return verified public DNS servers with DEFAULT_PUBLIC_DNS ahead of system resolvers."""
     plat = normalize_platform(platform_name)
     servers: list[str] = []
 
     def _add(addr: str) -> None:
         s = addr.strip()
-        if s and is_non_loopback_ip(s) and s not in servers:
+        if s and is_public_ip(s) and s not in servers:
             servers.append(s)
+
+    for fallback in DEFAULT_PUBLIC_DNS:
+        _add(fallback)
 
     resolv = Path("/etc/resolv.conf")
     if resolv.is_file():
@@ -210,8 +248,6 @@ def read_nameservers(platform_name: str | None = None) -> list[str]:
         except Exception:
             pass
 
-    for fallback in DEFAULT_PUBLIC_DNS:
-        _add(fallback)
     return servers
 
 
@@ -235,51 +271,66 @@ def _query_udp_dns_port(hostname: str, server: str, port: int, *, qtype: int = 1
     return parse_dns_response(resp, expected_tx_id=tx_id)
 
 
-def _query_doh_json(hostname: str, *, timeout: float = 3.0) -> tuple[list[str], int]:
-    """Query DNS-over-HTTPS JSON directly by IP (bypasses /etc/hosts even if UDP/53 is blocked)."""
+def _query_doh_json(
+    hostname: str,
+    *,
+    timeout: float = 3.0,
+    proxy: tuple[str, str, int] | None = None,
+) -> tuple[list[str], int]:
+    """Query DNS-over-HTTPS JSON by IP, tunneling through upstream proxy when available with direct fallback."""
     import http.client
 
     ctx = ssl.create_default_context()
     qname = urllib.parse.quote(hostname, safe=".-")
+    modes: tuple[tuple[str, str, int] | None, ...] = (proxy, None) if proxy is not None else (None,)
     for ip, path_tmpl in _DOH_ENDPOINTS:
-        try:
-            raw = socket.create_connection((ip, 443), timeout=timeout)
+        for active_proxy in modes:
+            raw: socket.socket | None = None
             try:
-                tls = ctx.wrap_socket(raw, server_hostname=ip)
-            except Exception:
-                raw.close()
-                continue
-            conn = http.client.HTTPConnection(ip, 443, timeout=timeout)
-            conn.sock = tls
-            try:
-                conn.request(
-                    "GET",
-                    path_tmpl.format(name=qname),
-                    headers={"Host": ip, "Accept": "application/dns-json"},
-                )
-                resp = conn.getresponse()
-                if resp.status != 200:
+                if active_proxy is not None:
+                    scheme, phost, pport = active_proxy
+                    if scheme == "socks5":
+                        raw = _open_socks5_tunnel(phost, pport, ip, 443, timeout=timeout)
+                    else:
+                        raw = _open_http_connect_tunnel(phost, pport, ip, 443, host_hdr=ip, timeout=timeout)
+                else:
+                    raw = socket.create_connection((ip, 443), timeout=timeout)
+                try:
+                    tls = ctx.wrap_socket(raw, server_hostname=ip)
+                except Exception:
+                    raw.close()
                     continue
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                ips: list[str] = []
-                ttls: list[int] = []
-                for ans in data.get("Answer") or []:
-                    if not isinstance(ans, dict):
+                conn = http.client.HTTPConnection(ip, 443, timeout=timeout)
+                conn.sock = tls
+                try:
+                    conn.request(
+                        "GET",
+                        path_tmpl.format(name=qname),
+                        headers={"Host": ip, "Accept": "application/dns-json"},
+                    )
+                    resp = conn.getresponse()
+                    if resp.status != 200:
                         continue
-                    if ans.get("type") in (1, 28):
-                        cand = str(ans.get("data", "")).strip()
-                        if is_non_loopback_ip(cand) and cand not in ips:
-                            ips.append(cand)
-                            try:
-                                ttls.append(max(0, int(ans.get("TTL", 60))))
-                            except (ValueError, TypeError):
-                                ttls.append(60)
-                if ips:
-                    return ips, (min(ttls) if ttls else 60)
-            finally:
-                conn.close()
-        except Exception:
-            continue
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    ips: list[str] = []
+                    ttls: list[int] = []
+                    for ans in data.get("Answer") or []:
+                        if not isinstance(ans, dict):
+                            continue
+                        if ans.get("type") in (1, 28):
+                            cand = str(ans.get("data", "")).strip()
+                            if is_public_ip(cand) and cand not in ips:
+                                ips.append(cand)
+                                try:
+                                    ttls.append(max(0, int(ans.get("TTL", 60))))
+                                except (ValueError, TypeError):
+                                    ttls.append(60)
+                    if ips:
+                        return ips, (min(ttls) if ttls else 60)
+                finally:
+                    conn.close()
+            except Exception:
+                continue
     return [], 0
 
 
@@ -293,12 +344,13 @@ def resolve_real_ips(
     use_cache: bool = True,
     env: Mapping[str, str] | None = None,
     platform_name: str | None = None,
+    proxy: tuple[str, str, int] | None = None,
 ) -> list[str]:
-    """Resolve non-loopback real IP(s) for host, bypassing /etc/hosts."""
+    """Resolve verified public IP(s) for host, prioritizing DoH and bypassing /etc/hosts."""
     clean = host.strip().lower().rstrip(".")
     if not clean:
         return []
-    if is_non_loopback_ip(clean):
+    if is_public_ip(clean):
         return [clean]
 
     override = _parse_upstream_ip_override(clean, env=env)
@@ -310,14 +362,29 @@ def resolve_real_ips(
         with _CACHE_LOCK:
             cached = _DNS_CACHE.get(clean)
             if cached and cached[0] > now and cached[1]:
-                return list(cached[1])
+                valid_cached = [ip for ip in cached[1] if is_public_ip(ip)]
+                if valid_cached:
+                    return valid_cached
 
     def _store(ips: list[str], ttl: int) -> list[str]:
-        if use_cache and ips:
+        public = [ip for ip in ips if is_public_ip(ip)]
+        if use_cache and public:
             clamped = max(30, min(300, int(ttl or 60)))
             with _CACHE_LOCK:
-                _DNS_CACHE[clean] = (time.monotonic() + clamped, list(ips))
-        return ips
+                _DNS_CACHE[clean] = (time.monotonic() + clamped, list(public))
+        return public
+
+    if allow_doh:
+        eff_proxy = proxy
+        if eff_proxy is None and dns_servers is None:
+            eff_proxy = detect_https_proxy(clean, env=env, platform_name=platform_name)
+        try:
+            ips, ttl = _query_doh_json(clean, timeout=min(3.0, max(1.0, timeout)), proxy=eff_proxy)
+            chosen = _store(ips, ttl)
+            if chosen:
+                return chosen
+        except Exception:
+            pass
 
     targets: list[tuple[str, int]] = []
     if dns_servers is not None:
@@ -329,23 +396,10 @@ def resolve_real_ips(
     else:
         targets = [(ns, 53) for ns in read_nameservers(platform_name)]
 
-    fake_fallback: tuple[list[str], int] | None = None
-
-    def _pick_or_defer(ips: list[str], ttl: int) -> list[str] | None:
-        nonlocal fake_fallback
-        if not ips:
-            return None
-        real = [ip for ip in ips if not is_fake_ip(ip)]
-        if real:
-            return _store(real, ttl)
-        if fake_fallback is None:
-            fake_fallback = (list(ips), ttl)
-        return None
-
     for srv, port in targets:
         try:
             ips, ttl = _query_udp_dns_port(clean, srv, port, qtype=1, timeout=timeout)
-            chosen = _pick_or_defer(ips, ttl)
+            chosen = _store(ips, ttl)
             if chosen:
                 return chosen
         except OSError:
@@ -353,31 +407,19 @@ def resolve_real_ips(
         except ValueError:
             continue
 
-    if allow_doh:
-        try:
-            ips, ttl = _query_doh_json(clean, timeout=min(3.0, max(1.0, timeout)))
-            chosen = _pick_or_defer(ips, ttl)
-            if chosen:
-                return chosen
-        except Exception:
-            pass
-
     if allow_system_fallback:
         try:
             infos = socket.getaddrinfo(clean, 443, type=socket.SOCK_STREAM)
             ips = []
             for info in infos:
                 addr = str(info[4][0])
-                if is_non_loopback_ip(addr) and addr not in ips:
+                if is_public_ip(addr) and addr not in ips:
                     ips.append(addr)
-            chosen = _pick_or_defer(ips, 60)
+            chosen = _store(ips, 60)
             if chosen:
                 return chosen
         except OSError:
             pass
-
-    if fake_fallback is not None:
-        return _store(fake_fallback[0], fake_fallback[1])
 
     return []
 
@@ -425,13 +467,116 @@ def _parse_proxy_url(raw: str) -> tuple[str, str, int] | None:
     return ("socks5" if scheme.startswith("socks5") else "http"), p.hostname, port
 
 
+def _is_self_proxy(host: str, port: int, ignore_ports: tuple[int, ...] | set[int]) -> bool:
+    return bool(is_loopback_host(host) and port in ignore_ports)
+
+
+def _host_matches_windows_override(host: str, proxy_override: str) -> bool:
+    if not host or not proxy_override:
+        return False
+    h = host.strip().lower().rstrip(".")
+    for raw in proxy_override.split(";"):
+        pat = raw.strip().lower()
+        if not pat:
+            continue
+        if pat == "<local>":
+            if "." not in h:
+                return True
+            continue
+        if pat == "*":
+            return True
+        if pat.startswith("*."):
+            suffix = pat[1:]
+            if h.endswith(suffix) or h == suffix.lstrip("."):
+                return True
+        elif pat.endswith(".*"):
+            prefix = pat[:-1]
+            if h.startswith(prefix):
+                return True
+        elif h == pat:
+            return True
+    return False
+
+
+def _parse_windows_proxy_server(
+    proxy_server: str,
+    proxy_override: str = "",
+    target_host: str = "",
+    *,
+    ignore_ports: tuple[int, ...] | set[int] = _DEFAULT_SELF_PROXY_PORTS,
+) -> tuple[str, str, int] | None:
+    """Parse Windows Internet Settings ProxyServer value (single or per-protocol)."""
+    raw = (proxy_server or "").strip()
+    if not raw:
+        return None
+    if target_host and _host_matches_windows_override(target_host, proxy_override):
+        return None
+
+    if "=" not in raw:
+        parsed = _parse_proxy_url(raw)
+        if parsed and not _is_self_proxy(parsed[1], parsed[2], ignore_ports):
+            return parsed
+        return None
+
+    entries: dict[str, str] = {}
+    for item in raw.split(";"):
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        entries[k.strip().lower()] = v.strip()
+
+    for key, forced_scheme in (("https", "http"), ("socks", "socks5"), ("socks5", "socks5"), ("http", "http")):
+        val = entries.get(key, "")
+        if not val:
+            continue
+        candidate = val if "://" in val else f"{forced_scheme}://{val}"
+        parsed = _parse_proxy_url(candidate)
+        if parsed and not _is_self_proxy(parsed[1], parsed[2], ignore_ports):
+            return parsed
+    return None
+
+
+def _detect_windows_system_proxy(
+    target_host: str = "",
+    *,
+    ignore_ports: tuple[int, ...] | set[int] = _DEFAULT_SELF_PROXY_PORTS,
+) -> tuple[str, str, int] | None:
+    """Read Windows HKCU Internet Settings proxy configuration via winreg."""
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            if not int(enable):
+                return None
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+            try:
+                override, _ = winreg.QueryValueEx(key, "ProxyOverride")
+            except OSError:
+                override = ""
+            return _parse_windows_proxy_server(
+                str(server or ""),
+                str(override or ""),
+                target_host,
+                ignore_ports=ignore_ports,
+            )
+    except Exception:
+        return None
+
+
 def detect_https_proxy(
     target_host: str = "",
     *,
     env: Mapping[str, str] | None = None,
     platform_name: str | None = None,
+    ignore_ports: tuple[int, ...] | set[int] = _DEFAULT_SELF_PROXY_PORTS,
 ) -> tuple[str, str, int] | None:
-    """Detect upstream HTTP/SOCKS5 proxy from env vars or macOS scutil --proxy."""
+    """Detect upstream HTTP/SOCKS5 proxy from env vars, macOS scutil, or Windows Internet Settings."""
     src = os.environ if env is None else env
     no_proxy = src.get("NO_PROXY") or src.get("no_proxy") or ""
     if target_host and (is_loopback_host(target_host) or _host_matches_no_proxy(target_host, no_proxy)):
@@ -440,7 +585,7 @@ def detect_https_proxy(
     for var in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"):
         raw = src.get(var, "").strip()
         parsed = _parse_proxy_url(raw)
-        if parsed is not None:
+        if parsed is not None and not _is_self_proxy(parsed[1], parsed[2], ignore_ports):
             return parsed
 
     plat = normalize_platform(platform_name)
@@ -453,14 +598,20 @@ def detect_https_proxy(
                     if ":" in ln:
                         k, v = ln.split(":", 1)
                         kv[k.strip()] = v.strip()
+                candidates: list[tuple[str, str, int]] = []
                 if kv.get("HTTPSEnable") == "1" and kv.get("HTTPSProxy") and kv.get("HTTPSPort"):
-                    return "http", kv["HTTPSProxy"], int(kv["HTTPSPort"])
+                    candidates.append(("http", kv["HTTPSProxy"], int(kv["HTTPSPort"])))
                 if kv.get("SOCKSEnable") == "1" and kv.get("SOCKSProxy") and kv.get("SOCKSPort"):
-                    return "socks5", kv["SOCKSProxy"], int(kv["SOCKSPort"])
+                    candidates.append(("socks5", kv["SOCKSProxy"], int(kv["SOCKSPort"])))
                 if kv.get("HTTPEnable") == "1" and kv.get("HTTPProxy") and kv.get("HTTPPort"):
-                    return "http", kv["HTTPProxy"], int(kv["HTTPPort"])
+                    candidates.append(("http", kv["HTTPProxy"], int(kv["HTTPPort"])))
+                for scheme, phost, pport in candidates:
+                    if not _is_self_proxy(phost, pport, ignore_ports):
+                        return scheme, phost, pport
         except Exception:
             pass
+    elif plat == "win32":
+        return _detect_windows_system_proxy(target_host, ignore_ports=ignore_ports)
     return None
 
 
@@ -543,6 +694,7 @@ def open_upstream_tls_socket(
     allow_doh: bool = True,
     env: Mapping[str, str] | None = None,
     ssl_context: ssl.SSLContext | None = None,
+    ignore_proxy_ports: tuple[int, ...] | set[int] = _DEFAULT_SELF_PROXY_PORTS,
 ) -> tuple[ssl.SSLSocket, str, str]:
     """Open TLS socket to real upstream bypassing /etc/hosts loops (supports HTTP/SOCKS5 proxy).
 
@@ -554,23 +706,31 @@ def open_upstream_tls_socket(
 
     eff_proxy = proxy
     if eff_proxy is None and proxy_url:
-        eff_proxy = _parse_proxy_url(proxy_url)
+        parsed_proxy = _parse_proxy_url(proxy_url)
+        if parsed_proxy is not None and not _is_self_proxy(parsed_proxy[1], parsed_proxy[2], ignore_proxy_ports):
+            eff_proxy = parsed_proxy
     if eff_proxy is None and not explicit_ip:
-        eff_proxy = detect_https_proxy(host, env=env)
+        eff_proxy = detect_https_proxy(host, env=env, ignore_ports=ignore_proxy_ports)
 
     resolved_ip = explicit_ip
     if not resolved_ip:
         if dns_resolver is not None:
             cand = (dns_resolver(host) or "").strip()
-            resolved_ip = cand if is_non_loopback_ip(cand) else ""
+            resolved_ip = cand if (is_non_loopback_ip(cand) and not is_fake_ip(cand)) else ""
         else:
-            resolved_ip = resolve_real_ip(host, allow_doh=allow_doh, timeout=min(3.0, timeout), env=env)
+            resolved_ip = resolve_real_ip(
+                host,
+                allow_doh=allow_doh,
+                timeout=min(3.0, timeout),
+                env=env,
+                proxy=eff_proxy,
+            )
 
     if eff_proxy is not None:
         scheme, phost, pport = eff_proxy
-        # When proxy itself runs locally (e.g. Clash/Surge on macOS), pass real IP in CONNECT
-        # so the local proxy cannot read /etc/hosts and loop back into 127.0.0.1:443.
-        use_ip_for_proxy = bool(resolved_ip and is_loopback_host(phost))
+        # When proxy itself runs locally (e.g. Clash/Surge on macOS), pass verified public IP in CONNECT
+        # so the local proxy cannot read /etc/hosts and loop back into 127.0.0.1:443, while never sending Fake-IPs.
+        use_ip_for_proxy = bool(resolved_ip and is_loopback_host(phost) and (explicit_ip or is_public_ip(resolved_ip)))
         connect_target = resolved_ip if use_ip_for_proxy else host
         if scheme == "socks5":
             raw_sock = _open_socks5_tunnel(phost, pport, connect_target, port, timeout=timeout)
@@ -580,7 +740,7 @@ def open_upstream_tls_socket(
     else:
         if not resolved_ip:
             raise PassthroughLoopError(
-                f"Refusing passthrough loop for {host}: could not resolve a non-loopback IP bypassing /etc/hosts "
+                f"Refusing passthrough loop for {host}: could not resolve a verified public IP bypassing /etc/hosts "
                 "and no HTTPS_PROXY/system proxy was detected. Set SKYDIVING_UPSTREAM_IP or configure a proxy."
             )
         connect_target = resolved_ip
@@ -592,5 +752,6 @@ def open_upstream_tls_socket(
         tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
         return tls_sock, via, connect_target
     except Exception:
+        evict_dns_cache(host)
         raw_sock.close()
         raise

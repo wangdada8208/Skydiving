@@ -6,6 +6,7 @@ import gzip
 import http.client
 import ipaddress
 import json
+import selectors
 import socket
 import socketserver
 import ssl
@@ -22,8 +23,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .certs import create_ssl_context_for_host
-from .config import SkydivingConfig, slot_api_key_env
-from .dns_bypass import PassthroughLoopError, is_fake_ip, open_upstream_tls_socket, resolve_real_ip
+from .config import SkydivingConfig, resolve_realtime_dialect, slot_api_key_env
+from .dns_bypass import PassthroughLoopError, is_fake_ip, is_public_ip, open_upstream_tls_socket, resolve_real_ip
 from .forwarder import _relay_one_way
 from .providers import resolve_realtime_endpoint
 from .redaction import redact_text
@@ -139,7 +140,13 @@ def _read_http_request(conn: socket.socket) -> tuple[str, str, str, dict[str, st
     for ln in lines[1:]:
         if ":" in ln:
             k, v = ln.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
+            kl = k.strip().lower()
+            val = v.strip()
+            if kl in headers:
+                sep = "; " if kl == "cookie" else ", "
+                headers[kl] = f"{headers[kl]}{sep}{val}"
+            else:
+                headers[kl] = val
     if "100-continue" in headers.get("expect", "").lower() and not rest:
         try:
             conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -168,7 +175,7 @@ def _read_http_request(conn: socket.socket) -> tuple[str, str, str, dict[str, st
         if not chunk:
             break
         body.extend(chunk)
-    return method.upper(), target, version, headers, bytes(body[:content_length] if content_length else body)
+    return method.upper(), target, version, headers, bytes(body[:content_length])
 
 
 def _send_http_response(
@@ -296,16 +303,23 @@ def _realtime_upstream_mode(endpoint: str) -> str:
     return "passthrough"
 
 
+_BODYLESS_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
+
+
 def _prepare_realtime_offer(
     endpoint: str,
     headers: dict[str, str],
     body: bytes,
+    *,
+    dialect: str = "",
+    method: str = "POST",
 ) -> tuple[bytes, dict[str, str], bool, str]:
     """Prepare WebRTC offer body & headers for the target realtime upstream.
 
     Returns (fwd_body, fwd_headers, wrap_answer_as_json, translation_mode).
     """
-    decoded_body, was_decompressed = _decompress_request_body(body, headers.get("content-encoding", ""))
+    eff_dialect = dialect or resolve_realtime_dialect(endpoint)
+    req_method = (method or "POST").upper()
     in_ct = headers.get("content-type", "")
     in_ct_base = in_ct.split(";", 1)[0].strip().lower()
     mode = _realtime_upstream_mode(endpoint)
@@ -314,6 +328,20 @@ def _prepare_realtime_offer(
     for hdr_key, out_name in (("user-agent", "User-Agent"), ("accept", "Accept"), ("openai-beta", "OpenAI-Beta")):
         if hdr_key in headers:
             fwd_headers[out_name] = headers[hdr_key]
+
+    if eff_dialect == "openai_webrtc" and "OpenAI-Beta" not in fwd_headers:
+        fwd_headers["OpenAI-Beta"] = "realtime=v1"
+
+    if req_method in _BODYLESS_METHODS:
+        if in_ct:
+            fwd_headers["Content-Type"] = in_ct
+        return b"", fwd_headers, False, f"{eff_dialect}:bodyless"
+
+    if eff_dialect == "passthrough":
+        fwd_headers["Content-Type"] = in_ct or "application/json"
+        return body, fwd_headers, False, "passthrough"
+
+    decoded_body, was_decompressed = _decompress_request_body(body, headers.get("content-encoding", ""))
 
     def _ensure_sdp_accept() -> None:
         acc = fwd_headers.get("Accept", "").lower()
@@ -476,11 +504,22 @@ def _handle_skydive_request_full(
             })
             return st, rsn, data, ct, []
 
-        endpoint = resolve_realtime_endpoint(
-            rt_url, path, split.query, default_model=config.realtime.model
+        dialect = resolve_realtime_dialect(
+            rt_url,
+            preset=config.realtime.preset,
+            dialect=config.realtime.dialect,
         )
+        endpoint = resolve_realtime_endpoint(
+            rt_url,
+            path,
+            split.query,
+            default_model=config.realtime.model,
+            dialect=dialect,
+            preset=config.realtime.preset,
+        )
+        req_method = (method or "POST").upper()
         fwd_body, fwd_headers, wrap_answer_as_json, translation = _prepare_realtime_offer(
-            endpoint, headers, body
+            endpoint, headers, body, dialect=dialect, method=req_method
         )
         in_ct = headers.get("content-type", "")
         fwd_ct = fwd_headers.get("Content-Type", "")
@@ -498,7 +537,8 @@ def _handle_skydive_request_full(
                 st, ct, resp_body = realtime_opener(endpoint, fwd_body, fwd_headers)
                 reason = "OK" if 200 <= st < 300 else "Upstream Error"
             else:
-                req = urllib.request.Request(endpoint, data=fwd_body, headers=fwd_headers, method="POST")
+                req_data: bytes | None = None if req_method in _BODYLESS_METHODS else fwd_body
+                req = urllib.request.Request(endpoint, data=req_data, headers=fwd_headers, method=req_method)
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     st = int(resp.status)
                     reason = str(resp.reason or ("OK" if 200 <= st < 300 else "Upstream Error"))
@@ -615,6 +655,7 @@ def forward_passthrough_https_ex(
     allow_doh: bool = True,
     ssl_context: ssl.SSLContext | None = None,
     stream_to: socket.socket | None = None,
+    ignore_proxy_ports: tuple[int, ...] | set[int] = (1086, 8443),
 ) -> tuple[int, str, bytes, str, list[tuple[str, str]], str, str, bool]:
     """Forward non-intercepted HTTPS request bypassing /etc/hosts loop and honoring proxies.
 
@@ -630,6 +671,7 @@ def forward_passthrough_https_ex(
             dns_resolver=dns_resolver,
             allow_doh=allow_doh,
             ssl_context=ssl_context,
+            ignore_proxy_ports=ignore_proxy_ports,
         )
     except PassthroughLoopError as exc:
         st, rsn, data, ct = _json_response(502, "Bad Gateway", {
@@ -644,7 +686,14 @@ def forward_passthrough_https_ex(
     conn.sock = tls_sock
     try:
         out_hdrs = _prepare_passthrough_headers(host, headers)
-        conn.request(method, target, body=body or None, headers=out_hdrs)
+        req_body: bytes | None = body
+        if not body:
+            if method.upper() in ("POST", "PUT", "PATCH"):
+                out_hdrs["Content-Length"] = "0"
+                req_body = b""
+            else:
+                req_body = None
+        conn.request(method, target, body=req_body, headers=out_hdrs)
         resp = conn.getresponse()
         resp_hdrs = [(k, v) for k, v in resp.getheaders()]
         ct = resp.getheader("Content-Type", "application/octet-stream")
@@ -667,7 +716,7 @@ def forward_passthrough_https_ex(
             tls_sock.settimeout(300.0)
             stream_to.sendall(head.encode("iso-8859-1", errors="replace"))
             while True:
-                chunk = resp.read(16384)
+                chunk = resp.read1(16384)
                 if not chunk:
                     break
                 stream_to.sendall(chunk)
@@ -704,6 +753,190 @@ def forward_passthrough_https(
     return st, reason, data, ct
 
 
+def _relay_tls_sockets(
+    client_tls: socket.socket,
+    upstream_tls: socket.socket,
+    *,
+    idle_timeout: float = 300.0,
+) -> None:
+    """Single-threaded non-blocking bidirectional TLS socket relay using selectors."""
+    max_buf = 262144
+    sel = selectors.DefaultSelector()
+    orig_cli_timeout = client_tls.gettimeout()
+    orig_up_timeout = upstream_tls.gettimeout()
+    client_tls.setblocking(False)
+    upstream_tls.setblocking(False)
+
+    to_upstream = bytearray()
+    to_client = bytearray()
+    client_eof = False
+    upstream_eof = False
+    cli_want_write_for_read = False
+    up_want_write_for_read = False
+    cli_want_read_for_write = False
+    up_want_read_for_write = False
+    last_activity = time.monotonic()
+
+    def _has_pending(sock: socket.socket) -> bool:
+        return isinstance(sock, ssl.SSLSocket) and sock.pending() > 0
+
+    try:
+        while True:
+            if client_eof and not to_upstream and not to_client:
+                break
+            if upstream_eof and not to_client and not to_upstream:
+                break
+            if client_eof and upstream_eof and not to_upstream and not to_client:
+                break
+
+            now = time.monotonic()
+            remaining = idle_timeout - (now - last_activity)
+            if remaining <= 0:
+                break
+
+            made_progress = False
+            # Drain already-decrypted TLS bytes before entering select()
+            if not client_eof and len(to_upstream) < max_buf and _has_pending(client_tls):
+                try:
+                    chunk = client_tls.recv(65536)
+                    if not chunk:
+                        client_eof = True
+                    else:
+                        to_upstream.extend(chunk)
+                    made_progress = True
+                    last_activity = time.monotonic()
+                except ssl.SSLWantReadError:
+                    pass
+                except ssl.SSLWantWriteError:
+                    cli_want_write_for_read = True
+                except (BlockingIOError, OSError):
+                    client_eof = True
+
+            if not upstream_eof and len(to_client) < max_buf and _has_pending(upstream_tls):
+                try:
+                    chunk = upstream_tls.recv(65536)
+                    if not chunk:
+                        upstream_eof = True
+                    else:
+                        to_client.extend(chunk)
+                    made_progress = True
+                    last_activity = time.monotonic()
+                except ssl.SSLWantReadError:
+                    pass
+                except ssl.SSLWantWriteError:
+                    up_want_write_for_read = True
+                except (BlockingIOError, OSError):
+                    upstream_eof = True
+
+            cli_events = 0
+            if (not client_eof and len(to_upstream) < max_buf) or cli_want_read_for_write:
+                cli_events |= selectors.EVENT_READ
+            if to_client or cli_want_write_for_read:
+                cli_events |= selectors.EVENT_WRITE
+
+            up_events = 0
+            if (not upstream_eof and len(to_client) < max_buf) or up_want_read_for_write:
+                up_events |= selectors.EVENT_READ
+            if to_upstream or up_want_write_for_read:
+                up_events |= selectors.EVENT_WRITE
+
+            if not cli_events and not up_events:
+                break
+
+            for sock, ev in ((client_tls, cli_events), (upstream_tls, up_events)):
+                try:
+                    sel.unregister(sock)
+                except (KeyError, ValueError):
+                    pass
+                if ev:
+                    sel.register(sock, ev)
+
+            wait_timeout = 0.0 if made_progress else min(1.0, remaining)
+            ready = sel.select(timeout=wait_timeout)
+            if not ready and not made_progress:
+                continue
+
+            for key, mask in ready:
+                sock = key.fileobj
+                if sock is client_tls:
+                    if (mask & selectors.EVENT_READ) or cli_want_write_for_read:
+                        if not client_eof and len(to_upstream) < max_buf:
+                            cli_want_write_for_read = False
+                            try:
+                                chunk = client_tls.recv(65536)
+                                if not chunk:
+                                    client_eof = True
+                                else:
+                                    to_upstream.extend(chunk)
+                                last_activity = time.monotonic()
+                            except ssl.SSLWantReadError:
+                                pass
+                            except ssl.SSLWantWriteError:
+                                cli_want_write_for_read = True
+                            except BlockingIOError:
+                                pass
+                            except OSError:
+                                client_eof = True
+                    if (mask & selectors.EVENT_WRITE) or (cli_want_read_for_write and (mask & selectors.EVENT_READ)):
+                        if to_client:
+                            cli_want_read_for_write = False
+                            try:
+                                sent = client_tls.send(to_client)
+                                if sent > 0:
+                                    del to_client[:sent]
+                                    last_activity = time.monotonic()
+                            except ssl.SSLWantWriteError:
+                                pass
+                            except ssl.SSLWantReadError:
+                                cli_want_read_for_write = True
+                            except BlockingIOError:
+                                pass
+                            except OSError:
+                                return
+                elif sock is upstream_tls:
+                    if (mask & selectors.EVENT_READ) or up_want_write_for_read:
+                        if not upstream_eof and len(to_client) < max_buf:
+                            up_want_write_for_read = False
+                            try:
+                                chunk = upstream_tls.recv(65536)
+                                if not chunk:
+                                    upstream_eof = True
+                                else:
+                                    to_client.extend(chunk)
+                                last_activity = time.monotonic()
+                            except ssl.SSLWantReadError:
+                                pass
+                            except ssl.SSLWantWriteError:
+                                up_want_write_for_read = True
+                            except BlockingIOError:
+                                pass
+                            except OSError:
+                                upstream_eof = True
+                    if (mask & selectors.EVENT_WRITE) or (up_want_read_for_write and (mask & selectors.EVENT_READ)):
+                        if to_upstream:
+                            up_want_read_for_write = False
+                            try:
+                                sent = upstream_tls.send(to_upstream)
+                                if sent > 0:
+                                    del to_upstream[:sent]
+                                    last_activity = time.monotonic()
+                            except ssl.SSLWantWriteError:
+                                pass
+                            except ssl.SSLWantReadError:
+                                up_want_read_for_write = True
+                            except BlockingIOError:
+                                pass
+                            except OSError:
+                                return
+    finally:
+        sel.close()
+        for sock, orig_to in ((client_tls, orig_cli_timeout), (upstream_tls, orig_up_timeout)):
+            try:
+                sock.settimeout(orig_to)
+            except OSError:
+                pass
+
+
 def _forward_websocket_upgrade(
     client_tls: socket.socket,
     host: str,
@@ -717,6 +950,7 @@ def _forward_websocket_upgrade(
     dns_resolver: Callable[[str], str] | None = None,
     allow_doh: bool = True,
     ssl_context: ssl.SSLContext | None = None,
+    ignore_proxy_ports: tuple[int, ...] | set[int] = (1086, 8443),
 ) -> tuple[int, str, str]:
     """Relay a WebSocket HTTP Upgrade request transparently over a bypassed upstream TLS socket."""
     upstream_tls, via, connect_target = open_upstream_tls_socket(
@@ -728,6 +962,7 @@ def _forward_websocket_upgrade(
         dns_resolver=dns_resolver,
         allow_doh=allow_doh,
         ssl_context=ssl_context,
+        ignore_proxy_ports=ignore_proxy_ports,
     )
     try:
         req_lines = [f"GET {target} HTTP/1.1"]
@@ -751,20 +986,47 @@ def _forward_websocket_upgrade(
                 return 502, via, connect_target
 
         hdr_part, rest = bytes(buf).split(b"\r\n\r\n", 1)
-        first_line = hdr_part.split(b"\r\n", 1)[0].decode("iso-8859-1", errors="replace")
+        hdr_lines = hdr_part.decode("iso-8859-1", errors="replace").split("\r\n")
+        first_line = hdr_lines[0] if hdr_lines else ""
         parts = first_line.split(" ", 2)
         status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
 
         client_tls.sendall(hdr_part + b"\r\n\r\n" + rest)
         if status == 101:
-            client_tls.settimeout(300.0)
-            upstream_tls.settimeout(300.0)
-            t_up = threading.Thread(target=_relay_one_way, args=(client_tls, upstream_tls), daemon=True)
-            t_dn = threading.Thread(target=_relay_one_way, args=(upstream_tls, client_tls), daemon=True)
-            t_up.start()
-            t_dn.start()
-            t_up.join()
-            t_dn.join()
+            _relay_tls_sockets(client_tls, upstream_tls, idle_timeout=300.0)
+        elif status not in (204, 304) and not (100 <= status < 200):
+            resp_hdrs: dict[str, str] = {}
+            for ln in hdr_lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    resp_hdrs[k.strip().lower()] = v.strip()
+            te = resp_hdrs.get("transfer-encoding", "").lower()
+            if "chunked" in te:
+                chunk_buf = bytearray(rest)
+                while not _is_chunked_complete(bytes(chunk_buf)):
+                    more = upstream_tls.recv(65536)
+                    if not more:
+                        break
+                    chunk_buf.extend(more)
+                    client_tls.sendall(more)
+            elif "content-length" in resp_hdrs:
+                try:
+                    expected = max(0, int(resp_hdrs["content-length"]))
+                except ValueError:
+                    expected = 0
+                forwarded = len(rest)
+                while forwarded < expected:
+                    more = upstream_tls.recv(min(65536, expected - forwarded))
+                    if not more:
+                        break
+                    client_tls.sendall(more)
+                    forwarded += len(more)
+            else:
+                while True:
+                    more = upstream_tls.recv(65536)
+                    if not more:
+                        break
+                    client_tls.sendall(more)
         return status, via, connect_target
     finally:
         upstream_tls.close()
@@ -826,11 +1088,10 @@ class SplitTLSServer:
         for th in self.config.server.target_hosts:
             try:
                 ip = resolve_real_ip(th, timeout=2.5)
-                if ip:
-                    note = " (proxy fake-ip)" if is_fake_ip(ip) else ""
-                    _emit_log(self.log_fn, f"[Split-TLS] pre-resolved real IP for {th}: {ip}{note}")
+                if ip and is_public_ip(ip):
+                    _emit_log(self.log_fn, f"[Split-TLS] pre-resolved public IP for {th}: {ip}")
                 else:
-                    _emit_log(self.log_fn, f"[Split-TLS] warning: could not pre-resolve non-loopback IP for {th}")
+                    _emit_log(self.log_fn, f"[Split-TLS] warning: could not pre-resolve verified public IP for {th}")
             except Exception as exc:
                 _emit_log(self.log_fn, f"[Split-TLS] DNS warm-up failed for {th}: {exc}")
 
@@ -896,6 +1157,7 @@ class SplitTLSServer:
                             )
                             return
 
+                        self_ports = (bridge.config.server.socks5_port, bridge.port or bridge.config.server.split_tls_port)
                         # Non-intercepted path: WebSocket Upgrade tunnel
                         if headers.get("upgrade", "").lower() == "websocket" and bridge.passthrough_fn is None:
                             try:
@@ -903,6 +1165,7 @@ class SplitTLSServer:
                                     tls_conn, req_host, target, headers, body,
                                     proxy_url=bridge.proxy_url,
                                     dns_resolver=bridge.dns_resolver,
+                                    ignore_proxy_ports=self_ports,
                                 )
                                 dt_ms = int((time.monotonic() - t0) * 1000)
                                 _emit_log(
@@ -933,6 +1196,7 @@ class SplitTLSServer:
                             proxy_url=bridge.proxy_url,
                             dns_resolver=bridge.dns_resolver,
                             stream_to=tls_conn,
+                            ignore_proxy_ports=self_ports,
                         )
                         if not streamed:
                             _send_http_response(
@@ -974,6 +1238,19 @@ class SplitTLSServer:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    """Read exactly n bytes from sock, raising EOFError if peer closes early."""
+    if n <= 0:
+        return b""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError(f"unexpected EOF while reading {n} bytes (got {len(buf)})")
+        buf.extend(chunk)
+    return bytes(buf)
 
 
 def _pipe_sockets(a: socket.socket, b: socket.socket) -> None:
@@ -1021,42 +1298,47 @@ class Socks5ProxyServer:
                 cli = self.request
                 cli.settimeout(30.0)
                 upstream: socket.socket | None = None
+                connected = False
                 try:
-                    hdr = cli.recv(2)
-                    if len(hdr) < 2 or hdr[0] != 5:
+                    hdr = _recv_exact(cli, 2)
+                    if hdr[0] != 5:
                         return
                     nmethods = hdr[1]
-                    cli.recv(nmethods)
+                    _recv_exact(cli, nmethods)
                     cli.sendall(b"\x05\x00")  # NO AUTH
 
-                    req = cli.recv(4)
-                    if len(req) < 4 or req[0] != 5 or req[1] != 1:
+                    req = _recv_exact(cli, 4)
+                    if req[0] != 5 or req[1] != 1:
                         cli.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
                         return
                     atyp = req[3]
                     if atyp == 1:  # IPv4
-                        dst_host = socket.inet_ntoa(cli.recv(4))
+                        dst_host = socket.inet_ntoa(_recv_exact(cli, 4))
                     elif atyp == 3:  # Domain
-                        dlen = cli.recv(1)[0]
-                        dst_host = cli.recv(dlen).decode("utf-8", errors="ignore")
+                        dlen = _recv_exact(cli, 1)[0]
+                        dst_host = _recv_exact(cli, dlen).decode("utf-8", errors="ignore")
                     elif atyp == 4:  # IPv6
-                        dst_host = socket.inet_ntop(socket.AF_INET6, cli.recv(16))
+                        dst_host = socket.inet_ntop(socket.AF_INET6, _recv_exact(cli, 16))
                     else:
                         return
-                    dst_port = struct.unpack("!H", cli.recv(2))[0]
+                    dst_port = struct.unpack("!H", _recv_exact(cli, 2))[0]
 
                     real_host, real_port = proxy._resolve_destination(dst_host, dst_port)
                     upstream = socket.create_connection((real_host, real_port), timeout=10.0)
                     cli.settimeout(300.0)
                     upstream.settimeout(300.0)
                     cli.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                    connected = True
                     _pipe_sockets(cli, upstream)
+                except EOFError:
+                    return
                 except OSError as exc:
                     _emit_log(proxy.log_fn, f"[SOCKS5] error: {exc}")
-                    try:
-                        cli.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
-                    except OSError:
-                        pass
+                    if not connected:
+                        try:
+                            cli.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+                        except OSError:
+                            pass
                 finally:
                     if upstream is not None:
                         upstream.close()

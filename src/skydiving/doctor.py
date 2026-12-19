@@ -209,7 +209,8 @@ def run_skydive_e2e_check(
         _add("port_443_forward", f"443 端口转发（:{forward_port} -> :{tls_port}）", "fail", f"127.0.0.1:{forward_port} 未监听（Skydive 会直接报无法连接）", detail="macOS PF 对回环流量常常不触发，需启动 Skydiving 回环转发守护进程。", hint="在菜单栏点击「一键接管流量（信任 CA + Hosts + 443 转发）」。")
 
     # 7. Real upstream DNS bypass & proxy detection
-    proxy = detect_https_proxy(host, env=env_map, platform_name=plat)
+    self_ports = (config.server.socks5_port, config.server.split_tls_port)
+    proxy = detect_https_proxy(host, env=env_map, platform_name=plat, ignore_ports=self_ports)
     real_ips = resolve_real_ips(
         host,
         dns_servers=dns_servers,
@@ -218,14 +219,16 @@ def run_skydive_e2e_check(
         timeout=2.5,
         env=env_map,
         platform_name=plat,
+        proxy=proxy,
     )
     proxy_desc = f"{proxy[0]}://{proxy[1]}:{proxy[2]}" if proxy else "未检测到系统代理"
     if real_ips:
-        _add("upstream_dns_bypass", f"真实上游 DNS 绕过（{host}）", "pass", f"成功绕过 Hosts 解析到 {real_ips[0]}", detail=f"候选 IP: {', '.join(real_ips[:4])} | 代理: {proxy_desc}")
+        via_note = f"（经代理 DoH {proxy_desc}）" if (proxy and allow_doh) else ""
+        _add("upstream_dns_bypass", f"真实上游 DNS 绕过（{host}）", "pass", f"成功绕过 Hosts 解析到公网 IP {real_ips[0]}{via_note}", detail=f"候选公网 IP: {', '.join(real_ips[:4])} | 代理: {proxy_desc}")
     elif proxy:
-        _add("upstream_dns_bypass", f"真实上游 DNS 绕过（{host}）", "warn", f"直连 DNS 不可用，但检测到代理 {proxy_desc}", detail="若代理运行在本机，建议确保 UDP 53/DoH 可解析真实 IP 以防本机代理回环。", hint="必要时可在环境变量设置 SKYDIVING_UPSTREAM_IP。")
+        _add("upstream_dns_bypass", f"真实上游 DNS 绕过（{host}）", "warn", f"未解析到公网 IP（可能仅存在 Fake-IP/污染 DNS），但检测到上游代理 {proxy_desc}", detail="已拒绝缓存 198.18.0.0/15 Fake-IP 与私网地址；若代理运行在本机，建议确保 DoH 可经代理解析真实公网 IP。", hint="检查代理网络连通性或在环境变量设置 SKYDIVING_UPSTREAM_IP。")
     else:
-        _add("upstream_dns_bypass", f"真实上游 DNS 绕过（{host}）", "fail", "无法绕过 /etc/hosts 解析真实上游 IP，也未检测到代理", detail="非拦截 ChatGPT 请求将触发自环保护返回 502。", hint="检查网络/DNS（UDP 53 或 DoH）或配置 HTTPS_PROXY / SKYDIVING_UPSTREAM_IP。")
+        _add("upstream_dns_bypass", f"真实上游 DNS 绕过（{host}）", "fail", "无法绕过 /etc/hosts 解析真实公网 IP（可能仅存在 Fake-IP 或 DNS 污染），且未检测到代理", detail="已拒绝 Fake-IP/私网地址以防止 TLS EOF 与自环，非拦截 ChatGPT 请求将返回 502。", hint="检查加密 DoH / 公共 DNS 连通性，或配置 HTTPS_PROXY / SKYDIVING_UPSTREAM_IP。")
 
     # 8. Primary text model config (secret-free)
     p_slot = config.dual_model.primary

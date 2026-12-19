@@ -13,6 +13,7 @@ import os
 import signal
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -261,10 +262,11 @@ def _relay_one_way(src: socket.socket, dst: socket.socket) -> None:
     except OSError:
         pass
     finally:
-        try:
-            dst.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+        if not isinstance(dst, ssl.SSLSocket):
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
 
 
 def _make_server_class(family: socket.AddressFamily) -> type[socketserver.ThreadingMixIn]:

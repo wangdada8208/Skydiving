@@ -234,7 +234,7 @@ function Show-SettingsDialog {
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.1.4). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v0.1.5). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application
@@ -263,7 +263,7 @@ try {
 
         $miUpdate = $menu.Items.Add((T "检查更新" "Check for Updates"))
         $miUpdate.Add_Click({
-            $cur = "0.1.4"
+            $cur = "0.1.5"
             $pForm = New-Object System.Windows.Forms.Form
             $pForm.Text = T "Skydiving 更新" "Skydiving Update"
             $pForm.Size = New-Object System.Drawing.Size(420, 140)

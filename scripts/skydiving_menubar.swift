@@ -175,6 +175,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         chkDual.target = self
         chkDual.action = #selector(dualToggled)
 
+        for tf in [txtBaseURL, txtPrimary, txtApiKey, txtSecondary] {
+            tf.isEditable = true
+            tf.isSelectable = true
+        }
         txtBaseURL.placeholderString = "https://api.example.com/v1"
         txtPrimary.placeholderString = "your-primary-model"
         txtSecondary.placeholderString = "your-secondary-model"
@@ -455,7 +459,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.1.4). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.1.5). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -472,6 +476,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
             button.toolTip = "Skydiving"
         }
 
+        setupMainMenu()
         rebuildMenu()
 
         if findPython3() == nil {
@@ -494,6 +499,41 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
             return
         }
         logMessage("Status bar item initialized successfully.")
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: t("退出 Skydiving", "Quit Skydiving"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: t("编辑", "Edit"))
+        editMenu.addItem(withTitle: t("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: t("重做", "Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: t("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: t("复制", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: t("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: t("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.items.forEach { $0.target = nil }
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let winMenuItem = NSMenuItem()
+        let winMenu = NSMenu(title: t("窗口", "Window"))
+        let closeItem = NSMenuItem(title: t("关闭窗口", "Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        closeItem.target = nil
+        winMenu.addItem(closeItem)
+        winMenuItem.submenu = winMenu
+        mainMenu.addItem(winMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     private func rebuildMenu() {
@@ -629,7 +669,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.1.4"
+        return "0.1.5"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {
@@ -819,6 +859,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     @objc private func switchToZh() {
         lang = "zh"
         saveLanguage("zh")
+        setupMainMenu()
         rebuildMenu()
         settingsController?.applyLanguage("zh")
     }
@@ -826,6 +867,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     @objc private func switchToEn() {
         lang = "en"
         saveLanguage("en")
+        setupMainMenu()
         rebuildMenu()
         settingsController?.applyLanguage("en")
     }

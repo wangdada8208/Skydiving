@@ -124,6 +124,8 @@ class TestControlPanelUI(unittest.TestCase):
         self.assertIn("NSWindow", swift)
         self.assertIn("NSSecureTextField", swift)
         self.assertIn("isReleasedWhenClosed = false", swift)
+        self.assertIn("NSText.paste", swift)
+        self.assertIn("NSApp.mainMenu", swift)
         self.assertIn("System.Windows.Forms.Form", ps1)
         self.assertIn("UseSystemPasswordChar", ps1)
         self.assertEqual(ps1.count("{"), ps1.count("}"))

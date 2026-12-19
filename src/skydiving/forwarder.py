@@ -69,15 +69,24 @@ def _pid_alive(pid: int) -> bool:
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
 
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
+            ERROR_ACCESS_DENIED = 5
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
-                return False
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
             try:
-                exit_code = ctypes.c_ulong(0)
+                exit_code = wintypes.DWORD(0)
                 if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                     return int(exit_code.value) == STILL_ACTIVE
                 return False
@@ -95,6 +104,69 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _win32_pid_command_line(pid: int) -> str:
+    """Query a Windows process command line directly via NtQueryInformationProcess."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _UNICODE_STRING(ctypes.Structure):
+            _fields_ = [
+                ("Length", wintypes.USHORT),
+                ("MaximumLength", wintypes.USHORT),
+                ("Buffer", ctypes.c_void_p),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE,
+            wintypes.ULONG,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        ntdll.NtQueryInformationProcess.restype = wintypes.LONG
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        PROCESS_COMMAND_LINE_INFORMATION = 60
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            buf_size = 4096
+            for _ in range(3):
+                buf = ctypes.create_string_buffer(buf_size)
+                ret_len = wintypes.ULONG(0)
+                status = ntdll.NtQueryInformationProcess(
+                    handle,
+                    PROCESS_COMMAND_LINE_INFORMATION,
+                    buf,
+                    buf_size,
+                    ctypes.byref(ret_len),
+                )
+                if status == 0:
+                    us = _UNICODE_STRING.from_buffer(buf)
+                    if us.Buffer and us.Length > 0:
+                        return ctypes.wstring_at(us.Buffer, us.Length // 2).strip()
+                    return ""
+                needed = int(ret_len.value)
+                if needed > buf_size and needed <= 1024 * 1024:
+                    buf_size = needed
+                    continue
+                break
+            return ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
 
 
 def _pid_command_line(pid: int) -> str:
@@ -117,17 +189,22 @@ def _pid_command_line(pid: int) -> str:
         except Exception:
             pass
     elif os.name == "nt":
+        cmdline = _win32_pid_command_line(pid)
+        if cmdline:
+            return cmdline
         try:
             res = subprocess.run(
                 [
                     "powershell",
+                    "-NoLogo",
                     "-NoProfile",
+                    "-NonInteractive",
                     "-Command",
                     f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=5.0,
+                timeout=15.0,
             )
             if res.returncode == 0:
                 return res.stdout.strip()

@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .certs import create_ssl_context_for_host
-from .config import SkydivingConfig, resolve_realtime_dialect, slot_api_key_env
+from .config import SkydivingConfig, clean_url_input, resolve_realtime_dialect, slot_api_key_env
 from .dns_bypass import PassthroughLoopError, is_fake_ip, is_public_ip, open_upstream_tls_socket, resolve_real_ip
 from .forwarder import _relay_one_way
 from .providers import resolve_realtime_endpoint
@@ -247,22 +248,62 @@ def _normalize_sdp_text(sdp: str) -> str:
     return cleaned.replace("\n", "\r\n") + "\r\n"
 
 
-def _extract_sdp_from_json(body: bytes) -> str | None:
+def _find_sdp_recursive(node: Any, depth: int = 0) -> str | None:
+    if depth > 4 or not isinstance(node, dict):
+        return None
+    sdp_val = node.get("sdp")
+    if isinstance(sdp_val, str) and sdp_val.lstrip().startswith("v=0"):
+        return sdp_val
+    for val in node.values():
+        if isinstance(val, dict):
+            found = _find_sdp_recursive(val, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _extract_sdp_from_json_with_shape(body: bytes) -> tuple[str | None, str]:
+    """Extract WebRTC SDP from JSON and classify shape ('skydive_envelope' vs 'flat_sdp')."""
     try:
         obj = json.loads(body.decode("utf-8", errors="strict"))
     except Exception:
-        return None
+        return None, ""
     if not isinstance(obj, dict):
-        return None
+        return None, ""
+
+    # 1. Skydive BootstrapOfferEnvelope: {"session": {...}, "transport": {"type": "webrtc", "sdp": "v=0..."}}
+    transport = obj.get("transport")
+    if isinstance(transport, dict):
+        t_candidates: list[Any] = [transport.get("sdp"), transport.get("offer")]
+        if isinstance(transport.get("offer"), dict):
+            t_candidates.append(transport["offer"].get("sdp"))
+        for cand in t_candidates:
+            if isinstance(cand, str) and cand.lstrip().startswith("v=0"):
+                return cand, "skydive_envelope"
+
+    # 2. Flat & common nested JSON shapes
     candidates: list[Any] = [obj.get("sdp"), obj.get("offer")]
-    for nested_key in ("offer", "sessionDescription", "session_description", "data"):
+    for nested_key in ("offer", "sessionDescription", "session_description", "data", "session", "webrtc"):
         nested = obj.get(nested_key)
         if isinstance(nested, dict):
             candidates.append(nested.get("sdp"))
+            candidates.append(nested.get("offer"))
+            if isinstance(nested.get("transport"), dict):
+                candidates.append(nested["transport"].get("sdp"))
     for cand in candidates:
         if isinstance(cand, str) and cand.lstrip().startswith("v=0"):
-            return cand
-    return None
+            return cand, "flat_sdp"
+
+    # 3. Bounded recursive fallback for deeply nested custom wrappers
+    found = _find_sdp_recursive(obj)
+    if found is not None:
+        return found, ("skydive_envelope" if isinstance(transport, dict) else "flat_sdp")
+    return None, ""
+
+
+def _extract_sdp_from_json(body: bytes) -> str | None:
+    sdp, _ = _extract_sdp_from_json_with_shape(body)
+    return sdp
 
 
 def _extract_sdp_from_multipart(body: bytes, content_type: str) -> str | None:
@@ -313,10 +354,11 @@ def _prepare_realtime_offer(
     *,
     dialect: str = "",
     method: str = "POST",
-) -> tuple[bytes, dict[str, str], bool, str]:
+) -> tuple[bytes, dict[str, str], str, str]:
     """Prepare WebRTC offer body & headers for the target realtime upstream.
 
-    Returns (fwd_body, fwd_headers, wrap_answer_as_json, translation_mode).
+    Returns (fwd_body, fwd_headers, answer_wrap_mode, translation_mode).
+    answer_wrap_mode is '' (raw), 'flat_sdp', or 'skydive_envelope'.
     """
     eff_dialect = dialect or resolve_realtime_dialect(endpoint)
     req_method = (method or "POST").upper()
@@ -335,11 +377,11 @@ def _prepare_realtime_offer(
     if req_method in _BODYLESS_METHODS:
         if in_ct:
             fwd_headers["Content-Type"] = in_ct
-        return b"", fwd_headers, False, f"{eff_dialect}:bodyless"
+        return b"", fwd_headers, "", f"{eff_dialect}:bodyless"
 
     if eff_dialect == "passthrough":
         fwd_headers["Content-Type"] = in_ct or "application/json"
-        return body, fwd_headers, False, "passthrough"
+        return body, fwd_headers, "", "passthrough"
 
     decoded_body, was_decompressed = _decompress_request_body(body, headers.get("content-encoding", ""))
 
@@ -352,24 +394,24 @@ def _prepare_realtime_offer(
         sdp_bytes = _normalize_sdp_text(decoded_body.decode("utf-8", errors="replace")).encode("utf-8")
         fwd_headers["Content-Type"] = "application/sdp"
         _ensure_sdp_accept()
-        return sdp_bytes, fwd_headers, False, "raw_sdp_normalized"
+        return sdp_bytes, fwd_headers, "", "raw_sdp_normalized"
 
     if mode in ("raw_sdp", "realtime_calls") and (in_ct_base == "application/json" or decoded_body.lstrip().startswith(b"{")):
-        sdp = _extract_sdp_from_json(decoded_body)
+        sdp, wrap_shape = _extract_sdp_from_json_with_shape(decoded_body)
         if sdp is not None:
             fwd_headers["Content-Type"] = "application/sdp"
             _ensure_sdp_accept()
-            return _normalize_sdp_text(sdp).encode("utf-8"), fwd_headers, True, "json_to_sdp"
+            return _normalize_sdp_text(sdp).encode("utf-8"), fwd_headers, wrap_shape, "json_to_sdp"
 
     if mode == "raw_sdp" and in_ct_base == "multipart/form-data":
         sdp = _extract_sdp_from_multipart(decoded_body, in_ct)
         if sdp is not None:
             fwd_headers["Content-Type"] = "application/sdp"
             _ensure_sdp_accept()
-            return _normalize_sdp_text(sdp).encode("utf-8"), fwd_headers, False, "multipart_to_sdp"
+            return _normalize_sdp_text(sdp).encode("utf-8"), fwd_headers, "", "multipart_to_sdp"
 
     fwd_headers["Content-Type"] = in_ct or "application/json"
-    return decoded_body, fwd_headers, False, ("decompressed" if was_decompressed else "passthrough")
+    return decoded_body, fwd_headers, "", ("decompressed" if was_decompressed else "passthrough")
 
 
 def _log_realtime_error(
@@ -417,7 +459,7 @@ def _handle_skydive_request_full(
     primary_prov = config.providers[config.dual_model.primary.provider]
 
     if path == "/healthz":
-        rt_url = (config.realtime.upstream_url or "").strip()
+        rt_url = clean_url_input(config.realtime.upstream_url)
         rt_source, _, rt_val = config.realtime.active_key_info(primary_key_env=primary_env, env=env)
         st, rsn, data, ct = _json_response(200, "OK", {
             "ok": True,
@@ -466,7 +508,7 @@ def _handle_skydive_request_full(
                 }
             })
             return st, rsn, data, ct, []
-        rt_url = (config.realtime.upstream_url or "").strip()
+        rt_url = clean_url_input(config.realtime.upstream_url)
         if not rt_url:
             st, rsn, data, ct = _json_response(501, "Not Implemented", {
                 "error": {
@@ -518,7 +560,7 @@ def _handle_skydive_request_full(
             preset=config.realtime.preset,
         )
         req_method = (method or "POST").upper()
-        fwd_body, fwd_headers, wrap_answer_as_json, translation = _prepare_realtime_offer(
+        fwd_body, fwd_headers, answer_wrap_mode, translation = _prepare_realtime_offer(
             endpoint, headers, body, dialect=dialect, method=req_method
         )
         in_ct = headers.get("content-type", "")
@@ -533,6 +575,7 @@ def _handle_skydive_request_full(
         secrets = (rt_token,) if rt_token else ()
         try:
             extra_hdrs: list[tuple[str, str]] = []
+            upstream_session_id = ""
             if realtime_opener is not None:
                 st, ct, resp_body = realtime_opener(endpoint, fwd_body, fwd_headers)
                 reason = "OK" if 200 <= st < 300 else "Upstream Error"
@@ -545,8 +588,56 @@ def _handle_skydive_request_full(
                     ct = resp.headers.get("Content-Type", "application/json")
                     if loc := resp.headers.get("Location"):
                         extra_hdrs.append(("Location", loc))
+                        loc_tail = loc.rstrip("/").rsplit("/", 1)[-1].strip()
+                        if loc_tail:
+                            upstream_session_id = loc_tail
+                    if not upstream_session_id:
+                        upstream_session_id = (
+                            resp.headers.get("OpenAI-Session-Id")
+                            or resp.headers.get("X-Request-Id")
+                            or ""
+                        ).strip()
                     resp_body = resp.read()
-            if 200 <= st < 300 and wrap_answer_as_json and (_looks_like_sdp(resp_body) or "application/sdp" in (ct or "").lower()):
+            if 200 <= st < 300 and answer_wrap_mode == "skydive_envelope":
+                if _looks_like_sdp(resp_body) or "application/sdp" in (ct or "").lower():
+                    sdp_answer = _normalize_sdp_text(resp_body.decode("utf-8", errors="replace"))
+                    sid = upstream_session_id or f"sess_{uuid.uuid4().hex[:16]}"
+                    resp_body = json.dumps(
+                        {
+                            "session": {"id": sid},
+                            "transport": {"type": "webrtc", "sdp": sdp_answer},
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    ct = "application/json"
+                    st, reason = 201, "Created"
+                else:
+                    try:
+                        ans_obj = json.loads(resp_body.decode("utf-8", errors="strict"))
+                    except Exception:
+                        ans_obj = None
+                    if isinstance(ans_obj, dict):
+                        if isinstance(ans_obj.get("transport"), dict) and isinstance(ans_obj["transport"].get("sdp"), str):
+                            if st == 200:
+                                st, reason = 201, "Created"
+                        else:
+                            ans_sdp, _ = _extract_sdp_from_json_with_shape(resp_body)
+                            if ans_sdp is not None:
+                                sess_obj = ans_obj.get("session") if isinstance(ans_obj.get("session"), dict) else {}
+                                sid = (
+                                    str(sess_obj.get("id") or ans_obj.get("id") or upstream_session_id or "").strip()
+                                    or f"sess_{uuid.uuid4().hex[:16]}"
+                                )
+                                resp_body = json.dumps(
+                                    {
+                                        "session": {"id": sid},
+                                        "transport": {"type": "webrtc", "sdp": _normalize_sdp_text(ans_sdp)},
+                                    },
+                                    ensure_ascii=False,
+                                ).encode("utf-8")
+                                ct = "application/json"
+                                st, reason = 201, "Created"
+            elif 200 <= st < 300 and answer_wrap_mode == "flat_sdp" and (_looks_like_sdp(resp_body) or "application/sdp" in (ct or "").lower()):
                 sdp_answer = resp_body.decode("utf-8", errors="replace")
                 resp_body = json.dumps({"sdp": sdp_answer, "type": "answer"}, ensure_ascii=False).encode("utf-8")
                 ct = "application/json"

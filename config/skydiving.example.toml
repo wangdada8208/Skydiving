@@ -1,0 +1,86 @@
+# Skydiving Default Configuration
+# Core principle: Official unmodified Skydive.app shell, zero binary patching.
+# Default mode: Primary + Secondary dual-model routing.
+
+[server]
+host = "127.0.0.1"
+port = 8765
+split_tls_port = 8443
+socks5_port = 1086
+intercept_process = "Skydive"
+target_hosts = ["chatgpt.com"]
+request_timeout_seconds = 120
+json_logs = false
+
+[dual_model]
+enabled = true
+escalate_on_error = true
+escalate_on_low_confidence = 0.65
+max_secondary_retries = 1
+
+# Primary model (主模型): planning, complex reasoning, UI/screen strategy, error recovery
+[dual_model.primary]
+provider = "gemini"
+model = "gemini-4-neon"
+thinking_level = "high"          # valid for gemini-4-neon: low | medium | high | xhigh (NO minimal!)
+max_output_tokens = 65536
+timeout_seconds = 300
+
+# Secondary model (副模型): fast action execution, code/text edits, routine tool calls, parallel subtasks
+[dual_model.secondary]
+provider = "gemini"
+model = "gemini-helium"
+thinking_level = "medium"        # valid for gemini-helium: minimal | low | medium | high | xhigh
+max_output_tokens = 65536
+timeout_seconds = 120
+
+[routing]
+state_dir = "./state"
+hosts_file = "/etc/hosts"
+pf_anchor = "com.skydiving.local"
+pf_anchor_file = "/etc/pf.anchors/com.skydiving.local"
+ca_cert_path = "~/.local/share/skydiving-certs/skydiving-ca.pem"
+dry_run_default = true
+
+[trace]
+enabled = true
+dir = "./logs/traces"
+max_sessions = 50
+redact_secrets = true
+
+# Provider registry (swap or override primary/secondary providers cleanly without code changes)
+[providers.gemini]
+kind = "gemini_interactions"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+supports_thought_signatures = true
+
+[providers.openai]
+kind = "openai_compatible"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+default_model = "gpt-4.1"
+
+[providers.deepseek]
+kind = "openai_compatible"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+default_model = "deepseek-chat"
+
+[providers.qwen]
+kind = "openai_compatible"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key_env = "DASHSCOPE_API_KEY"
+default_model = "qwen-max"
+
+[providers.kimi]
+kind = "openai_compatible"
+base_url = "https://api.moonshot.cn/v1"
+api_key_env = "MOONSHOT_API_KEY"
+default_model = "kimi-k2"
+
+[providers.ollama]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434"
+api_key_env = ""
+default_model = "qwen2.5vl:7b"

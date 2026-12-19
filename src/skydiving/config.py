@@ -191,6 +191,7 @@ class ServerConfig:
     split_tls_port: int = 8443
     socks5_port: int = 1086
     intercept_process: str = "Skydive"
+    per_process_passthrough: bool = True
     target_hosts: tuple[str, ...] = ("chatgpt.com",)
     request_timeout_seconds: int = 120
     json_logs: bool = False
@@ -222,9 +223,28 @@ REALTIME_VOICE_MODEL_PRESETS = (
 
 REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
     {
+        "id": "skybridge_agent",
+        "label": "Skydive / SkyBridge Agent Server",
+        "subtitle": "完整兼容 skydive-events（推荐 Skydive.app）",
+        "default_transport": "webrtc",
+        "transports": ["webrtc", "http"],
+        "host_label": "Agent Server 地址（默认本机 8765）",
+        "host_placeholder": "http://127.0.0.1:8765",
+        "default_host": "http://127.0.0.1:8765",
+        "models": ["omni-deepseek-cascade", "skydive-agent"],
+        "models_fetch_kind": "openai_compatible",
+        "models_fetch_base": "",
+        "skydive_compat": "推荐：采用 passthrough 方言完整透传 Skydive BootstrapOfferEnvelope JSON，原生支持 skydive-events 预协商 DataChannel (id=0) + session.created + H.264/Opus（如 OpenGCUA/SkyBridge 的 omni-deepseek-cascade）。",
+        "steps": [
+            "启动兼容 Skydive 协议的 Agent Server（例如 OpenGCUA/SkyBridge 默认监听 http://127.0.0.1:8765）。",
+            "保持默认地址或填写远端 Agent Server 地址（透传完整 BootstrapOfferEnvelope，不改写为 raw SDP）。",
+            "点击「保存语音设置」与「测试语音连接」验证 Agent Server 可达性。",
+        ],
+    },
+    {
         "id": "openai_realtime",
         "label": "OpenAI Realtime",
-        "subtitle": "官方实时语音（WebRTC / WebSocket）",
+        "subtitle": "官方实时语音（oai-events，非 skydive-events）",
         "default_transport": "webrtc",
         "transports": ["webrtc", "websocket"],
         "host_label": "API Host（默认官方）",
@@ -233,17 +253,17 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": ["gpt-realtime", "gpt-4o-realtime-preview", "gpt-4o-mini-realtime-preview"],
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "https://api.openai.com/v1",
-        "skydive_compat": "WebRTC 模式可直接承接 Skydive /realtime/sd 信令；WebSocket 模式适合直连测试或 WS 客户端。",
+        "skydive_compat": "注意协议差异：OpenAI Realtime 端点使用 oai-events，未实现 Skydive 所需的 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus），因此 Skydive.app 在 201 Created 后会断开并重试；如需 Skydive 完整音视频交互，请切到「Skydive / SkyBridge Agent Server」预设。",
         "steps": [
-            "选择传输协议：Skydive 桌面端推荐 WebRTC，兼容客户端可选 WebSocket。",
+            "选择传输协议：HTTP WebRTC 或 WebSocket（适合直连测试或 oai-events 客户端）。",
             "密钥可复用主服务商 OPENAI_API_KEY，或切换到独立语音密钥。",
-            "点击「拉取语音模型」或选择常用模型，然后点「测试语音连接」。",
+            "注意：Skydive.app 需要 skydive-events Agent Server（如 OpenGCUA/SkyBridge），直连 OpenAI Realtime 仅完成 SDP 交换后会断开重试。",
         ],
     },
     {
         "id": "openai_compat",
         "label": "OpenAI 兼容中转",
-        "subtitle": "任意兼容 /v1/realtime 的中转网关",
+        "subtitle": "兼容 /v1/realtime 的中转网关（oai-events）",
         "default_transport": "webrtc",
         "transports": ["webrtc", "websocket"],
         "host_label": "中转站地址（Base URL）",
@@ -252,7 +272,7 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": ["gpt-realtime", "gpt-4o-realtime-preview", "qwen3.8-omni-flash-realtime"],
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "",
-        "skydive_compat": "会自动补全 /v1/realtime?model=...，不会破坏已有的 query 参数。",
+        "skydive_compat": "会自动补全 /v1/realtime?model=...。注意：若上游仅实现 oai-events 而非 skydive-events (id=0 DataChannel)，Skydive.app 在 201 Created 后会断开并重试，请改用「Skydive / SkyBridge Agent Server」。",
         "steps": [
             "填写中转站地址（如 https://你的中转域名/v1 或 wss://.../v1/realtime）。",
             "如中转站和主文本模型同一家，直接选择「复用主服务商密钥」。",
@@ -281,7 +301,7 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
     {
         "id": "bailian_cn",
         "label": "阿里云百炼 · 北京",
-        "subtitle": "Qwen Omni WebRTC 实时语音（国内）",
+        "subtitle": "Qwen Omni WebRTC（oai-events，非 skydive-events）",
         "default_transport": "webrtc",
         "transports": ["webrtc"],
         "host_label": "业务空间 ID 或域名",
@@ -290,17 +310,17 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": list(REALTIME_VOICE_MODEL_PRESETS),
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "skydive_compat": "直接兼容 WebRTC 信令，Skydiving 会保留 ?model=... 不再误拼 /realtime/sd。",
+        "skydive_compat": "注意协议差异：百炼原生 WebRTC 端点使用 oai-events，未实现 Skydive 所需的 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus），Skydive.app 在 201 Created 后会断开重试；如需 Skydive 正常通话，请接入 OpenGCUA/SkyBridge 并选择「Skydive / SkyBridge Agent Server」预设。",
         "steps": [
             "在阿里云百炼控制台（北京地域）复制业务空间 ID（形如 llm-xxx）或完整接入域名。",
             "选择或输入 Qwen Omni Realtime 模型，并填写百炼 API Key（可独立填写以免影响主模型）。",
-            "点击「保存语音设置」与「测试语音连接」验证鉴权与端点可达性。",
+            "注意：直连百炼仅适用于 oai-events 连通测试；Skydive.app 需经 SkyBridge 等 Agent Server 桥接 skydive-events。",
         ],
     },
     {
         "id": "bailian_intl",
         "label": "阿里云百炼 · 新加坡",
-        "subtitle": "Qwen Omni WebRTC 实时语音（国际）",
+        "subtitle": "Qwen Omni WebRTC（oai-events，非 skydive-events）",
         "default_transport": "webrtc",
         "transports": ["webrtc"],
         "host_label": "业务空间 ID 或域名",
@@ -309,11 +329,11 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": list(REALTIME_VOICE_MODEL_PRESETS),
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-        "skydive_compat": "直接兼容 WebRTC 信令，Skydiving 会保留 ?model=... 不再误拼 /realtime/sd。",
+        "skydive_compat": "注意协议差异：百炼原生 WebRTC 端点使用 oai-events，未实现 Skydive 所需的 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus），Skydive.app 在 201 Created 后会断开重试；如需 Skydive 正常通话，请接入 OpenGCUA/SkyBridge 并选择「Skydive / SkyBridge Agent Server」预设。",
         "steps": [
             "在阿里云百炼国际站（新加坡地域）复制业务空间 ID（形如 llm-xxx）或完整接入域名。",
             "选择或输入 Qwen Omni Realtime 模型，填写国际站 API Key。",
-            "点击「保存语音设置」与「测试语音连接」。",
+            "注意：直连百炼仅适用于 oai-events 连通测试；Skydive.app 需经 SkyBridge 等 Agent Server 桥接 skydive-events。",
         ],
     },
     {
@@ -359,6 +379,12 @@ def build_realtime_url(
     m = _TRAILING_MD_CORRUPTION_RE.sub("", (model or "").strip()).strip()
     if p == "custom":
         return clean_url_input(custom_url)
+
+    if p == "skybridge_agent":
+        raw = clean_url_input(host_or_workspace).rstrip("/") or "http://127.0.0.1:8765"
+        if "://" not in raw:
+            raw = "http://" + raw
+        return raw
 
     region = {"bailian_cn": "cn-beijing", "bailian_intl": "ap-southeast-1"}.get(p)
     if region:
@@ -460,6 +486,8 @@ def resolve_realtime_dialect(
         if detected and detected != "custom":
             eff_preset = detected
 
+    if eff_preset == "skybridge_agent":
+        return "passthrough"
     if eff_preset in ("openai_realtime", "openai_compat"):
         return "openai_webrtc"
     if eff_preset in ("bailian_cn", "bailian_intl"):
@@ -624,6 +652,7 @@ class SkydivingConfig:
             "server": {**self.server.__dict__, "target_hosts": list(self.server.target_hosts)} if hasattr(self.server, "__dict__") else {
                 "host": self.server.host, "port": self.server.port, "split_tls_port": self.server.split_tls_port,
                 "socks5_port": self.server.socks5_port, "intercept_process": self.server.intercept_process,
+                "per_process_passthrough": self.server.per_process_passthrough,
                 "target_hosts": list(self.server.target_hosts), "request_timeout_seconds": self.server.request_timeout_seconds,
                 "json_logs": self.server.json_logs,
             },
@@ -831,7 +860,8 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
     if srv := raw.get("server"):
         _copy_fields(cfg.server, srv, {
             "host": str, "port": int, "split_tls_port": int, "socks5_port": int,
-            "intercept_process": str, "request_timeout_seconds": int, "json_logs": bool,
+            "intercept_process": str, "per_process_passthrough": bool,
+            "request_timeout_seconds": int, "json_logs": bool,
         })
         if "target_hosts" in srv:
             cfg.server.target_hosts = tuple(str(h).strip() for h in srv["target_hosts"] if str(h).strip())
@@ -897,6 +927,12 @@ def _apply_env(cfg: SkydivingConfig, env: dict[str, str]) -> None:
         cfg.realtime.host = clean_url_input(v)
     if v := env.get("SKYDIVING_REALTIME_DIALECT"):
         cfg.realtime.dialect = v.strip().lower()
+    if v := env.get("SKYDIVING_PER_PROCESS_PASSTHROUGH"):
+        low_v = v.strip().lower()
+        if low_v in ("1", "true", "yes", "on"):
+            cfg.server.per_process_passthrough = True
+        elif low_v in ("0", "false", "no", "off"):
+            cfg.server.per_process_passthrough = False
     mapping: tuple[tuple[str, Any, str, Any], ...] = (
         ("SKYDIVING_HOST", cfg.server, "host", str.strip),
         ("SKYDIVING_PORT", cfg.server, "port", int),

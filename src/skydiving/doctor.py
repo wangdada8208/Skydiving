@@ -21,6 +21,7 @@ from .config import (
     SkydivingConfig,
     is_placeholder_secret,
     load_effective_env,
+    resolve_realtime_dialect,
     slot_api_key_env,
     slot_base_url,
 )
@@ -251,19 +252,29 @@ def run_skydive_e2e_check(
     # 9. Realtime voice model config (secret-free)
     rt_url = (config.realtime.upstream_url or "").strip()
     rt_source, rt_active_env, rt_active_val = config.realtime.active_key_info(primary_key_env=p_key_env, env=env_map)
+    rt_dialect = resolve_realtime_dialect(rt_url, preset=config.realtime.preset, dialect=config.realtime.dialect) if rt_url else "passthrough"
     if config.realtime.voice_mode == "off":
         _add("voice_model", "实时语音模型配置", "warn", "语音模式已关闭（仅文本）", hint="如需 Skydive 语音通话，请在「语音模型」页切换为自动或 WebRTC 直连。")
     elif not rt_url:
-        _add("voice_model", "实时语音模型配置", "fail", "未配置实时语音端点（Skydive 会提示 Couldn't start voice）", detail=f"voice_mode={config.realtime.voice_mode}", hint="请在「语音模型」页选择 OpenAI Realtime / 百炼 / 兼容中转，保存后点「测试语音连接」。")
+        _add("voice_model", "实时语音模型配置", "fail", "未配置实时语音端点（Skydive 会提示 Couldn't start voice）", detail=f"voice_mode={config.realtime.voice_mode}", hint="请在「语音模型」页选择「Skydive / SkyBridge Agent Server」预设（默认 http://127.0.0.1:8765）或自定义端点。")
     else:
         scheme = urllib.parse.urlsplit(rt_url).scheme.lower()
         is_local = (urllib.parse.urlsplit(rt_url).hostname or "") in ("127.0.0.1", "localhost", "::1")
         if scheme in ("ws", "wss"):
-            _add("voice_model", "实时语音模型配置", "warn", f"已配置 WebSocket 端点（{config.realtime.model or '未填模型'}）", detail=f"key_source={rt_source} | key_configured={bool(rt_active_val)}", hint="Skydive 桌面端发送 HTTP WebRTC 信令（/realtime/sd），纯 WebSocket 端点需配合 WebRTC 网关或切到 HTTPS WebRTC 预设。")
+            _add("voice_model", "实时语音模型配置", "warn", f"已配置 WebSocket 端点（{config.realtime.model or '未填模型'}）", detail=f"key_source={rt_source} | key_configured={bool(rt_active_val)}", hint="Skydive 桌面端发送 HTTP WebRTC 信令（/realtime/sd），纯 WebSocket 端点需配合 WebRTC 网关或切到「Skydive / SkyBridge Agent Server」预设。")
         elif not rt_active_val and not is_local:
             _add("voice_model", "实时语音模型配置", "fail", f"已填语音端点，但密钥未配置（{rt_active_env}）", detail=f"model={config.realtime.model}", hint="请在「语音模型」页复用主密钥或填写独立语音密钥。")
+        elif rt_dialect in ("openai_webrtc", "bailian_webrtc"):
+            _add(
+                "voice_model",
+                "实时语音模型配置",
+                "warn",
+                f"已配置 {rt_dialect} 端点，但存在 skydive-events 协议不兼容风险（{config.realtime.model or '已配端点'}）",
+                detail=f"preset={config.realtime.preset or 'custom'} | dialect={rt_dialect} | key_source={rt_source}",
+                hint="Skydive.app 需要支持 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus）的 Agent Server；直连 OpenAI Realtime / 阿里云百炼（oai-events）会在 201 Created 后断开并重试。推荐切到「Skydive / SkyBridge Agent Server」预设（如 OpenGCUA/SkyBridge http://127.0.0.1:8765）。",
+            )
         else:
-            _add("voice_model", "实时语音模型配置", "pass", f"WebRTC HTTPS 已就绪（{config.realtime.model or '已配端点'}）", detail=f"preset={config.realtime.preset or 'custom'} | key_source={rt_source}")
+            _add("voice_model", "实时语音模型配置", "pass", f"WebRTC 端点已就绪（{config.realtime.model or 'passthrough'}）", detail=f"preset={config.realtime.preset or 'custom'} | dialect={rt_dialect} | key_source={rt_source}")
 
     fail_count = sum(1 for c in checks if c["status"] == "fail")
     warn_count = sum(1 for c in checks if c["status"] == "warn")
@@ -347,6 +358,17 @@ def run_doctor(
 
     primary_env = slot_api_key_env(config, config.dual_model.primary)
     rt_source, rt_active_env, rt_active_val = config.realtime.active_key_info(primary_key_env=primary_env, env=env_map)
+    rt_dialect = resolve_realtime_dialect(
+        config.realtime.upstream_url,
+        preset=config.realtime.preset,
+        dialect=config.realtime.dialect,
+    ) if config.realtime.upstream_url.strip() else "passthrough"
+    if config.realtime.voice_mode != "off" and rt_dialect in ("openai_webrtc", "bailian_webrtc"):
+        notes.append(
+            f"Realtime dialect '{rt_dialect}' speaks oai-events rather than Skydive's skydive-events "
+            "(pre-negotiated DataChannel id=0 + session.created + H.264/Opus); Skydive.app will drop and retry "
+            "after 201 Created unless pointed at a Skydive-compatible Agent Server (e.g. skybridge_agent preset on http://127.0.0.1:8765)."
+        )
     ca_info = inspect_ca_cert(ca_p) if ca_p.is_file() else {"exists": False, "path": str(ca_p)}
     leaf_info = inspect_leaf_cert(leaf_p, expected_host=primary_host) if leaf_p.is_file() else {"exists": False, "path": str(leaf_p)}
     trust_info = verify_cert_system_trust(
@@ -390,6 +412,7 @@ def run_doctor(
         "realtime": {
             "voice_mode": config.realtime.voice_mode,
             "preset": config.realtime.preset,
+            "dialect": rt_dialect,
             "transport": config.realtime.transport,
             "model": config.realtime.model,
             "upstream_url": config.realtime.upstream_url,

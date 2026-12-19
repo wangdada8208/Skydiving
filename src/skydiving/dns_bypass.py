@@ -682,7 +682,7 @@ class PassthroughLoopError(RuntimeError):
     """Raised when non-loopback upstream IP cannot be resolved without hitting /etc/hosts loop."""
 
 
-def open_upstream_tls_socket(
+def open_upstream_tcp_socket(
     host: str,
     port: int = 443,
     *,
@@ -693,12 +693,11 @@ def open_upstream_tls_socket(
     dns_resolver: Callable[[str], str] | None = None,
     allow_doh: bool = True,
     env: Mapping[str, str] | None = None,
-    ssl_context: ssl.SSLContext | None = None,
     ignore_proxy_ports: tuple[int, ...] | set[int] = _DEFAULT_SELF_PROXY_PORTS,
-) -> tuple[ssl.SSLSocket, str, str]:
-    """Open TLS socket to real upstream bypassing /etc/hosts loops (supports HTTP/SOCKS5 proxy).
+) -> tuple[socket.socket, str, str]:
+    """Open a raw L4 TCP socket to real upstream bypassing /etc/hosts loops (supports HTTP/SOCKS5 proxy).
 
-    Returns (tls_socket, via_description, connect_target).
+    Returns (raw_socket, via_description, connect_target).
     """
     explicit_ip = upstream_ip.strip()
     if explicit_ip and not is_non_loopback_ip(explicit_ip):
@@ -746,6 +745,40 @@ def open_upstream_tls_socket(
         connect_target = resolved_ip
         raw_sock = socket.create_connection((connect_target, port), timeout=timeout)
         via = "direct"
+
+    return raw_sock, via, connect_target
+
+
+def open_upstream_tls_socket(
+    host: str,
+    port: int = 443,
+    *,
+    upstream_ip: str = "",
+    proxy: tuple[str, str, int] | None = None,
+    proxy_url: str = "",
+    timeout: float = 20.0,
+    dns_resolver: Callable[[str], str] | None = None,
+    allow_doh: bool = True,
+    env: Mapping[str, str] | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+    ignore_proxy_ports: tuple[int, ...] | set[int] = _DEFAULT_SELF_PROXY_PORTS,
+) -> tuple[ssl.SSLSocket, str, str]:
+    """Open TLS socket to real upstream bypassing /etc/hosts loops (supports HTTP/SOCKS5 proxy).
+
+    Returns (tls_socket, via_description, connect_target).
+    """
+    raw_sock, via, connect_target = open_upstream_tcp_socket(
+        host,
+        port,
+        upstream_ip=upstream_ip,
+        proxy=proxy,
+        proxy_url=proxy_url,
+        timeout=timeout,
+        dns_resolver=dns_resolver,
+        allow_doh=allow_doh,
+        env=env,
+        ignore_proxy_ports=ignore_proxy_ports,
+    )
 
     ctx = ssl_context or ssl.create_default_context()
     try:

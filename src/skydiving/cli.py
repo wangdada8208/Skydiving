@@ -102,6 +102,29 @@ def build_parser() -> argparse.ArgumentParser:
             fsp.add_argument("--listen-v4", default="127.0.0.1")
             fsp.add_argument("--listen-v6", default="::1")
             fsp.add_argument("--no-ipv6", action="store_true")
+            fsp.add_argument(
+                "--per-process-passthrough",
+                dest="per_process_passthrough",
+                action="store_true",
+                default=None,
+                help="Enable macOS per-process L4 TCP passthrough for non-Skydive apps",
+            )
+            fsp.add_argument(
+                "--no-per-process-passthrough",
+                dest="per_process_passthrough",
+                action="store_false",
+                help="Disable per-process L4 TCP passthrough (forward all :443 traffic to Split-TLS)",
+            )
+            fsp.add_argument(
+                "--intercept-process",
+                default=None,
+                help="Comma-separated process names to route into Split-TLS (default from config: Skydive)",
+            )
+            fsp.add_argument(
+                "--upstream-host",
+                default=None,
+                help="Fallback upstream hostname for L4 TCP passthrough (default from config target_hosts[0])",
+            )
         if act == "start":
             fsp.add_argument("--restart", action="store_true")
         if act == "run":
@@ -238,6 +261,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = stop_forwarder(pid_file=pid_file)
             _out(res)
             return 0 if res.get("status") in ("stopped", "no_pid_file", "stale_pid_cleaned") else 1
+        if fc in ("start", "run"):
+            eff_per_proc = (
+                args.per_process_passthrough
+                if args.per_process_passthrough is not None
+                else (cfg.server.per_process_passthrough if sys.platform == "darwin" else False)
+            )
+            eff_intercept = args.intercept_process or cfg.server.intercept_process
+            eff_upstream = args.upstream_host or (cfg.server.target_hosts[0] if cfg.server.target_hosts else "chatgpt.com")
         if fc == "start":
             res = start_forwarder_daemon(
                 listen_port=args.listen_port,
@@ -247,6 +278,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 restart=bool(args.restart),
                 listen_v4=args.listen_v4,
                 listen_v6=None if args.no_ipv6 else args.listen_v6,
+                per_process_passthrough=eff_per_proc,
+                intercept_processes=eff_intercept,
+                upstream_host=eff_upstream,
             )
             _out(res)
             return 0 if res.get("running") else 1
@@ -259,6 +293,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log_file=args.log_file,
                 listen_v4=args.listen_v4,
                 listen_v6=None if args.no_ipv6 else args.listen_v6,
+                per_process_passthrough=eff_per_proc,
+                intercept_processes=eff_intercept,
+                upstream_host=eff_upstream,
             )
     elif cmd == "route-task":
         _out(DualModelRouter(cfg).route(

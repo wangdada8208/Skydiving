@@ -2,7 +2,7 @@
 Add-Type -AssemblyName System.Drawing
 
 $ErrorActionPreference = "Stop"
-$script:TrayVersion = "0.3.10"
+$script:TrayVersion = "0.3.11"
 $script:HttpPort = 8765
 $script:SvcProc = $null
 

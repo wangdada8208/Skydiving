@@ -66,6 +66,25 @@ def _read_pid_record(pid_file: Path) -> dict[str, Any] | None:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -92,6 +111,23 @@ def _pid_command_line(pid: int) -> str:
                 capture_output=True,
                 text=True,
                 timeout=3.0,
+            )
+            if res.returncode == 0:
+                return res.stdout.strip()
+        except Exception:
+            pass
+    elif os.name == "nt":
+        try:
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
             )
             if res.returncode == 0:
                 return res.stdout.strip()
@@ -356,19 +392,30 @@ def stop_forwarder(
             "pid_file": str(pf),
             "error": f"PID {pid} is alive but does not look like a Skydiving forwarder process; refusing to kill.",
         }
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pf.unlink(missing_ok=True)
-        return {"status": "stale_pid_cleaned", "stopped": True, "pid": pid, "pid_file": str(pf)}
-    except PermissionError as exc:
-        return {
-            "status": "permission_denied",
-            "stopped": False,
-            "pid": pid,
-            "pid_file": str(pf),
-            "error": f"Administrator/root privileges required to stop forwarder PID {pid}: {exc}",
-        }
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pf.unlink(missing_ok=True)
+            return {"status": "stale_pid_cleaned", "stopped": True, "pid": pid, "pid_file": str(pf)}
+        except PermissionError as exc:
+            return {
+                "status": "permission_denied",
+                "stopped": False,
+                "pid": pid,
+                "pid_file": str(pf),
+                "error": f"Administrator/root privileges required to stop forwarder PID {pid}: {exc}",
+            }
 
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
@@ -376,11 +423,13 @@ def stop_forwarder(
             break
         time.sleep(0.1)
     else:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-        time.sleep(0.15)
+        if os.name != "nt":
+            sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+            try:
+                os.kill(pid, sigkill)
+            except OSError:
+                pass
+            time.sleep(0.15)
 
     pf.unlink(missing_ok=True)
     return {"status": "stopped", "stopped": True, "pid": pid, "pid_file": str(pf)}
@@ -515,16 +564,23 @@ def start_forwarder_daemon(
     env["PYTHONUNBUFFERED"] = "1"
 
     log_fh = lf.open("a", encoding="utf-8") if lf is not None else subprocess.DEVNULL
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh if lf is not None else subprocess.DEVNULL,
-            stderr=log_fh if lf is not None else subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": log_fh if lf is not None else subprocess.DEVNULL,
+        "stderr": log_fh if lf is not None else subprocess.DEVNULL,
+        "env": env,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
         )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     finally:
         if lf is not None and not isinstance(log_fh, int):
             log_fh.close()

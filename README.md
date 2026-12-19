@@ -12,7 +12,7 @@ Skydiving 默认启用 **主模型 + 副模型** 协同路由，并支持通过�
 | 角色 | 默认提供商 | 默认官方模型 ID | 默认 `thinking_level` | 可选档位 | 职责 |
 | --- | --- | --- | --- | --- | --- |
 | **Primary（主模型）** | `gemini` | `gemini-4-neon` | `high` | `low` / `medium` / `high` / `xhigh`（拒绝 `minimal`） | 高层规划、复杂推理、UI/屏幕策略、错误恢复与调试 |
-| **Secondary（副模型）** | `gemini` | `gemini-helium` | `medium` | `minimal` / `low` / `medium` / `high` / `xhigh` | 快速动作执行、代码/文本编辑、常规工具调用、并行子任务 |
+| **Secondary（副模型）** | `gemini` | `gemini-helium` | `xhigh` | `minimal` / `low` / `medium` / `high` / `xhigh` | 快速动作执行、代码/文本编辑、常规工具调用、并行子任务 |
 
 当副模型遇到错误、置信度低于阈值（默认 `0.65`）或重试超过 `max_secondary_retries`（默认 `1`）时，路由器会自动升级（escalate）至主模型。
 

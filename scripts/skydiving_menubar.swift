@@ -450,6 +450,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var statusLine: NSMenuItem!
+    private var startMenuItem: NSMenuItem!
+    private var stopMenuItem: NSMenuItem!
+    private var isServiceRunning: Bool = false
     private var serverProcess: Process?
     private var settingsController: SettingsWindowController?
     private var updateProgressController: UpdateProgressWindowController?
@@ -468,7 +471,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.1.6). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.1.7). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -508,6 +511,12 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
             return
         }
         logMessage("Status bar item initialized successfully.")
+        DispatchQueue.global(qos: .utility).async {
+            let ok = self.checkHealthz()
+            DispatchQueue.main.async {
+                if ok { self.setRunningUI(true) }
+            }
+        }
     }
 
     private func setupMainMenu() {
@@ -547,15 +556,21 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
 
     private func rebuildMenu() {
         let menu = NSMenu()
-        let line = NSMenuItem(title: t("状态：已就绪", "Status: Ready"), action: nil, keyEquivalent: "")
+        let line = NSMenuItem(title: isServiceRunning ? t("状态：运行中 (127.0.0.1:8765)", "Status: Running (127.0.0.1:8765)") : t("状态：已停止", "Status: Stopped"), action: nil, keyEquivalent: "")
         line.isEnabled = false
         self.statusLine = line
         menu.addItem(line)
         menu.addItem(NSMenuItem.separator())
 
         menu.addItem(withTitle: t("设置与密钥…", "Settings & API Key…"), action: #selector(openSettings), keyEquivalent: ",")
-        menu.addItem(withTitle: t("启动", "Start"), action: #selector(startService), keyEquivalent: "s")
-        menu.addItem(withTitle: t("停止并回滚", "Stop & Rollback"), action: #selector(stopService), keyEquivalent: "x")
+        let sItem = NSMenuItem(title: t("启动", "Start"), action: #selector(startService), keyEquivalent: "s")
+        sItem.isEnabled = !isServiceRunning
+        self.startMenuItem = sItem
+        menu.addItem(sItem)
+        let xItem = NSMenuItem(title: t("停止并回滚", "Stop & Rollback"), action: #selector(stopService), keyEquivalent: "x")
+        xItem.isEnabled = isServiceRunning
+        self.stopMenuItem = xItem
+        menu.addItem(xItem)
         menu.addItem(withTitle: t("检查更新", "Check for Updates"), action: #selector(checkUpdates), keyEquivalent: "u")
         menu.addItem(withTitle: t("环境体检", "Doctor"), action: #selector(runDoctor), keyEquivalent: "d")
 
@@ -650,20 +665,148 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         settingsController?.show()
     }
 
+    private func serviceLogURL() -> URL {
+        return logDirURL().appendingPathComponent("service.log")
+    }
+
+    private func tailServiceLog(lines: Int = 12) -> String {
+        guard let data = try? Data(contentsOf: serviceLogURL()),
+              let text = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return text.split(separator: "\n", omittingEmptySubsequences: false).suffix(lines).joined(separator: "\n")
+    }
+
+    private func checkHealthz(port: Int = 8765) -> Bool {
+        let (code, _, _) = runShell("/usr/bin/curl", ["-fsS", "--max-time", "1", "http://127.0.0.1:\(port)/healthz"])
+        return code == 0
+    }
+
+    private func setRunningUI(_ running: Bool, customTitle: String? = nil) {
+        self.isServiceRunning = running
+        self.statusLine.title = customTitle ?? (running ? t("状态：运行中 (127.0.0.1:8765)", "Status: Running (127.0.0.1:8765)") : t("状态：已停止", "Status: Stopped"))
+        self.startMenuItem?.isEnabled = !running
+        self.stopMenuItem?.isEnabled = running
+    }
+
     @objc private func startService() {
+        if let proc = serverProcess, proc.isRunning {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = self.checkHealthz()
+                DispatchQueue.main.async {
+                    if ok { self.setRunningUI(true) }
+                }
+            }
+            return
+        }
+        guard let py = findPython3() else {
+            setRunningUI(false, customTitle: t("状态：启动失败（未找到 python3）", "Status: Start failed (no python3)"))
+            showAlert(title: t("未找到 python3", "python3 Not Found"), message: t("请先安装 Python 3.9+。", "Please install Python 3.9+."))
+            return
+        }
+
         let paths = resolveUserConfigPaths(appRoot: rootDir)
         statusLine.title = t("状态：正在启动…", "Status: Starting…")
-        runPython(["--config", paths.configPath, "up", "--apply"], trackAsServer: true)
+        startMenuItem?.isEnabled = false
+        stopMenuItem?.isEnabled = true
+
+        // Prepare fresh service.log header so any error tail is unambiguous
+        let svcLog = serviceLogURL()
+        let header = "[\(ISO8601DateFormatter().string(from: Date()))] Starting skydiving serve\n"
+        try? header.write(to: svcLog, atomically: true, encoding: .utf8)
+
+        var args = ["-m", "skydiving"]
+        if FileManager.default.fileExists(atPath: paths.configPath) {
+            args += ["--config", paths.configPath]
+        }
+        args.append("serve")
+
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: py)
+        task.arguments = args
+        task.currentDirectoryURL = URL(fileURLWithPath: rootDir)
+
+        var env = ProcessInfo.processInfo.environment
+        let prevPP = env["PYTHONPATH"] ?? ""
+        env["PYTHONPATH"] = prevPP.isEmpty ? "\(rootDir)/src" : "\(rootDir)/src:\(prevPP)"
+        env["PYTHONUNBUFFERED"] = "1"
+        let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = extraPath + ((env["PATH"] ?? "").isEmpty ? "" : ":\(env["PATH"]!)")
+        task.environment = env
+
+        if let fh = try? FileHandle(forWritingTo: svcLog) {
+            fh.seekToEndOfFile()
+            task.standardOutput = fh
+            task.standardError = fh
+        }
+
+        do {
+            try task.run()
+            self.serverProcess = task
+            logMessage("Started service pid=\(task.processIdentifier) py=\(py) args=\(args.joined(separator: " "))")
+        } catch {
+            setRunningUI(false, customTitle: t("状态：启动失败", "Status: Start failed"))
+            showAlert(title: t("启动失败", "Start Failed"), message: error.localizedDescription)
+            return
+        }
+
+        // Poll /healthz every 250ms for up to 8s (never hang forever!)
+        DispatchQueue.global(qos: .userInitiated).async {
+            for _ in 0..<32 {
+                if self.checkHealthz() {
+                    DispatchQueue.main.async {
+                        self.setRunningUI(true)
+                        self.logMessage("Service healthy on http://127.0.0.1:8765/healthz")
+                    }
+                    return
+                }
+                if !task.isRunning {
+                    let tail = self.tailServiceLog(lines: 12)
+                    DispatchQueue.main.async {
+                        self.serverProcess = nil
+                        self.setRunningUI(false, customTitle: self.t("状态：启动失败", "Status: Start failed"))
+                        self.showAlert(
+                            title: self.t("Skydiving 启动失败", "Skydiving Failed to Start"),
+                            message: tail.isEmpty ? self.t("进程已退出，请查看 ~/Library/Logs/Skydiving/service.log。", "Process exited early. Check ~/Library/Logs/Skydiving/service.log.") : tail
+                        )
+                    }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            let tail = self.tailServiceLog(lines: 12)
+            DispatchQueue.main.async {
+                self.setRunningUI(false, customTitle: self.t("状态：启动超时", "Status: Start timed out"))
+                self.showAlert(
+                    title: self.t("启动超时", "Start Timed Out"),
+                    message: tail.isEmpty ? self.t("8 秒内未响应 /healthz，请查看 ~/Library/Logs/Skydiving/service.log。", "No /healthz response within 8s. Check ~/Library/Logs/Skydiving/service.log.") : tail
+                )
+            }
+        }
     }
 
     @objc private func stopService() {
-        let paths = resolveUserConfigPaths(appRoot: rootDir)
         statusLine.title = t("状态：正在停止…", "Status: Stopping…")
-        runPython(["--config", paths.configPath, "down", "--apply"])
         if let proc = serverProcess, proc.isRunning {
             proc.terminate()
+            let deadline = Date().addingTimeInterval(2.0)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
         }
-        statusLine.title = t("状态：已停止", "Status: Stopped")
+        serverProcess = nil
+        // Rollback hosts only if our managed marker is present
+        if let hostsText = try? String(contentsOfFile: "/etc/hosts", encoding: .utf8),
+           hostsText.contains("SKYDIVING MANAGED ROUTE") {
+            let paths = resolveUserConfigPaths(appRoot: rootDir)
+            var rbArgs = ["down", "--apply"]
+            if FileManager.default.fileExists(atPath: paths.configPath) {
+                rbArgs = ["--config", paths.configPath] + rbArgs
+            }
+            runPython(rbArgs)
+        }
+        setRunningUI(false)
+        logMessage("Service stopped.")
     }
 
     @objc private func runDoctor() {
@@ -678,7 +821,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.1.6"
+        return "0.1.7"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

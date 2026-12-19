@@ -234,7 +234,7 @@ function Show-SettingsDialog {
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.1.6). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v0.1.7). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application
@@ -253,7 +253,26 @@ try {
 
         $miStart = $menu.Items.Add((T "启动" "Start"))
         $miStart.Add_Click({
-            Start-Process -FilePath "python" -ArgumentList "-m", "skydiving", "--config", $ConfigPath, "up", "--apply" -WorkingDirectory $RootDir
+            $svcLog = Join-Path $LogDir "service.log"
+            $pyArgs = @("-m", "skydiving")
+            if (Test-Path $ConfigPath) { $pyArgs += @("--config", $ConfigPath) }
+            $pyArgs += "serve"
+            $script:SvcProc = Start-Process -FilePath "python" -ArgumentList $pyArgs -WorkingDirectory $RootDir -RedirectStandardOutput $svcLog -RedirectStandardError $svcLog -WindowStyle Hidden -PassThru
+            $healthy = $false
+            for ($i = 0; $i -lt 32; $i++) {
+                try {
+                    $r = Invoke-WebRequest -Uri "http://127.0.0.1:8765/healthz" -TimeoutSec 1 -UseBasicParsing
+                    if ($r.StatusCode -eq 200) { $healthy = $true; break }
+                } catch {}
+                if ($script:SvcProc.HasExited) { break }
+                Start-Sleep -Milliseconds 250
+            }
+            if ($healthy) {
+                $notify.ShowBalloonTip(3000, "Skydiving", (T "服务已启动 (127.0.0.1:8765)" "Service running on 127.0.0.1:8765"), [System.Windows.Forms.ToolTipIcon]::Info)
+            } else {
+                $tail = if (Test-Path $svcLog) { (Get-Content $svcLog -Tail 12) -join "`n" } else { "No log output." }
+                [System.Windows.Forms.MessageBox]::Show((T "启动失败或超时：`n$tail" "Start failed or timed out:`n$tail"), "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+            }
         })
 
         $miStop = $menu.Items.Add((T "停止并回滚" "Stop & Rollback"))
@@ -263,7 +282,7 @@ try {
 
         $miUpdate = $menu.Items.Add((T "检查更新" "Check for Updates"))
         $miUpdate.Add_Click({
-            $cur = "0.1.6"
+            $cur = "0.1.7"
             $pForm = New-Object System.Windows.Forms.Form
             $pForm.Text = T "Skydiving 更新" "Skydiving Update"
             $pForm.Size = New-Object System.Drawing.Size(420, 140)

@@ -20,6 +20,7 @@ from .platform_ops import (
     clear_readonly_if_needed,
     detect_line_ending,
     normalize_platform,
+    restore_user_ownership,
 )
 
 HOSTS_START_MARKER = "# BEGIN SKYDIVING MANAGED ROUTE"
@@ -305,6 +306,7 @@ class TransactionalRouteManager:
                 _atomic_write(self.journal_path, json.dumps(prev_j, indent=2, sort_keys=True).encode("utf-8"), mode=0o644)
             raise
         self._write_journal("active", original_hosts_sha256=orig_sha, applied_hosts_sha256=sha256_bytes(des), target_hosts=list(self.target_hosts), split_tls_port=self.split_tls_port)
+        restore_user_ownership(self.state_dir, recursive=True)
         result: dict[str, Any] = {"status": "applied", "os_platform": self.os_platform, "plan": p.to_dict(), "original_hosts_sha256": orig_sha}
         if cmd_results:
             result["post_apply_command_results"] = cmd_results
@@ -341,6 +343,7 @@ class TransactionalRouteManager:
             _, rb_cmd_results = self._exec_commands(rb, stop_on_error=False)
         if self.state_dir.exists():
             self._write_journal("rolled_back", restored_from_snapshot=restored)
+            restore_user_ownership(self.state_dir, recursive=True)
         out: dict[str, Any] = {"status": "rolled_back", "os_platform": self.os_platform, "restored_from_snapshot": restored, "hosts_sha256": sha256_bytes(self.hosts_file.read_bytes()) if self.hosts_file.is_file() else "", "rollback_commands": rb}
         if rb_cmd_results:
             out["rollback_command_results"] = rb_cmd_results
@@ -375,6 +378,7 @@ class TransactionalRouteManager:
                 self.backup_hosts_path.unlink(missing_ok=True)
                 if self.state_dir.exists():
                     self._write_journal("rolled_back", restored_from_snapshot=False, hosts_modified=False)
+                    restore_user_ownership(self.state_dir, recursive=True)
                 return {"status": "recovered_clean", "recovered": True, "previous_state": "applying", "hosts_modified": False}
             if not _is_path_writable(self.hosts_file):
                 return {

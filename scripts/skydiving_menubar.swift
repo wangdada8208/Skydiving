@@ -934,7 +934,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.3.9). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.3.10). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -1388,6 +1388,47 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         return (code, combineShellOutput(outData, errData))
     }
 
+    private func elevatedUserEnvExport() -> String {
+        let uid = getuid()
+        let gid = getgid()
+        let realUser = shellSingleQuote(NSUserName())
+        return "export SUDO_UID=\(uid) SUDO_GID=\(gid) SKYDIVING_REAL_USER=\(realUser)"
+    }
+
+    private func ownershipRepairShellSnippet(
+        dataDir: String,
+        stateDir: String,
+        logDir: String,
+        caCertPath: String
+    ) -> String {
+        let uid = getuid()
+        let gid = getgid()
+        var targets: [String] = []
+        var seen = Set<String>()
+        func addTarget(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "/", !seen.contains(trimmed) else { return }
+            seen.insert(trimmed)
+            targets.append(shellSingleQuote(trimmed))
+        }
+        if Bundle.main.bundlePath.hasSuffix(".app") {
+            addTarget(dataDir)
+        } else {
+            addTarget(dataDir + "/state")
+            addTarget(dataDir + "/logs")
+            addTarget(dataDir + "/certs")
+        }
+        addTarget(stateDir)
+        addTarget(logDir)
+        if !caCertPath.isEmpty {
+            let caDir = URL(fileURLWithPath: caCertPath).deletingLastPathComponent().path
+            addTarget(caDir)
+        }
+        guard !targets.isEmpty else { return "true" }
+        let list = targets.joined(separator: " ")
+        return "(for _d in \(list); do [ -e \"$_d\" ] && /usr/sbin/chown -R \(uid):\(gid) \"$_d\" 2>/dev/null || true; done)"
+    }
+
     private func resolveUserLoginKeychain() -> String {
         let fallback = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Keychains/login.keychain-db").path
@@ -1726,15 +1767,26 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             let fwdLog = self.forwarderLogURL().path
             let pidQuoted = shellSingleQuote(snap.pidFile)
             let fwdLogQuoted = shellSingleQuote(fwdLog)
+            let envExport = self.elevatedUserEnvExport()
+            let repairOwnership = self.ownershipRepairShellSnippet(
+                dataDir: dataDir,
+                stateDir: snap.stateDir,
+                logDir: logDirURL().path,
+                caCertPath: snap.caCertPath
+            )
 
-            // Step 3: Single admin prompt — apply /etc/hosts, launch loopback TCP 443 -> splitTLSPort
-            // forwarder (100% reliable on macOS 13-27 Apple Silicon), and flush DNS.
+            // Step 3: Single admin prompt — repair any stale root-owned user dirs, apply /etc/hosts,
+            // launch loopback TCP 443 -> splitTLSPort forwarder (100% reliable on macOS 13-27 Apple Silicon),
+            // flush DNS, and restore user ownership on app-support/state/log directories.
             let cmd = [
+                envExport,
+                repairOwnership,
                 "cd \(shellSingleQuote(dataDir))",
                 "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes apply --apply",
                 "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)forwarder start --listen-port 443 --target-port \(snap.splitTLSPort) --pid-file \(pidQuoted) --log-file \(fwdLogQuoted) --restart",
                 "(dscacheutil -flushcache || true)",
                 "(killall -HUP mDNSResponder || true)",
+                repairOwnership,
             ].joined(separator: " && ")
 
             logMessage("Requesting admin privileges: hosts + loopback 443->\(snap.splitTLSPort) forwarder + flush DNS.")
@@ -2013,7 +2065,16 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         let pyPath = shellSingleQuote(rootDir + "/src")
         let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
         let pidArg = snap.pidFile.isEmpty ? "" : " --pid-file \(shellSingleQuote(snap.pidFile))"
+        let envExport = elevatedUserEnvExport()
+        let repairOwnership = ownershipRepairShellSnippet(
+            dataDir: dataDir,
+            stateDir: snap.stateDir,
+            logDir: logDirURL().path,
+            caCertPath: snap.caCertPath
+        )
         let cmd = [
+            envExport,
+            repairOwnership,
             "cd \(shellSingleQuote(dataDir))",
             "(PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)forwarder stop\(pidArg) >/dev/null 2>&1 || true)",
             "(/sbin/pfctl -a com.apple/com.skydiving.local -F nat >/dev/null 2>&1 || true)",
@@ -2021,6 +2082,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes rollback --apply",
             "(dscacheutil -flushcache || true)",
             "(killall -HUP mDNSResponder || true)",
+            repairOwnership,
         ].joined(separator: " && ")
 
         let (code, output) = runAdminShell(cmd)
@@ -2074,7 +2136,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.3.9"
+        return "0.3.10"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

@@ -317,6 +317,176 @@ class TestLifecycleOneClick(unittest.TestCase):
             self.assertTrue(seen_pid_payload.get("shutdown_token"))
             self.assertFalse(pid_file.exists())
 
+    def test_write_pid_record_falls_back_on_permission_error_and_stop_cleans_up(self) -> None:
+        import io
+        import stat
+        from unittest.mock import patch
+        from skydiving.lifecycle import (
+            _fallback_pid_file,
+            _remove_pid_file,
+            _stop_tracked_pid,
+            _write_pid_record,
+            read_lifecycle_pid_record,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "root-owned-state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            primary_pf = state_dir / "skydiving.pid"
+            fallback_pf = _fallback_pid_file(state_dir)
+            _remove_pid_file(fallback_pf)
+
+            real_mkstemp = tempfile.mkstemp
+
+            def _deny_primary_mkstemp(*args, **kwargs):
+                if kwargs.get("dir") == str(state_dir):
+                    raise PermissionError(13, "Permission denied", str(state_dir / ".skydiving.pid.skydiving.tmp"))
+                return real_mkstemp(*args, **kwargs)
+
+            stderr_buf = io.StringIO()
+            try:
+                with patch("skydiving.lifecycle.tempfile.mkstemp", side_effect=_deny_primary_mkstemp), patch(
+                    "sys.stderr", stderr_buf
+                ):
+                    rec = _write_pid_record(
+                        primary_pf,
+                        pid=88888,
+                        control_host="127.0.0.1",
+                        control_port=18765,
+                        shutdown_token="tok-fallback",
+                    )
+
+                self.assertTrue(rec["fallback_used"])
+                self.assertEqual(Path(rec["pid_file"]), fallback_pf)
+                self.assertFalse(primary_pf.exists())
+                self.assertTrue(fallback_pf.is_file())
+                self.assertIn("WARNING:", stderr_buf.getvalue())
+                self.assertIn(str(state_dir), stderr_buf.getvalue())
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(fallback_pf.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(fallback_pf.parent.stat().st_mode), 0o700)
+
+                found_pf, found_rec = read_lifecycle_pid_record(state_dir)
+                self.assertEqual(found_pf, fallback_pf)
+                assert found_rec is not None
+                self.assertEqual(found_rec["pid"], 88888)
+                self.assertEqual(found_rec["shutdown_token"], "tok-fallback")
+
+                with patch("skydiving.lifecycle._pid_alive", return_value=False):
+                    stop_res = _stop_tracked_pid(state_dir, apply=True, platform_name="darwin")
+                self.assertEqual(stop_res["status"], "stale_pid")
+                self.assertEqual(Path(stop_res["pid_file"]), fallback_pf)
+                self.assertFalse(fallback_pf.exists())
+            finally:
+                _remove_pid_file(fallback_pf)
+
+    def test_serve_survives_unwritable_primary_state_dir_with_fallback_pid(self) -> None:
+        import io
+        from unittest.mock import patch
+        from skydiving.cli import main as cli_main
+        from skydiving.lifecycle import _fallback_pid_file, _remove_pid_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _ = self._cfg(tmp)
+            state_dir = Path(cfg.routing.state_dir)
+            state_dir.mkdir(parents=True, exist_ok=True)
+            fallback_pf = _fallback_pid_file(state_dir)
+            _remove_pid_file(fallback_pf)
+
+            cfg_path = Path(tmp) / "skydiving.toml"
+            cfg_path.write_text(
+                f'[routing]\nstate_dir = "{state_dir.as_posix()}"\n'
+                f'hosts_file = "{Path(cfg.routing.hosts_file).as_posix()}"\n'
+                f'ca_cert_path = "{Path(cfg.routing.ca_cert_path).as_posix()}"\n'
+                f'[trace]\ndir = "{Path(cfg.trace.dir).as_posix()}"\n'
+                f'[server]\nport = 18765\nsplit_tls_port = 18443\n',
+                encoding="utf-8",
+            )
+
+            real_mkstemp = tempfile.mkstemp
+
+            def _deny_primary_mkstemp(*args, **kwargs):
+                if kwargs.get("dir") == str(state_dir):
+                    raise PermissionError(13, "Permission denied", str(state_dir / ".skydiving.pid.skydiving.tmp"))
+                return real_mkstemp(*args, **kwargs)
+
+            seen_payload: dict = {}
+
+            def _fake_serve_forever(self_stack):
+                self.assertTrue(fallback_pf.is_file())
+                seen_payload.update(json.loads(fallback_pf.read_text(encoding="utf-8")))
+                raise KeyboardInterrupt
+
+            def _fake_stack_start(self_stack):
+                self_stack.control_port = 18765
+                self_stack.split_tls_port = 18443
+                self_stack.socks5_port = 11086
+                return {"control_port": 18765, "split_tls_port": 18443, "socks5_port": 11086, "degraded": False}
+
+            stderr_buf = io.StringIO()
+            try:
+                with patch("skydiving.lifecycle.tempfile.mkstemp", side_effect=_deny_primary_mkstemp), patch(
+                    "skydiving.cli.ServerStack.start", _fake_stack_start
+                ), patch("skydiving.cli.ServerStack.serve_forever", _fake_serve_forever), patch(
+                    "skydiving.cli.ServerStack.stop"
+                ), patch("sys.stderr", stderr_buf):
+                    rc = cli_main(["--config", str(cfg_path), "serve"])
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(seen_payload.get("pid"), os.getpid())
+                self.assertEqual(seen_payload.get("control_port"), 18765)
+                self.assertFalse(fallback_pf.exists())
+                self.assertIn("WARNING:", stderr_buf.getvalue())
+            finally:
+                _remove_pid_file(fallback_pf)
+
+    def test_restore_user_ownership_handles_sudo_env_real_user_and_windows_noop(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from skydiving.platform_ops import resolve_invoking_user_ids, restore_user_ownership
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            pid_f = state / "skydiving.pid"
+            pid_f.write_text("{}", encoding="utf-8")
+
+            # Windows / non-POSIX must always be a safe no-op
+            with patch("skydiving.platform_ops.os.name", "nt"):
+                self.assertIsNone(resolve_invoking_user_ids({"SUDO_UID": "501", "SUDO_GID": "20"}))
+                self.assertFalse(restore_user_ownership(state, recursive=True, env={"SUDO_UID": "501", "SUDO_GID": "20"}))
+
+            # Non-root POSIX must also be a no-op
+            with patch("skydiving.platform_ops.os.name", "posix"), patch(
+                "skydiving.platform_ops.os.geteuid", return_value=501, create=True
+            ):
+                self.assertIsNone(resolve_invoking_user_ids({"SUDO_UID": "501", "SUDO_GID": "20"}))
+
+            # Root POSIX with SUDO_UID/SUDO_GID restores ownership recursively
+            chowned: list[tuple[Path, int, int]] = []
+
+            def _fake_chown(p, uid, gid):
+                chowned.append((Path(p), uid, gid))
+
+            with patch("skydiving.platform_ops.os.name", "posix"), patch(
+                "skydiving.platform_ops.os.geteuid", return_value=0, create=True
+            ), patch("skydiving.platform_ops.os.chown", side_effect=_fake_chown, create=True):
+                self.assertEqual(resolve_invoking_user_ids({"SUDO_UID": "501", "SUDO_GID": "20"}), (501, 20))
+                self.assertIsNone(resolve_invoking_user_ids({"SUDO_USER": "root"}))
+                ok = restore_user_ownership(state, recursive=True, env={"SUDO_UID": "501", "SUDO_GID": "20"})
+                self.assertTrue(ok)
+                chowned_paths = {p for p, u, g in chowned if (u, g) == (501, 20)}
+                self.assertIn(state, chowned_paths)
+                self.assertIn(pid_f, chowned_paths)
+
+            # Root POSIX with SKYDIVING_REAL_USER resolves via pwd.getpwnam
+            fake_pwd = SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=502, pw_gid=20) if name == "wangdada" else None)
+            with patch("skydiving.platform_ops.os.name", "posix"), patch(
+                "skydiving.platform_ops.os.geteuid", return_value=0, create=True
+            ), patch.dict(sys.modules, {"pwd": fake_pwd}):
+                self.assertEqual(resolve_invoking_user_ids({"SKYDIVING_REAL_USER": "wangdada"}), (502, 20))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,9 @@
 """Provider-agnostic router with optional Primary + Secondary dual-model routing.
 
-When `dual_model.enabled` is false (default), all tasks route to the configured
-`primary` slot so users can plug in any single custom model/provider cleanly.
-When `dual_model.enabled` is true, routine/fast tasks route to `secondary` and
-complex tasks (or errors/low-confidence/retries) escalate to `primary`.
+When `dual_model.enabled` is false (default), all tasks fast-path directly to
+the configured `primary` slot with minimal overhead. When `dual_model.enabled`
+is true, routine/fast tasks route to `secondary` and complex tasks (or errors,
+low confidence, or retry exhaustion) escalate to `primary`.
 """
 
 from __future__ import annotations
@@ -45,6 +45,9 @@ SECONDARY_TASK_KINDS = frozenset(
         TaskKind.PARALLEL_SUBTASK,
     }
 )
+
+_PRIMARY_KIND_VALUES: frozenset[str] = frozenset(k.value for k in PRIMARY_TASK_KINDS)
+_SECONDARY_KIND_VALUES: frozenset[str] = frozenset(k.value for k in SECONDARY_TASK_KINDS)
 
 
 @dataclass(slots=True)
@@ -93,12 +96,26 @@ class DualModelRouter:
         model_override: str | None = None,
         thinking_level_override: str | None = None,
     ) -> RouteDecision:
-        kind_str = task_kind.value if isinstance(task_kind, TaskKind) else str(task_kind).strip().lower()
         dm = self.config.dual_model
+        kind_str = task_kind.value if isinstance(task_kind, TaskKind) else task_kind.strip().lower()
 
+        # Zero-overhead fast path for default single-model mode
         if not dm.enabled:
+            slot = dm.primary
+            if not provider_override and not model_override and not thinking_level_override:
+                return RouteDecision(
+                    role=slot.role,
+                    task_kind=kind_str,
+                    provider=slot.provider,
+                    model=slot.model,
+                    thinking_level=slot.thinking_level,
+                    reason="dual_model disabled; routing all tasks to primary",
+                    escalated=False,
+                    max_output_tokens=slot.max_output_tokens,
+                    timeout_seconds=slot.timeout_seconds,
+                )
             return self._build(
-                dm.primary,
+                slot,
                 kind_str,
                 reason="dual_model disabled; routing all tasks to primary",
                 escalated=False,
@@ -112,7 +129,7 @@ class DualModelRouter:
             return self._build(
                 slot,
                 kind_str,
-                reason=f"explicit force_role={force_role}",
+                reason=f"explicit force_role='{force_role}'",
                 escalated=False,
                 provider_override=provider_override,
                 model_override=model_override,
@@ -158,22 +175,22 @@ class DualModelRouter:
                 thinking_level_override=thinking_level_override,
             )
 
-        if kind_str in {k.value for k in SECONDARY_TASK_KINDS}:
+        if kind_str in _SECONDARY_KIND_VALUES:
             return self._build(
                 dm.secondary,
                 kind_str,
-                reason=f"routine/fast task {kind_str} assigned to secondary",
+                reason=f"routine/fast task '{kind_str}' assigned to secondary",
                 escalated=False,
                 provider_override=provider_override,
                 model_override=model_override,
                 thinking_level_override=thinking_level_override,
             )
 
-        if kind_str in {k.value for k in PRIMARY_TASK_KINDS}:
+        if kind_str in _PRIMARY_KIND_VALUES:
             return self._build(
                 dm.primary,
                 kind_str,
-                reason=f"complex/strategic task {kind_str} assigned to primary",
+                reason=f"complex/strategic task '{kind_str}' assigned to primary",
                 escalated=False,
                 provider_override=provider_override,
                 model_override=model_override,
@@ -183,7 +200,7 @@ class DualModelRouter:
         return self._build(
             dm.primary,
             kind_str,
-            reason=f"unknown task_kind {kind_str}; defaulting to primary",
+            reason=f"unknown task_kind '{kind_str}'; defaulting to primary",
             escalated=False,
             provider_override=provider_override,
             model_override=model_override,
@@ -204,7 +221,7 @@ class DualModelRouter:
     ) -> RouteDecision:
         provider = provider_override or slot.provider
         if provider not in self.config.providers:
-            raise ValueError(f"unknown provider override: {provider}")
+            raise ValueError(f"unknown provider override: '{provider}'")
         return RouteDecision(
             role=slot.role,
             task_kind=kind_str,

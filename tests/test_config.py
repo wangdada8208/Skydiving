@@ -87,5 +87,25 @@ supports_thought_signatures = false
 """
         self.assertEqual(_parse_toml_fallback(custom_toml), tomllib.loads(custom_toml))
 
+
+    def test_load_effective_env_reads_parent_dotenv_without_overriding(self) -> None:
+        import tempfile
+        from skydiving.config import load_effective_env
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "config"
+            cfg_dir.mkdir()
+            cfg_path = cfg_dir / "skydiving.toml"
+            cfg_path.write_text('[server]\nport = 8765\n', encoding="utf-8")
+            dotenv = root / ".env"
+            dotenv.write_text("SKYDIVING_API_KEY=from-file-key\nSKYDIVING_PORT=9999\n", encoding="utf-8")
+
+            merged, loaded = load_effective_env(cfg_path, base_env={"SKYDIVING_PORT": "7777"})
+            self.assertEqual(merged["SKYDIVING_API_KEY"], "from-file-key")
+            self.assertEqual(merged["SKYDIVING_PORT"], "7777")
+            self.assertIn(str(dotenv), loaded)
+
+
 if __name__ == "__main__":
     unittest.main()

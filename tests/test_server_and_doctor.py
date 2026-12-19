@@ -74,5 +74,23 @@ class TestTraceServerDoctor(unittest.TestCase):
                 srv.server_close()
 
 
+    def test_doctor_reports_api_key_from_dotenv_without_leaking_value(self) -> None:
+        from skydiving.config import load_config
+        from skydiving.doctor import run_doctor
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "config"
+            cfg_dir.mkdir()
+            cfg_path = cfg_dir / "skydiving.toml"
+            cfg_path.write_text('[dual_model.primary]\nprovider = "custom"\n', encoding="utf-8")
+            (root / ".env").write_text("SKYDIVING_API_KEY=sk-test-secret-do-not-print\n", encoding="utf-8")
+            cfg = load_config(cfg_path, env={})
+            doc = run_doctor(cfg, config_path=cfg_path)
+            self.assertTrue(doc["dual_model"]["primary"]["api_key_configured"])
+            self.assertNotIn("sk-test-secret-do-not-print", str(doc))
+            self.assertTrue(doc["environment"]["loaded_env_files"])
+
+
 if __name__ == "__main__":
     unittest.main()

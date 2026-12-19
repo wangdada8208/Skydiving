@@ -216,7 +216,7 @@ function Show-SettingsDialog {
     })
 
     $btnDoc.Add_Click({
-        $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.doctor import run_doctor; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); c=load_config(cp if cp.is_file() else None); print(json.dumps(run_doctor(c),indent=2))'
+        $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.doctor import run_doctor; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); cfg_p=cp if cp.is_file() else None; c=load_config(cfg_p); print(json.dumps(run_doctor(c,config_path=cfg_p),indent=2))'
         $res = Invoke-PyJson $py @{ cp = $ConfigPath }
         $txtOut.Text = $res.out + $res.err
     })
@@ -234,7 +234,7 @@ function Show-SettingsDialog {
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.1.7). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v0.1.8). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application
@@ -348,6 +348,17 @@ try {
             }
         })
 
+        $miRoute = $menu.Items.Add((T "接管流量（管理员授权）…" "Enable Routing (Admin)…"))
+        $miRoute.Add_Click({
+            $argsList = "-m skydiving --config `"$ConfigPath`" routes apply --apply"
+            Start-Process -FilePath "python" -ArgumentList $argsList -WorkingDirectory $RootDir -Verb RunAs
+        })
+        $miCa = $menu.Items.Add((T "生成本地 CA 证书" "Generate Local CA Cert"))
+        $miCa.Add_Click({
+            $env:SKYDIVING_ENV_FILE = $EnvPath
+            $res = Invoke-SkydivingPy -Code 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.lifecycle import ensure_local_ca; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); c=load_config(cp if cp.is_file() else None); print(json.dumps(ensure_local_ca(Path(c.routing.ca_cert_path).expanduser(), apply=True), indent=2))' -Payload @{ cp = $ConfigPath }
+            [System.Windows.Forms.MessageBox]::Show($res.out, "Skydiving Local CA", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        })
         $miDoc = $menu.Items.Add((T "环境体检" "Doctor"))
         $miDoc.Add_Click({
             Start-Process -FilePath "powershell" -ArgumentList "-NoExit", "-File", (Join-Path $ScriptDir "doctor_windows.ps1")

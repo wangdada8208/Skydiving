@@ -416,8 +416,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         from skydiving.doctor import run_doctor
         req = json.loads(sys.stdin.read())
         cp = Path(req["config_path"])
-        cfg = load_config(cp if cp.is_file() else None)
-        print(json.dumps(run_doctor(cfg), ensure_ascii=False, indent=2))
+        cfg_p = cp if cp.is_file() else None
+        cfg = load_config(cfg_p)
+        print(json.dumps(run_doctor(cfg, config_path=cfg_p), ensure_ascii=False, indent=2))
         """
         let (_, out) = runPythonJSON(script: pyScript, stdinPayload: ["config_path": paths.configPath])
         txtOutput.string = out
@@ -471,7 +472,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.1.7). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.1.8). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -556,7 +557,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
 
     private func rebuildMenu() {
         let menu = NSMenu()
-        let line = NSMenuItem(title: isServiceRunning ? t("状态：运行中 (127.0.0.1:8765)", "Status: Running (127.0.0.1:8765)") : t("状态：已停止", "Status: Stopped"), action: nil, keyEquivalent: "")
+        let line = NSMenuItem(title: currentStatusTitle(), action: nil, keyEquivalent: "")
         line.isEnabled = false
         self.statusLine = line
         menu.addItem(line)
@@ -571,6 +572,8 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         xItem.isEnabled = isServiceRunning
         self.stopMenuItem = xItem
         menu.addItem(xItem)
+        menu.addItem(withTitle: t("接管流量（管理员授权）…", "Enable Routing (Admin)…"), action: #selector(enableRoutingAdmin), keyEquivalent: "")
+        menu.addItem(withTitle: t("生成本地 CA 证书", "Generate Local CA Cert"), action: #selector(generateLocalCA), keyEquivalent: "")
         menu.addItem(withTitle: t("检查更新", "Check for Updates"), action: #selector(checkUpdates), keyEquivalent: "u")
         menu.addItem(withTitle: t("环境体检", "Doctor"), action: #selector(runDoctor), keyEquivalent: "d")
 
@@ -682,11 +685,110 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         return code == 0
     }
 
+    private func isHostsRouted() -> Bool {
+        guard let hostsText = try? String(contentsOfFile: "/etc/hosts", encoding: .utf8) else { return false }
+        return hostsText.contains("SKYDIVING MANAGED ROUTE")
+    }
+
+    private func currentStatusTitle() -> String {
+        if !isServiceRunning {
+            return isHostsRouted()
+                ? t("状态：已停止（Hosts 残留接管块）", "Status: Stopped (hosts block present)")
+                : t("状态：已停止", "Status: Stopped")
+        }
+        return isHostsRouted()
+            ? t("状态：已接管流量 (127.0.0.1:8765)", "Status: Traffic routed (127.0.0.1:8765)")
+            : t("状态：本地服务运行中（未接管流量）", "Status: Local proxy running (traffic not routed)")
+    }
+
     private func setRunningUI(_ running: Bool, customTitle: String? = nil) {
         self.isServiceRunning = running
-        self.statusLine.title = customTitle ?? (running ? t("状态：运行中 (127.0.0.1:8765)", "Status: Running (127.0.0.1:8765)") : t("状态：已停止", "Status: Stopped"))
+        self.statusLine.title = customTitle ?? currentStatusTitle()
         self.startMenuItem?.isEnabled = !running
-        self.stopMenuItem?.isEnabled = running
+        self.stopMenuItem?.isEnabled = running || isHostsRouted()
+    }
+
+    private func shellSingleQuote(_ s: String) -> String {
+        return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func runAdminShell(_ command: String) -> (Int32, String) {
+        let escaped = command
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let appleScript = "do shell script \"\(escaped)\" with administrator privileges"
+        let (code, out, err) = runShell("/usr/bin/osascript", ["-e", appleScript])
+        return (code, (out + "\n" + err).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    @objc private func enableRoutingAdmin() {
+        guard let py = findPython3() else {
+            showAlert(title: t("未找到 python3", "python3 Not Found"), message: t("请先安装 Python 3.9+。", "Please install Python 3.9+."))
+            return
+        }
+        let paths = resolveUserConfigPaths(appRoot: rootDir)
+        let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(shellSingleQuote(paths.configPath)) " : ""
+        let pyPath = shellSingleQuote(rootDir + "/src")
+        let cmd = "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes apply --apply && (dscacheutil -flushcache || true) && (killall -HUP mDNSResponder || true)"
+        logMessage("Requesting admin privileges to enable routing.")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (code, output) = self.runAdminShell(cmd)
+            DispatchQueue.main.async {
+                self.setRunningUI(self.isServiceRunning)
+                if code == 0 {
+                    logMessage("Routing enabled via admin authorization.")
+                    self.showAlert(title: self.t("已接管流量", "Routing Enabled"), message: self.t("已写入 /etc/hosts 并刷新 DNS。停止时请点击「停止并回滚」。", "Updated /etc/hosts and flushed DNS. Use 'Stop & Rollback' to revert."))
+                } else {
+                    logMessage("Enable routing failed/cancelled (code=\(code)): \(output)")
+                    self.showAlert(title: self.t("接管流量未完成", "Routing Not Enabled"), message: output.isEmpty ? self.t("已取消或授权失败。", "Cancelled or authorization failed.") : output)
+                }
+            }
+        }
+    }
+
+    @objc private func generateLocalCA() {
+        guard let py = findPython3() else {
+            showAlert(title: t("未找到 python3", "python3 Not Found"), message: t("请先安装 Python 3.9+。", "Please install Python 3.9+."))
+            return
+        }
+        let paths = resolveUserConfigPaths(appRoot: rootDir)
+        var args = ["ca-init"]
+        if FileManager.default.fileExists(atPath: paths.configPath) {
+            args = ["--config", paths.configPath] + args
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: py)
+            task.arguments = ["-m", "skydiving"] + args
+            task.currentDirectoryURL = URL(fileURLWithPath: self.rootDir)
+            var env = ProcessInfo.processInfo.environment
+            let existingPP = env["PYTHONPATH"] ?? ""
+            env["PYTHONPATH"] = existingPP.isEmpty ? self.rootDir + "/src" : self.rootDir + "/src:" + existingPP
+            env["SKYDIVING_ENV_FILE"] = paths.envPath
+            task.environment = env
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = pipe
+            do {
+                try task.run()
+                task.waitUntilExit()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let out = String(data: data, encoding: .utf8) ?? ""
+                DispatchQueue.main.async {
+                    if task.terminationStatus == 0 {
+                        logMessage("Local CA ready (ca-init exit 0).")
+                        self.showAlert(title: self.t("本地 CA 证书已就绪", "Local CA Ready"), message: out)
+                    } else {
+                        logMessage("Local CA generation failed: \(out)")
+                        self.showAlert(title: self.t("生成 CA 证书失败", "CA Generation Failed"), message: out)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.showAlert(title: self.t("生成 CA 证书失败", "CA Generation Failed"), message: error.localizedDescription)
+                }
+            }
+        }
     }
 
     @objc private func startService() {
@@ -730,6 +832,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         let prevPP = env["PYTHONPATH"] ?? ""
         env["PYTHONPATH"] = prevPP.isEmpty ? "\(rootDir)/src" : "\(rootDir)/src:\(prevPP)"
         env["PYTHONUNBUFFERED"] = "1"
+        env["SKYDIVING_ENV_FILE"] = paths.envPath
         let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = extraPath + ((env["PATH"] ?? "").isEmpty ? "" : ":\(env["PATH"]!)")
         task.environment = env
@@ -795,15 +898,17 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
             }
         }
         serverProcess = nil
-        // Rollback hosts only if our managed marker is present
-        if let hostsText = try? String(contentsOfFile: "/etc/hosts", encoding: .utf8),
-           hostsText.contains("SKYDIVING MANAGED ROUTE") {
+        // Rollback hosts only if our managed marker is present (request admin auth)
+        if isHostsRouted(), let py = findPython3() {
             let paths = resolveUserConfigPaths(appRoot: rootDir)
-            var rbArgs = ["down", "--apply"]
-            if FileManager.default.fileExists(atPath: paths.configPath) {
-                rbArgs = ["--config", paths.configPath] + rbArgs
+            let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(shellSingleQuote(paths.configPath)) " : ""
+            let pyPath = shellSingleQuote(rootDir + "/src")
+            let cmd = "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes rollback --apply && (dscacheutil -flushcache || true) && (killall -HUP mDNSResponder || true)"
+            let (code, output) = runAdminShell(cmd)
+            if code != 0 {
+                logMessage("Admin rollback failed/cancelled (code=\(code)): \(output)")
+                showAlert(title: t("回滚 Hosts 失败", "Hosts Rollback Failed"), message: output)
             }
-            runPython(rbArgs)
         }
         setRunningUI(false)
         logMessage("Service stopped.")
@@ -821,7 +926,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.1.7"
+        return "0.1.8"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

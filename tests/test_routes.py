@@ -82,5 +82,38 @@ class TestTransactionalRoutes(unittest.TestCase):
             self.assertEqual(hosts.read_bytes(), original)
 
 
+    def test_apply_checks_writable_before_creating_applying_journal(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hosts = root / "hosts"
+            hosts.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+            mgr = TransactionalRouteManager(state_dir=root / "state", hosts_file=hosts)
+            with patch("skydiving.routes._is_path_writable", return_value=False):
+                with self.assertRaises(PermissionError):
+                    mgr.apply(dry_run=False)
+            self.assertFalse(mgr.journal_path.exists())
+            self.assertEqual(mgr.recover()["status"], "clean")
+
+    def test_recover_cleans_stale_applying_journal_when_hosts_unchanged(self) -> None:
+        from unittest.mock import patch
+        from skydiving.routes import sha256_bytes
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hosts = root / "hosts"
+            orig = b"127.0.0.1 localhost\n"
+            hosts.write_bytes(orig)
+            mgr = TransactionalRouteManager(state_dir=root / "state", hosts_file=hosts)
+            mgr.state_dir.mkdir(parents=True, exist_ok=True)
+            mgr._write_journal("applying", original_hosts_sha256=sha256_bytes(orig))
+            with patch("skydiving.routes._is_path_writable", return_value=False):
+                res = mgr.recover()
+            self.assertTrue(res["recovered"])
+            self.assertEqual(res["status"], "recovered_clean")
+            self.assertFalse(res["hosts_modified"])
+
+
 if __name__ == "__main__":
     unittest.main()

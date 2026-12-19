@@ -59,6 +59,16 @@ def _encode_hosts(text: str, bom: bool) -> bytes:
     return UTF8_BOM + enc if bom else enc
 
 
+def _is_path_writable(path: Path) -> bool:
+    """Return True if path can be atomically replaced by the current user."""
+    if path.exists():
+        return os.access(path, os.W_OK) and os.access(path.parent, os.W_OK)
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    return os.access(parent, os.W_OK)
+
+
 def strip_managed_hosts_block(content: str) -> str:
     """Remove balanced Skydiving-managed blocks without eating lines after orphan BEGIN."""
     lines = content.splitlines(keepends=True)
@@ -195,17 +205,29 @@ class TransactionalRouteManager:
         p = self.plan()
         if dry_run:
             return {"status": "dry_run", "plan": p.to_dict()}
+        if not _is_path_writable(self.hosts_file):
+            raise PermissionError(
+                f"Cannot modify {self.hosts_file}: administrator/root privileges are required."
+            )
         self.state_dir.mkdir(parents=True, exist_ok=True)
         cur = self.hosts_file.read_bytes() if self.hosts_file.is_file() else b""
-        j = self._read_journal()
-        if not j or j.get("state") in ("rolled_back", "clean"):
+        prev_j = self._read_journal()
+        if not prev_j or prev_j.get("state") in ("rolled_back", "clean"):
             _atomic_write(self.backup_hosts_path, cur, mode=0o600)
             orig_sha = sha256_bytes(cur)
         else:
-            orig_sha = str(j.get("original_hosts_sha256", sha256_bytes(cur)))
+            orig_sha = str(prev_j.get("original_hosts_sha256", sha256_bytes(cur)))
         self._write_journal("applying", original_hosts_sha256=orig_sha, target_hosts=list(self.target_hosts), split_tls_port=self.split_tls_port)
         des, _ = self._desired_hosts(cur)
-        _atomic_write(self.hosts_file, des, mode=0o644)
+        try:
+            _atomic_write(self.hosts_file, des, mode=0o644)
+        except OSError:
+            # hosts_file was NOT modified; clean up stale 'applying' journal entry
+            if prev_j is None:
+                self.journal_path.unlink(missing_ok=True)
+            else:
+                _atomic_write(self.journal_path, json.dumps(prev_j, indent=2, sort_keys=True).encode("utf-8"), mode=0o600)
+            raise
         if self.os_platform != "win32":
             _atomic_write(self.pf_anchor_file, p.pf_anchor_content.encode("utf-8"), mode=0o644)
         self._write_journal("active", original_hosts_sha256=orig_sha, applied_hosts_sha256=sha256_bytes(des), target_hosts=list(self.target_hosts), split_tls_port=self.split_tls_port)
@@ -232,13 +254,41 @@ class TransactionalRouteManager:
             self._write_journal("rolled_back", restored_from_snapshot=restored)
         return {"status": "rolled_back", "os_platform": self.os_platform, "restored_from_snapshot": restored, "hosts_sha256": sha256_bytes(self.hosts_file.read_bytes()) if self.hosts_file.is_file() else "", "rollback_commands": rb}
 
+    def _hosts_has_managed_block(self) -> bool:
+        if not self.hosts_file.is_file():
+            return False
+        return HOSTS_START_MARKER in self.hosts_file.read_text(encoding="utf-8", errors="replace")
+
     def recover(self) -> dict[str, Any]:
         if not self.journal_path.is_file():
             return {"status": "clean", "recovered": False}
         j = self._read_journal()
         if j is None:  # Corrupted/partial journal from mid-write crash
+            if not self._hosts_has_managed_block() and not _is_path_writable(self.hosts_file):
+                self.journal_path.unlink(missing_ok=True)
+                return {"status": "recovered_clean", "recovered": True, "previous_state": "corrupted", "hosts_modified": False}
+            if not _is_path_writable(self.hosts_file):
+                return {
+                    "status": "elevation_required", "recovered": False, "previous_state": "corrupted",
+                    "hosts_modified": self._hosts_has_managed_block(), "hosts_file": str(self.hosts_file),
+                    "error": f"Administrator/root privileges required to recover {self.hosts_file}.",
+                }
             return {"status": "recovered", "recovered": True, "previous_state": "corrupted", "rollback": self.rollback(dry_run=False)}
         if j.get("state") == "applying":
+            cur_bytes = self.hosts_file.read_bytes() if self.hosts_file.is_file() else b""
+            orig_sha = j.get("original_hosts_sha256")
+            has_block = self._hosts_has_managed_block()
+            hosts_unchanged = (not has_block) and (orig_sha is None or sha256_bytes(cur_bytes) == str(orig_sha))
+            if hosts_unchanged:
+                if self.state_dir.exists():
+                    self._write_journal("rolled_back", restored_from_snapshot=False, hosts_modified=False)
+                return {"status": "recovered_clean", "recovered": True, "previous_state": "applying", "hosts_modified": False}
+            if not _is_path_writable(self.hosts_file):
+                return {
+                    "status": "elevation_required", "recovered": False, "previous_state": "applying",
+                    "hosts_modified": True, "hosts_file": str(self.hosts_file),
+                    "error": f"Administrator/root privileges required to roll back {self.hosts_file}.",
+                }
             return {"status": "recovered", "recovered": True, "previous_state": "applying", "rollback": self.rollback(dry_run=False)}
         return {"status": j.get("state", "unknown"), "recovered": False}
 

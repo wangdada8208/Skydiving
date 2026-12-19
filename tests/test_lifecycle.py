@@ -81,5 +81,21 @@ class TestLifecycleOneClick(unittest.TestCase):
         self.assertIn("down --apply", stop_cmd)
 
 
+    def test_ca_init_reports_generation_failure_cleanly(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from skydiving.lifecycle import ensure_local_ca
+
+        with tempfile.TemporaryDirectory() as td:
+            ca = Path(td) / "certs" / "skydiving-ca.pem"
+            fake_res = MagicMock(returncode=1, stderr="mock openssl error")
+            with patch("skydiving.lifecycle.shutil.which", return_value="/usr/bin/openssl"), patch(
+                "skydiving.lifecycle.subprocess.run", return_value=fake_res
+            ):
+                res = ensure_local_ca(ca, apply=True)
+            self.assertEqual(res["status"], "generation_failed")
+            self.assertFalse(res["generated"])
+            self.assertIn("mock openssl error", res["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

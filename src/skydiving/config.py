@@ -8,6 +8,7 @@ try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # Python 3.9 / 3.10 fallback (macOS system python3)
     tomllib = None  # type: ignore[assignment]
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -219,9 +220,81 @@ class SkydivingConfig:
         }
 
 
+def read_env_file(path: Path) -> dict[str, str]:
+    """Parse a simple KEY=VALUE .env file without mutating os.environ."""
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        key = k.strip()
+        if not key:
+            continue
+        out[key] = v.strip().strip('"').strip("'")
+    return out
+
+
+def resolve_env_candidates(
+    config_path: str | Path | None = None,
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    """Return ordered .env candidate paths matching Settings save locations."""
+    from .platform_ops import default_config_dir
+
+    source_env = os.environ if env is None else env
+    candidates: list[Path] = []
+    explicit = source_env.get("SKYDIVING_ENV_FILE", "").strip()
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    if config_path is not None:
+        cp = Path(config_path).expanduser()
+        candidates.append(cp.parent / ".env")
+        if cp.parent.name == "config":
+            candidates.append(cp.parent.parent / ".env")
+    cfg_dir = Path(default_config_dir(platform_name, source_env)).expanduser()
+    candidates.append(cfg_dir / ".env")
+    candidates.append(Path.cwd() / ".env")
+
+    seen: set[str] = set()
+    uniq: list[Path] = []
+    for p in candidates:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            uniq.append(p)
+    return uniq
+
+
+def load_effective_env(
+    config_path: str | Path | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    platform_name: str | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Merge base env with canonical .env files; explicit env vars always win."""
+    merged = dict(os.environ if base_env is None else base_env)
+    loaded_files: list[str] = []
+    for cand in resolve_env_candidates(config_path, platform_name=platform_name, env=merged):
+        if not cand.is_file():
+            continue
+        parsed = read_env_file(cand)
+        if parsed:
+            loaded_files.append(str(cand))
+            for k, v in parsed.items():
+                if k not in merged or not merged[k].strip():
+                    merged[k] = v
+    return merged, loaded_files
+
+
 def load_config(path: str | Path | None = None, env: dict[str, str] | None = None) -> SkydivingConfig:
     """Load optional TOML config and apply SKYDIVING_* environment overrides."""
     cfg = SkydivingConfig()
+    cfg_path: Path | None = None
     if path is not None:
         cfg_path = Path(path).expanduser()
         if not cfg_path.is_file():
@@ -231,7 +304,11 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
                 _apply_toml(cfg, tomllib.load(fh))
         else:
             _apply_toml(cfg, _parse_toml_fallback(cfg_path.read_text(encoding="utf-8")))
-    _apply_env(cfg, os.environ if env is None else env)
+    if env is None:
+        effective_env, _ = load_effective_env(cfg_path, base_env=os.environ)
+    else:
+        effective_env = env
+    _apply_env(cfg, effective_env)
     cfg.validate()
     return cfg
 

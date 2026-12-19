@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .config import MODEL_THINKING_RULES, SkydivingConfig
+from .config import MODEL_THINKING_RULES, SkydivingConfig, load_effective_env
 from .platform_ops import (
     default_ca_cert_path, default_config_dir, default_hosts_file, default_state_dir,
     default_trace_dir, detect_skydive_install, is_admin, normalize_platform,
@@ -18,7 +18,13 @@ from .platform_ops import (
 from .routes import TransactionalRouteManager
 
 
-def run_doctor(config: SkydivingConfig, *, platform_name: str | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def run_doctor(
+    config: SkydivingConfig,
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    config_path: str | Path | None = None,
+) -> dict[str, Any]:
     warnings = config.validate()
     plat = normalize_platform(platform_name)
     is_mac, is_win = plat == "darwin", plat == "win32"
@@ -26,7 +32,10 @@ def run_doctor(config: SkydivingConfig, *, platform_name: str | None = None, env
     ca_str = default_ca_cert_path("win32", env) if is_win and config.routing.ca_cert_path.startswith("~") else config.routing.ca_cert_path
     hosts_p, ca_p = Path(hosts_str).expanduser(), Path(ca_str).expanduser()
     skydive = detect_skydive_install(plat, env)
-    env_map = dict(env) if env is not None else None
+    if env is None:
+        env_map, loaded_env_files = load_effective_env(config_path, base_env=os.environ, platform_name=plat)
+    else:
+        env_map, loaded_env_files = dict(env), []
 
     mgr = TransactionalRouteManager(
         state_dir=config.routing.state_dir, hosts_file=hosts_str, pf_anchor=config.routing.pf_anchor,
@@ -77,6 +86,7 @@ def run_doctor(config: SkydivingConfig, *, platform_name: str | None = None, env
             "netsh_available": shutil.which("netsh") is not None if is_win else False,
             "certutil_available": shutil.which("certutil") is not None if is_win else False,
             "ca_cert_exists": ca_p.is_file(), "ca_cert_path": str(ca_p),
+            "loaded_env_files": loaded_env_files,
         },
         "dual_model": {"enabled": config.dual_model.enabled, "primary": _slot(config.dual_model.primary), "secondary": _slot(config.dual_model.secondary)},
         "routing": mgr.status(),

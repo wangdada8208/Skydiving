@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import webbrowser
 from typing import Sequence
 
-from .config import ConfigError, load_config
+from pathlib import Path
+
+from .config import ConfigError, load_config, load_effective_env
 from .doctor import run_doctor
-from .lifecycle import ensure_config_file, run_down, run_up
+from .lifecycle import ensure_config_file, ensure_local_ca, run_down, run_up
 from .platform_ops import build_ca_trust_commands, default_ca_cert_path, default_hosts_file, normalize_platform
 from .router import DualModelRouter
 from .routes import TransactionalRouteManager
@@ -43,6 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
     ca = sub.add_parser("ca-commands")
     ca.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
     ca.add_argument("--scope", choices=["user", "machine"], default="user")
+
+    ca_init = sub.add_parser("ca-init", help="Generate local Root CA cert in user space (no elevation required)")
+    ca_init.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
+    ca_init.add_argument("--scope", choices=["user", "machine"], default="user")
 
     rt = sub.add_parser("route-task")
     rt.add_argument("task_kind")
@@ -83,8 +90,12 @@ def _out(data: object) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg_path = ensure_config_file(args.config) if args.command in ("up", "down") else args.config
+    eff_env, _ = load_effective_env(cfg_path, base_env=os.environ)
+    for k, v in eff_env.items():
+        if k not in os.environ or not os.environ[k].strip():
+            os.environ[k] = v
     try:
-        cfg = load_config(cfg_path)
+        cfg = load_config(cfg_path, env=eff_env)
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
@@ -97,13 +108,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         do_apply = bool(args.apply and not args.dry_run)
         _out(run_down(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope))
     elif cmd == "doctor":
-        _out(run_doctor(cfg, platform_name=args.platform))
+        _out(run_doctor(cfg, platform_name=args.platform, config_path=cfg_path))
     elif cmd == "config":
         _out({"valid": True, "warnings": cfg.validate()} if args.config_cmd == "validate" else cfg.to_public_dict())
     elif cmd == "ca-commands":
         plat = normalize_platform(args.platform)
         ca_p = default_ca_cert_path("win32") if plat == "win32" and cfg.routing.ca_cert_path.startswith("~") else cfg.routing.ca_cert_path
         _out(build_ca_trust_commands(ca_p, platform_name=plat, scope=args.scope))
+    elif cmd == "ca-init":
+        plat = normalize_platform(args.platform)
+        ca_p = default_ca_cert_path("win32") if plat == "win32" and cfg.routing.ca_cert_path.startswith("~") else cfg.routing.ca_cert_path
+        res = ensure_local_ca(Path(ca_p).expanduser(), apply=True)
+        res["trust_commands"] = build_ca_trust_commands(ca_p, platform_name=plat, scope=args.scope)
+        _out(res)
+        return 0 if res.get("status") in ("exists", "generated") else 1
     elif cmd == "route-task":
         _out(DualModelRouter(cfg).route(
             args.task_kind, previous_error=args.previous_error, confidence=args.confidence,

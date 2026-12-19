@@ -63,7 +63,7 @@ class TestTraceServerDoctor(unittest.TestCase):
                     decision = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(decision["role"], "secondary")
                     self.assertEqual(decision["model"], "gemini-helium")
-                    self.assertEqual(decision["thinking_level"], "medium")
+                    self.assertEqual(decision["thinking_level"], "xhigh")
             finally:
                 srv.shutdown()
                 srv.server_close()

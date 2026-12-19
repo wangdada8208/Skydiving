@@ -16,6 +16,7 @@ from .router import DualModelRouter
 from .routes import TransactionalRouteManager
 from .server import create_server
 from .trace import TrajectoryRecorder
+from .updater import apply_update, check_update
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,6 +66,9 @@ def build_parser() -> argparse.ArgumentParser:
     srv = sub.add_parser("serve")
     srv.add_argument("--host", default=None)
     srv.add_argument("--port", type=int, default=None)
+    p_upd = sub.add_parser("update", help="Check or apply Skydiving self-update")
+    p_upd.add_argument("--check", action="store_true", help="Only check latest GitHub Release")
+    p_upd.add_argument("--apply", action="store_true", help="Apply update (default is dry-run)")
     ui_p = sub.add_parser("ui", help="Start server and open local Control Panel")
     ui_p.add_argument("--host", default=None)
     ui_p.add_argument("--port", type=int, default=None)
@@ -135,6 +139,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             pass
         finally:
             srv.server_close()
+    elif cmd == "update":
+        if args.check and not args.apply:
+            _out(check_update())
+        else:
+            _out(apply_update(dry_run=not args.apply))
     elif cmd == "serve":
         cfg.server.host = args.host or cfg.server.host
         cfg.server.port = args.port or cfg.server.port

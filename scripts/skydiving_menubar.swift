@@ -19,6 +19,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Start Skydiving", action: #selector(startService), keyEquivalent: "s")
         menu.addItem(withTitle: "Stop & Rollback", action: #selector(stopService), keyEquivalent: "x")
         menu.addItem(withTitle: "Run Doctor", action: #selector(runDoctor), keyEquivalent: "d")
+        menu.addItem(withTitle: "Check for Updates / 一键更新", action: #selector(checkUpdates), keyEquivalent: "u")
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "Quit", action: #selector(quitApp), keyEquivalent: "q")
         menu.items.forEach { $0.target = self }
@@ -40,6 +41,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     @objc private func startService() { runPython(["ui"]) }
     @objc private func stopService() { runPython(["down", "--apply"]) }
     @objc private func runDoctor() { runPython(["doctor"]) }
+    @objc private func checkUpdates() { runPython(["update", "--apply"]) }
     @objc private func quitApp() { NSApp.terminate(nil) }
 }
 

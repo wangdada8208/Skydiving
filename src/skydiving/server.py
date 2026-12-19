@@ -16,6 +16,7 @@ from .router import DualModelRouter
 from .routes import TransactionalRouteManager
 from .trace import TrajectoryRecorder
 from .ui import UI_HTML, apply_ui_config_update, build_ui_state, is_loopback_origin
+from .updater import apply_update, check_update
 
 _JSON_CT = "application/json; charset=utf-8"
 _HTML_CT = "text/html; charset=utf-8"
@@ -87,6 +88,8 @@ def create_server(
                 self._send(200, _UI_BYTES, ct=_HTML_CT)
             elif path == "/skydiving/ui/api/state":
                 self._send_json(200, _ui_state())
+            elif path == "/skydiving/ui/api/update":
+                self._send_json(200, check_update())
             elif path in ("/healthz", "/livez"):
                 self._send_json(200, {
                     "status": "ok", "service": "skydiving", "version": __version__,
@@ -126,6 +129,8 @@ def create_server(
                         self._send_json(200, run_doctor(config))
                     elif path == "/skydiving/ui/api/rollback":
                         self._send_json(200, route_mgr.rollback(dry_run=False))
+                    elif path == "/skydiving/ui/api/update":
+                        self._send_json(200, apply_update(dry_run=bool(body.get("dry_run", False))))
                     else:
                         self._send(404, _NOT_FOUND(path))
                 except Exception as exc:

@@ -299,6 +299,8 @@ UI_HTML = r"""<!doctype html>
       <button class="primary" id="saveBtn">保存设置</button>
       <button id="doctorBtn">运行诊断 (Doctor)</button>
       <button id="rollbackBtn">回滚 Hosts</button>
+      <button id="checkUpdateBtn">检查更新</button>
+      <button id="updateBtn">一键更新</button>
     </div>
   </div>
 
@@ -308,6 +310,7 @@ UI_HTML = r"""<!doctype html>
       <div class="stat">丢弃轨迹数<b id="traceDrops">-</b></div>
       <div class="stat">Hosts 状态<b id="routeState">-</b></div>
     </div>
+    <div class="hint" id="updateStatus">版本检查：未执行</div>
     <pre id="output">等待操作...</pre>
   </div>
 </div>
@@ -383,6 +386,28 @@ $("rollbackBtn").addEventListener("click", async () => {
     const d = await api("/skydiving/ui/api/rollback", {method: "POST"});
     $("output").textContent = JSON.stringify(d, null, 2);
   } catch (e) { $("output").textContent = "回滚失败: " + e.message; }
+});
+$("checkUpdateBtn").addEventListener("click", async () => {
+  try {
+    const d = await api("/skydiving/ui/api/update");
+    $("updateStatus").textContent = d.update_available
+      ? `发现新版本：v${d.latest_version}（当前 v${d.current_version}）`
+      : (d.status === "ok" ? `已是最新版本：v${d.current_version}` : `检查失败：${d.error || d.status}`);
+    $("output").textContent = JSON.stringify(d, null, 2);
+  } catch (e) { $("output").textContent = "检查更新失败: " + e.message; }
+});
+$("updateBtn").addEventListener("click", async () => {
+  try {
+    const d = await api("/skydiving/ui/api/update", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({dry_run: false})
+    });
+    $("updateStatus").textContent = d.status === "updated"
+      ? `已更新至 v${d.updated_to}，请重启 Skydiving`
+      : `更新状态：${d.status}`;
+    $("output").textContent = JSON.stringify(d, null, 2);
+  } catch (e) { $("output").textContent = "更新失败: " + e.message; }
 });
 api("/skydiving/ui/api/state").then(render).catch(e => { $("output").textContent = e.message; });
 </script>

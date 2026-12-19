@@ -18,15 +18,18 @@ class TestTraceServerDoctor(unittest.TestCase):
     def test_trace_redaction_and_retention(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rec = TrajectoryRecorder(tmp, max_sessions=2, redact=True)
-            rec.start_session("s1", {"model": "your-primary-model"})
-            rec.record_event("s1", {"api_key": "sk-1234567890abcdef", "msg": "ok"})
-            rec.start_session("s2")
-            rec.start_session("s3")
-            sessions = rec.list_sessions()
-            self.assertEqual(len(sessions), 2)
-            rec.record_event("s3", {"headers": {"Authorization": "Bearer supersecret999"}})
-            events = rec.read_events("s3")
-            self.assertEqual(events[0]["headers"]["Authorization"], "[REDACTED]")
+            try:
+                rec.start_session("s1", {"model": "your-primary-model"})
+                rec.record_event("s1", {"api_key": "sk-1234567890abcdef", "msg": "ok"})
+                rec.start_session("s2")
+                rec.start_session("s3")
+                sessions = rec.list_sessions()
+                self.assertEqual(len(sessions), 2)
+                rec.record_event("s3", {"headers": {"Authorization": "Bearer supersecret999"}})
+                events = rec.read_events("s3")
+                self.assertEqual(events[0]["headers"]["Authorization"], "[REDACTED]")
+            finally:
+                rec.close()
 
     def test_http_server_and_doctor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

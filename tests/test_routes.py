@@ -25,6 +25,7 @@ class TestTransactionalRoutes(unittest.TestCase):
                 pf_anchor_file=root / "pf.anchor",
                 target_hosts=("chatgpt.com",),
                 split_tls_port=8443,
+                target_platform="darwin",
             )
 
             dry = mgr.apply(dry_run=True)

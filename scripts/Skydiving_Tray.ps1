@@ -31,6 +31,11 @@ $miDoc.Add_Click({
     Start-Process -FilePath "powershell" -ArgumentList "-NoExit", "-File", (Join-Path $ScriptDir "doctor_windows.ps1")
 })
 
+$miUpdate = $menu.Items.Add("Check for Updates / 一键更新")
+$miUpdate.Add_Click({
+    Start-Process -FilePath "powershell" -ArgumentList "-NoExit", "-Command", "python -m skydiving update --apply" -WorkingDirectory $RootDir
+})
+
 $menu.Items.Add("-") | Out-Null
 $miExit = $menu.Items.Add("Exit")
 $miExit.Add_Click({

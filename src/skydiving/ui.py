@@ -16,6 +16,7 @@ from .config import (
     SkydivingConfig,
     build_realtime_url,
     clean_secret_input,
+    clean_url_input,
     is_masked_secret,
     is_placeholder_secret,
     parse_realtime_url,
@@ -341,7 +342,7 @@ def apply_ui_config_update(
         tl = str(body["primary_thinking_level"] or "").strip().lower()
         cand.dual_model.primary.thinking_level = tl or None
     if "base_url" in body:
-        u = str(body["base_url"]).strip()
+        u = clean_url_input(str(body["base_url"] or ""))
         if u:
             cand.providers[provider].base_url = u
             cand.dual_model.primary.base_url_override = ""
@@ -362,7 +363,7 @@ def apply_ui_config_update(
                 raise ValueError(f"未知副提供商: '{sp}'")
             cand.dual_model.secondary.provider = sp
     if "secondary_base_url" in body:
-        cand.dual_model.secondary.base_url_override = str(body["secondary_base_url"] or "").strip()
+        cand.dual_model.secondary.base_url_override = clean_url_input(str(body["secondary_base_url"] or ""))
     if "secondary_model" in body:
         sm = str(body["secondary_model"]).strip()
         if sm:
@@ -387,16 +388,16 @@ def apply_ui_config_update(
             raise ValueError(f"无效语音传输协议: '{rt}'")
         cand.realtime.transport = rt
     if "realtime_host" in body and cand.realtime.preset != "custom":
-        cand.realtime.host = str(body["realtime_host"] or "").strip()
+        cand.realtime.host = clean_url_input(str(body["realtime_host"] or ""))
     if "realtime_model" in body:
-        cand.realtime.model = str(body["realtime_model"] or "").strip()
+        cand.realtime.model = clean_url_input(str(body["realtime_model"] or ""))
     if "realtime_key_source" in body:
         ks = str(body["realtime_key_source"] or "auto").strip().lower()
         if ks not in ("auto", "primary", "custom"):
             raise ValueError(f"无效语音密钥来源: '{ks}'")
         cand.realtime.key_source = ks
     if "realtime_upstream_url" in body:
-        cand.realtime.upstream_url = str(body["realtime_upstream_url"] or "").strip()
+        cand.realtime.upstream_url = clean_url_input(str(body["realtime_upstream_url"] or ""))
     elif "realtime_preset" in body and cand.realtime.preset != "custom":
         built = build_realtime_url(
             cand.realtime.preset,

@@ -24,6 +24,7 @@ from .config import (
     ModelSlotConfig,
     ProviderConfig,
     SkydivingConfig,
+    clean_url_input,
     resolve_realtime_dialect,
     slot_api_key_env,
 )
@@ -120,7 +121,7 @@ def _resolve_proxy(scheme: str, host: str) -> tuple[str, int] | None:
 
 def normalize_base_url(raw_url: str, kind: str) -> str:
     """Normalize provider base URL, stripping pasted endpoint paths and filling default version prefix."""
-    raw = (raw_url or "").strip().rstrip("/")
+    raw = clean_url_input(raw_url).rstrip("/")
     if not raw:
         raise ProviderAdapterError(
             "API Base URL 不能为空。",
@@ -171,7 +172,7 @@ def resolve_realtime_endpoint(
     preset: str = "",
 ) -> str:
     """Resolve final Realtime endpoint URL with dialect-aware query allowlisting."""
-    raw = (upstream_url or "").strip()
+    raw = clean_url_input(upstream_url)
     if not raw:
         return ""
     sp = urlsplit(raw)
@@ -186,7 +187,7 @@ def resolve_realtime_endpoint(
     # Explicit endpoint path or query already configured (e.g. Bailian ?model=... or OpenAI /v1/realtime?model=...)
     merged_pairs = parse_qsl(sp.query, keep_blank_values=True)
     existing_keys = {k.lower() for k, _ in merged_pairs}
-    clean_model = (default_model or "").strip()
+    clean_model = clean_url_input(default_model)
     if clean_model and "model" not in existing_keys:
         merged_pairs.append(("model", clean_model))
         existing_keys.add("model")

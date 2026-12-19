@@ -234,7 +234,7 @@ function Show-SettingsDialog {
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.1.8). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v0.1.9). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application
@@ -351,7 +351,7 @@ try {
         $miRoute = $menu.Items.Add((T "接管流量（管理员授权）…" "Enable Routing (Admin)…"))
         $miRoute.Add_Click({
             $argsList = "-m skydiving --config `"$ConfigPath`" routes apply --apply"
-            Start-Process -FilePath "python" -ArgumentList $argsList -WorkingDirectory $RootDir -Verb RunAs
+            Start-Process -FilePath "python" -ArgumentList $argsList -WorkingDirectory $DataDir -Verb RunAs
         })
         $miCa = $menu.Items.Add((T "生成本地 CA 证书" "Generate Local CA Cert"))
         $miCa.Add_Click({

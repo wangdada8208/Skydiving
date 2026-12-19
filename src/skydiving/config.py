@@ -291,6 +291,39 @@ def load_effective_env(
     return merged, loaded_files
 
 
+def resolve_user_data_root(
+    config_path: str | Path | None = None,
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Return writable user data root for relative runtime dirs (never '/')."""
+    from .platform_ops import default_config_dir
+
+    if config_path is not None:
+        cp = Path(config_path).expanduser()
+        return cp.parent.parent if cp.parent.name == "config" else cp.parent
+    source_env = os.environ if env is None else env
+    return Path(default_config_dir(platform_name, source_env)).expanduser()
+
+
+def resolve_runtime_dir(
+    raw_path: str,
+    *,
+    config_path: str | Path | None = None,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve a possibly-relative runtime directory to an absolute writable path."""
+    if not raw_path:
+        return raw_path
+    p = Path(raw_path).expanduser()
+    if p.is_absolute():
+        return str(p)
+    root = resolve_user_data_root(config_path, platform_name=platform_name, env=env)
+    return str((root / p).resolve(strict=False))
+
+
 def load_config(path: str | Path | None = None, env: dict[str, str] | None = None) -> SkydivingConfig:
     """Load optional TOML config and apply SKYDIVING_* environment overrides."""
     cfg = SkydivingConfig()
@@ -309,6 +342,10 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
     else:
         effective_env = env
     _apply_env(cfg, effective_env)
+    cfg.routing.state_dir = resolve_runtime_dir(cfg.routing.state_dir, config_path=cfg_path, env=effective_env)
+    cfg.trace.dir = resolve_runtime_dir(cfg.trace.dir, config_path=cfg_path, env=effective_env)
+    if cfg.routing.pf_anchor_file:
+        cfg.routing.pf_anchor_file = resolve_runtime_dir(cfg.routing.pf_anchor_file, config_path=cfg_path, env=effective_env)
     cfg.validate()
     return cfg
 

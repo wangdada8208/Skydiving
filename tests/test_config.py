@@ -106,6 +106,32 @@ supports_thought_signatures = false
             self.assertEqual(merged["SKYDIVING_PORT"], "7777")
             self.assertIn(str(dotenv), loaded)
 
+    def test_relative_state_and_trace_dirs_resolve_from_config_root_not_cwd(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "config"
+            cfg_dir.mkdir()
+            cfg_path = cfg_dir / "skydiving.toml"
+            cfg_path.write_text(
+                '[routing]\nstate_dir = "./state"\n\n[trace]\ndir = "./traces"\n',
+                encoding="utf-8",
+            )
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir("/")
+                cfg = load_config(cfg_path, env={})
+            finally:
+                os.chdir(orig_cwd)
+            expected_state = str((root / "state").resolve(strict=False))
+            expected_trace = str((root / "traces").resolve(strict=False))
+            self.assertEqual(cfg.routing.state_dir, expected_state)
+            self.assertEqual(cfg.trace.dir, expected_trace)
+            self.assertNotEqual(cfg.routing.state_dir, "/state")
+            self.assertNotEqual(cfg.trace.dir, "/traces")
+
 
 if __name__ == "__main__":
     unittest.main()

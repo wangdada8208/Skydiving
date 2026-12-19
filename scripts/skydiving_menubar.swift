@@ -472,7 +472,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.1.8). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.1.9). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -731,7 +731,8 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         let paths = resolveUserConfigPaths(appRoot: rootDir)
         let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(shellSingleQuote(paths.configPath)) " : ""
         let pyPath = shellSingleQuote(rootDir + "/src")
-        let cmd = "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes apply --apply && (dscacheutil -flushcache || true) && (killall -HUP mDNSResponder || true)"
+        let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
+        let cmd = "cd \(shellSingleQuote(dataDir)) && PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes apply --apply && (dscacheutil -flushcache || true) && (killall -HUP mDNSResponder || true)"
         logMessage("Requesting admin privileges to enable routing.")
         DispatchQueue.global(qos: .userInitiated).async {
             let (code, output) = self.runAdminShell(cmd)
@@ -905,7 +906,8 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
             let paths = resolveUserConfigPaths(appRoot: rootDir)
             let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(shellSingleQuote(paths.configPath)) " : ""
             let pyPath = shellSingleQuote(rootDir + "/src")
-            let cmd = "PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes rollback --apply && (dscacheutil -flushcache || true) && (killall -HUP mDNSResponder || true)"
+            let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
+            let cmd = "cd \(shellSingleQuote(dataDir)) && PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes rollback --apply && (dscacheutil -flushcache || true) && (killall -HUP mDNSResponder || true)"
             let (code, output) = runAdminShell(cmd)
             if code != 0 {
                 logMessage("Admin rollback failed/cancelled (code=\(code)): \(output)")
@@ -928,7 +930,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.1.8"
+        return "0.1.9"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

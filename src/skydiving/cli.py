@@ -9,6 +9,12 @@ from typing import Sequence
 
 from .config import ConfigError, load_config
 from .doctor import run_doctor
+from .platform_ops import (
+    build_ca_trust_commands,
+    default_ca_cert_path,
+    default_hosts_file,
+    normalize_platform,
+)
 from .router import DualModelRouter
 from .routes import TransactionalRouteManager
 from .server import create_server
@@ -18,20 +24,25 @@ from .trace import TrajectoryRecorder
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skydiving",
-        description="Dual-model, provider-agnostic bridge & transactional route manager for Skydive.app",
+        description="Provider-agnostic bridge & transactional route manager for unmodified ChatGPT / Skydive desktop app",
     )
     parser.add_argument("--config", "-c", help="Path to TOML configuration file", default=None)
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("doctor", help="Run environment, config, dual-model, and route diagnostics")
+    doc_p = sub.add_parser("doctor", help="Run environment, config, model, and route diagnostics")
+    doc_p.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
 
     cfg_p = sub.add_parser("config", help="Inspect or validate configuration")
     cfg_sub = cfg_p.add_subparsers(dest="config_cmd", required=True)
-    cfg_sub.add_parser("validate", help="Validate config and thinking_level compatibility")
+    cfg_sub.add_parser("validate", help="Validate config and optional model compatibility rules")
     cfg_sub.add_parser("show", help="Print secret-free effective config as JSON")
 
-    rt_p = sub.add_parser("route-task", help="Preview dual-model routing decision for a task")
+    ca_p = sub.add_parser("ca-commands", help="Print dry-run Root CA trust/rollback commands")
+    ca_p.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
+    ca_p.add_argument("--scope", choices=["user", "machine"], default="user")
+
+    rt_p = sub.add_parser("route-task", help="Preview routing decision for a task")
     rt_p.add_argument("task_kind", help="e.g. planning, reasoning, action_execution, code_edit, tool_call")
     rt_p.add_argument("--previous-error", default=None)
     rt_p.add_argument("--confidence", type=float, default=None)
@@ -41,7 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     rt_p.add_argument("--model", default=None)
     rt_p.add_argument("--thinking-level", default=None)
 
-    rm_p = sub.add_parser("routes", help="Manage transactional hosts/pf routes")
+    rm_p = sub.add_parser("routes", help="Manage transactional hosts/route rules (macOS & Windows)")
+    rm_p.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
     rm_sub = rm_p.add_subparsers(dest="routes_cmd", required=True)
     for action in ("plan", "status", "recover"):
         rm_sub.add_parser(action)
@@ -77,7 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.command == "doctor":
-        _print_json(run_doctor(config))
+        _print_json(run_doctor(config, platform_name=args.platform))
         return 0
 
     if args.command == "config":
@@ -88,6 +100,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.config_cmd == "show":
             _print_json(config.to_public_dict())
             return 0
+
+    if args.command == "ca-commands":
+        plat = normalize_platform(args.platform)
+        ca_path = (
+            default_ca_cert_path("win32")
+            if plat == "win32" and config.routing.ca_cert_path.startswith("~")
+            else config.routing.ca_cert_path
+        )
+        _print_json(build_ca_trust_commands(ca_path, platform_name=plat, scope=args.scope))
+        return 0
 
     if args.command == "route-task":
         router = DualModelRouter(config)
@@ -105,13 +127,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "routes":
+        plat = normalize_platform(args.platform)
+        hosts_file = (
+            default_hosts_file("win32")
+            if plat == "win32" and config.routing.hosts_file == "/etc/hosts"
+            else config.routing.hosts_file
+        )
+        ca_path = (
+            default_ca_cert_path("win32")
+            if plat == "win32" and config.routing.ca_cert_path.startswith("~")
+            else config.routing.ca_cert_path
+        )
         mgr = TransactionalRouteManager(
             state_dir=config.routing.state_dir,
-            hosts_file=config.routing.hosts_file,
+            hosts_file=hosts_file,
             pf_anchor=config.routing.pf_anchor,
             pf_anchor_file=config.routing.pf_anchor_file,
             target_hosts=config.server.target_hosts,
             split_tls_port=config.server.split_tls_port,
+            socks5_port=config.server.socks5_port,
+            ca_cert_path=ca_path,
+            target_platform=plat,
         )
         if args.routes_cmd == "plan":
             _print_json(mgr.plan().to_dict())

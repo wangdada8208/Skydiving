@@ -76,18 +76,47 @@ export SKYDIVING_SECONDARY_MODEL=your-local-model
 - `GET /skydiving/v1/trajectories` — 已记录的会话轨迹索引
 - `POST /skydiving/v1/route-task` — 模型路由决策 API
 
-## 已在 Linux 验证 vs 仍需 macOS 实机验证
+## Windows 支持与安装指南
 
-- **已在 Linux 验证**：
+OpenAI 已于 **2026-12-18** 在 **Windows 版 ChatGPT 桌面应用**上线 Skydive（如同时安装了 `ChatGPT` 与 `ChatGPT Classic`，请打开新版 `ChatGPT`）。Skydiving 现通过 `src/skydiving/platform_ops.py` 提供 **macOS / Windows / Linux** 跨平台 OS 适配层，保持核心原则不变：**零修改官方桌面客户端 + 提供商无关可插拔后端**。
+
+### Windows 关键能力（默认 Dry-Run 安全模式）
+
+- **事务化 `hosts` 管理**：自动解析 `%SystemRoot%\System32\drivers\etc\hosts`，保留 **UTF-8 BOM** 与 **CRLF** 换行符，写入前清除只读属性、生成 SHA-256 快照与 `route_journal.json`，支持 `plan` / `apply` / `recover` / 精确回滚。
+- **网络与证书命令计划**：自动生成 `ipconfig /flushdns`、`netsh interface portproxy`、`netsh advfirewall` 与 `certutil`（支持 `-user Root` 当前用户免提权与 `machine` 系统级选项）的 Apply / Rollback 命令计划，**绝不静默执行提权改动**。
+- **跨平台诊断**：`skydiving doctor --platform win32` 检测管理员权限、`hosts` 读写状态、`%LOCALAPPDATA%\Skydiving` 目录、`ipconfig` / `netsh` / `certutil` 可用性及 ChatGPT 桌面应用安装提示。
+
+### Windows PowerShell 脚本
+
+```powershell
+# 1. 环境诊断（只读）
+.\scripts\doctor_windows.ps1
+
+# 2. 预览安装计划（默认 dry-run，不修改系统文件）
+.\scripts\install_windows.ps1
+
+# 3. 仅初始化本地目录（%LOCALAPPDATA%\Skydiving\state|logs|certs）
+.\scripts\install_windows.ps1 -Apply
+
+# 4. 预览 / 执行回滚（仅还原 hosts 快照并提示清理命令）
+.\scripts\uninstall_windows.ps1
+.\scripts\uninstall_windows.ps1 -Apply
+```
+
+> 常见排查：修改 `hosts`、`netsh portproxy/firewall` 及系统级 `certutil -addstore Root` 需在**管理员 PowerShell** 中运行；仅使用当前用户证书信任（`-CaScope user`）无需管理员权限。
+
+## 验证范围：已通过自动化验证 vs 需实机验证
+
+- **已在 Linux（Memoh / Debian 13, Python 3.13.5）验证**：
   - 提供商无关配置加载、环境变量覆盖与可选双模型路由校验
   - 多提供商请求 payload 构造（OpenAI 兼容、Gemini Interactions API、Ollama）
   - 全局敏感信息脱敏与 Schema v2 JSONL 轨迹记录及过期清理
-  - 事务化路由 `plan` / `apply` / 幂等重入 / 模拟崩溃 `recover` / SHA-256 精确 `rollback`
+  - macOS / Linux 事务化路由 `plan` / `apply` / 幂等重入 / 崩溃恢复 `recover` / SHA-256 精确 `rollback`
+  - **Windows 模拟测试**：`SystemRoot`/`LOCALAPPDATA`/`APPDATA` 路径解析、UTF-8 BOM 与 CRLF 保留、只读属性处理、`ipconfig`/`netsh`/`certutil` 命令计划生成、模拟 `win32` `doctor` 诊断与 PowerShell 脚本结构校验
   - 本地 HTTP 服务端点与 `skydiving doctor`
-- **仍需 macOS + 官方 `Skydive.app` 实机验证**：
-  - macOS `pfctl` 内核规则加载与卸载
-  - macOS Keychain 本地 Root CA 信任与吊销
-  - 真实 `Skydive.app` 的 Split-TLS / SOCKS5 拦截与 WebRTC 音视频流联动
+- **仍需真实 macOS / Windows + 官方 ChatGPT / Skydive 桌面应用实机验证**：
+  - macOS：`pfctl` 内核规则加载与卸载、Keychain Root CA 信任、真实 `Skydive.app` 流量拦截与音视频流
+  - Windows：UAC 提权执行、真实 `ChatGPT.exe` / Skydive 流量拦截、Windows Defender/SmartScreen 行为、真实 `certutil`/`netsh` 执行与 WebRTC/音频联动
 
 ## License
 

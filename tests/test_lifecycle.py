@@ -339,7 +339,8 @@ class TestLifecycleOneClick(unittest.TestCase):
             real_mkstemp = tempfile.mkstemp
 
             def _deny_primary_mkstemp(*args, **kwargs):
-                if kwargs.get("dir") == str(state_dir):
+                d = kwargs.get("dir")
+                if d is not None and Path(d).resolve(strict=False) == state_dir.resolve(strict=False):
                     raise PermissionError(13, "Permission denied", str(state_dir / ".skydiving.pid.skydiving.tmp"))
                 return real_mkstemp(*args, **kwargs)
 
@@ -406,7 +407,8 @@ class TestLifecycleOneClick(unittest.TestCase):
             real_mkstemp = tempfile.mkstemp
 
             def _deny_primary_mkstemp(*args, **kwargs):
-                if kwargs.get("dir") == str(state_dir):
+                d = kwargs.get("dir")
+                if d is not None and Path(d).resolve(strict=False) == state_dir.resolve(strict=False):
                     raise PermissionError(13, "Permission denied", str(state_dir / ".skydiving.pid.skydiving.tmp"))
                 return real_mkstemp(*args, **kwargs)
 
@@ -453,12 +455,12 @@ class TestLifecycleOneClick(unittest.TestCase):
             pid_f.write_text("{}", encoding="utf-8")
 
             # Windows / non-POSIX must always be a safe no-op
-            with patch("skydiving.platform_ops.os.name", "nt"):
+            with patch("skydiving.platform_ops._is_posix", return_value=False):
                 self.assertIsNone(resolve_invoking_user_ids({"SUDO_UID": "501", "SUDO_GID": "20"}))
                 self.assertFalse(restore_user_ownership(state, recursive=True, env={"SUDO_UID": "501", "SUDO_GID": "20"}))
 
             # Non-root POSIX must also be a no-op
-            with patch("skydiving.platform_ops.os.name", "posix"), patch(
+            with patch("skydiving.platform_ops._is_posix", return_value=True), patch(
                 "skydiving.platform_ops.os.geteuid", return_value=501, create=True
             ):
                 self.assertIsNone(resolve_invoking_user_ids({"SUDO_UID": "501", "SUDO_GID": "20"}))
@@ -469,7 +471,7 @@ class TestLifecycleOneClick(unittest.TestCase):
             def _fake_chown(p, uid, gid):
                 chowned.append((Path(p), uid, gid))
 
-            with patch("skydiving.platform_ops.os.name", "posix"), patch(
+            with patch("skydiving.platform_ops._is_posix", return_value=True), patch(
                 "skydiving.platform_ops.os.geteuid", return_value=0, create=True
             ), patch("skydiving.platform_ops.os.chown", side_effect=_fake_chown, create=True):
                 self.assertEqual(resolve_invoking_user_ids({"SUDO_UID": "501", "SUDO_GID": "20"}), (501, 20))
@@ -482,7 +484,7 @@ class TestLifecycleOneClick(unittest.TestCase):
 
             # Root POSIX with SKYDIVING_REAL_USER resolves via pwd.getpwnam
             fake_pwd = SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=502, pw_gid=20) if name == "wangdada" else None)
-            with patch("skydiving.platform_ops.os.name", "posix"), patch(
+            with patch("skydiving.platform_ops._is_posix", return_value=True), patch(
                 "skydiving.platform_ops.os.geteuid", return_value=0, create=True
             ), patch.dict(sys.modules, {"pwd": fake_pwd}):
                 self.assertEqual(resolve_invoking_user_ids({"SKYDIVING_REAL_USER": "wangdada"}), (502, 20))

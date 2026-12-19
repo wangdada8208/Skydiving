@@ -89,9 +89,13 @@ def clear_readonly_if_needed(path: Path) -> bool:
     return False
 
 
+def _is_posix() -> bool:
+    return os.name == "posix"
+
+
 def resolve_invoking_user_ids(env: Mapping[str, str] | None = None) -> tuple[int, int] | None:
     """Return (uid, gid) of the non-root invoking user when running elevated on POSIX, else None."""
-    if os.name != "posix":
+    if not _is_posix():
         return None
     geteuid = getattr(os, "geteuid", None)
     if geteuid is None:
@@ -145,7 +149,7 @@ def restore_user_ownership(
     Safe no-op on Windows, when not running as root, or when no invoking non-root user is known.
     Never follows symlinks.
     """
-    if os.name != "posix" or not hasattr(os, "chown"):
+    if not _is_posix() or not hasattr(os, "chown"):
         return False
     ids = resolve_invoking_user_ids(env)
     if ids is None:

@@ -160,7 +160,7 @@ def run_skydive_e2e_check(
             "fail",
             "系统尚未信任本地 CA（Skydive TLS 握手会被拒绝）",
             detail=trust.get("detail") or trust.get("reason", ""),
-            hint="在 macOS 菜单栏点击「生成并信任本地 CA 证书」或「一键接管流量」导入 System.keychain。",
+            hint="在 macOS 菜单栏点击「生成并信任本地 CA 证书」或「一键接管流量」导入 macOS 钥匙串（或在终端运行 sudo /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <CA路径>）。",
         )
     else:
         _add("ca_trust", "系统钥匙串信任状态", "warn", f"当前平台（{plat}）跳过系统信任校验", detail=trust.get("reason", ""), hint="请在 macOS/Windows 真机上确认根证书已受信任。")

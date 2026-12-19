@@ -135,6 +135,15 @@ class TestControlPanelUI(unittest.TestCase):
         self.assertIn("forwarder stop", swift)
         self.assertIn("add-trusted-cert", swift)
         self.assertIn("verify-cert", swift)
+        self.assertIn("trustCAInteractively", swift)
+        self.assertIn("resolveUserLoginKeychain", swift)
+        self.assertIn("combineShellOutput", swift)
+        self.assertIn("stripANSIEscapes", swift)
+        self.assertIn("showTrustIncompleteAlert", swift)
+        # Regression guard: never run `security add-trusted-cert` inside osascript `runAdminShell`
+        # (which triggers `SecTrustSettingsSetTrustSettings: The authorization was denied since no user interaction was possible.`).
+        self.assertNotIn("runAdminShell(trustCmd)", swift)
+        self.assertNotIn("|| /usr/bin/security add-trusted-cert", swift)
         self.assertIn("openServiceLog", swift)
         self.assertIn("realtime_preset", swift)
         self.assertIn("realtime_key_source", swift)

@@ -135,6 +135,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let lblApiKey = NSTextField(labelWithString: "")
     private let lblKeyHint = NSTextField(labelWithString: "")
     private let lblSecondary = NSTextField(labelWithString: "")
+    private let lblVoiceMode = NSTextField(labelWithString: "")
+    private let lblRealtimeURL = NSTextField(labelWithString: "")
+    private let lblRealtimeKey = NSTextField(labelWithString: "")
+    private let lblRealtimeKeyHint = NSTextField(labelWithString: "")
 
     private let popProvider = NSPopUpButton()
     private let txtBaseURL = NSTextField()
@@ -142,6 +146,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let txtApiKey = NSSecureTextField()
     private let chkDual = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let txtSecondary = NSTextField()
+    private let popVoiceMode = NSPopUpButton()
+    private let txtRealtimeURL = NSTextField()
+    private let txtRealtimeKey = NSSecureTextField()
 
     private let btnSave = NSButton()
     private let btnDoctor = NSButton()
@@ -153,7 +160,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.lang = lang
         self.onStatusChange = onStatusChange
 
-        let rect = NSRect(x: 0, y: 0, width: 540, height: 470)
+        let rect = NSRect(x: 0, y: 0, width: 540, height: 610)
         self.window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -184,10 +191,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         chkDual.target = self
         chkDual.action = #selector(dualToggled)
 
-        for tf in [txtBaseURL, txtPrimary, txtApiKey, txtSecondary] {
+        for tf in [txtBaseURL, txtPrimary, txtApiKey, txtSecondary, txtRealtimeURL, txtRealtimeKey] {
             tf.isEditable = true
             tf.isSelectable = true
         }
+        popVoiceMode.addItems(withTitles: ["auto", "webrtc_upstream", "off"])
+        txtRealtimeURL.placeholderString = "https://your-realtime-server.example/realtime/sd"
+        lblRealtimeKeyHint.textColor = .secondaryLabelColor
+        lblRealtimeKeyHint.font = NSFont.systemFont(ofSize: 11)
         txtBaseURL.placeholderString = "https://api.example.com/v1"
         txtPrimary.placeholderString = "your-primary-model"
         txtSecondary.placeholderString = "your-secondary-model"
@@ -210,7 +221,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let leftX: CGFloat = 24
         let fieldX: CGFloat = 156
         let fieldW: CGFloat = 356
-        var y: CGFloat = 420
+        var y: CGFloat = 560
 
         func placeRow(_ label: NSTextField, _ control: NSView, height: CGFloat = 24) {
             label.frame = NSRect(x: leftX, y: y + 2, width: 124, height: 20)
@@ -235,6 +246,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         y -= 34
 
         placeRow(lblSecondary, txtSecondary)
+
+        placeRow(lblVoiceMode, popVoiceMode)
+        placeRow(lblRealtimeURL, txtRealtimeURL)
+        placeRow(lblRealtimeKey, txtRealtimeKey)
+        lblRealtimeKeyHint.frame = NSRect(x: fieldX, y: y + 16, width: fieldW, height: 18)
+        content.addSubview(lblRealtimeKeyHint)
+        y -= 14
 
         btnSave.frame = NSRect(x: fieldX, y: y - 4, width: 108, height: 30)
         btnDoctor.frame = NSRect(x: fieldX + 118, y: y - 4, width: 112, height: 30)
@@ -264,6 +282,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         txtApiKey.placeholderString = t("输入新密钥以保存/更新（留空则保持不变）", "Enter new key to save/update (blank keeps current)")
         chkDual.title = t("启用可选双模型路由（Secondary）", "Enable optional dual-model routing (Secondary)")
         lblSecondary.stringValue = t("副模型:", "Secondary Model:")
+        lblVoiceMode.stringValue = t("语音模式:", "Voice Mode:")
+        lblRealtimeURL.stringValue = t("实时语音 URL:", "Realtime URL:")
+        lblRealtimeKey.stringValue = t("实时语音密钥:", "Realtime Key:")
+        txtRealtimeKey.placeholderString = t("可选；留空保持不变或复用主密钥", "Optional; blank keeps current or reuses primary")
         btnSave.title = t("保存设置", "Save Settings")
         btnDoctor.title = t("环境体检", "Run Doctor")
         btnRollback.title = t("回滚 Hosts", "Rollback Hosts")
@@ -356,6 +378,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         } else {
             lblKeyHint.stringValue = t("未配置 (\(envName))", "Not set (\(envName))")
         }
+
+        let vm = (st["voice_mode"] as? String) ?? "auto"
+        if popVoiceMode.itemTitles.contains(vm) {
+            popVoiceMode.selectItem(withTitle: vm)
+        }
+        txtRealtimeURL.stringValue = (st["realtime_upstream_url"] as? String) ?? ""
+        let rtEnv = (st["realtime_api_key_env"] as? String) ?? "SKYDIVING_REALTIME_API_KEY"
+        let rtSet = (st["realtime_api_key_set"] as? Bool) ?? false
+        let rtHint = (st["realtime_api_key_hint"] as? String) ?? ""
+        if rtSet {
+            lblRealtimeKeyHint.stringValue = t("已配置 (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint))", "Configured (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint))")
+        } else {
+            lblRealtimeKeyHint.stringValue = t("未单独配置 (\(rtEnv))；留空则复用主密钥", "Not set (\(rtEnv)); falls back to primary key")
+        }
     }
 
     @objc private func providerChanged() {
@@ -380,6 +416,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             "api_key": txtApiKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
             "dual_model_enabled": (chkDual.state == .on),
             "secondary_model": txtSecondary.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            "voice_mode": popVoiceMode.titleOfSelectedItem ?? "auto",
+            "realtime_upstream_url": txtRealtimeURL.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            "realtime_api_key": txtRealtimeKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
         let pyScript = """
         import json, sys
@@ -396,6 +435,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         """
         let (code, out) = runPythonJSON(script: pyScript, stdinPayload: payload)
         txtApiKey.stringValue = ""
+        txtRealtimeKey.stringValue = ""
         if code == 0 {
             logMessage("Settings saved to \(paths.configPath) (secret masked).")
             loadCurrentState()
@@ -472,7 +512,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.2.0). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.2.1). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -933,7 +973,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.2.0"
+        return "0.2.1"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

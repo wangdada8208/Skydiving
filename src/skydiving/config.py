@@ -124,7 +124,21 @@ class TraceConfig:
 @dataclass(slots=True)
 class RealtimeConfig:
     upstream_url: str = ""
-    voice_mode: str = "auto"  # auto | webrtc_upstream | http_fallback
+    voice_mode: str = "auto"  # off | auto | webrtc_upstream
+    api_key_env: str = "SKYDIVING_REALTIME_API_KEY"
+
+    def resolve_api_key(self, primary_key_env: str = "", env: Mapping[str, str] | None = None) -> str:
+        source = os.environ if env is None else env
+        if self.api_key_env:
+            val = source.get(self.api_key_env, "").strip()
+            if val:
+                return val
+        if primary_key_env:
+            return source.get(primary_key_env, "").strip()
+        return ""
+
+    def has_api_key(self, primary_key_env: str = "", env: Mapping[str, str] | None = None) -> bool:
+        return bool(self.resolve_api_key(primary_key_env=primary_key_env, env=env))
 
 
 def default_providers() -> dict[str, ProviderConfig]:
@@ -219,6 +233,7 @@ class SkydivingConfig:
             "realtime": {
                 "upstream_url": self.realtime.upstream_url,
                 "voice_mode": self.realtime.voice_mode,
+                "api_key_env": self.realtime.api_key_env,
             },
             "providers": {
                 n: {
@@ -398,7 +413,7 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
     if tr := raw.get("trace"):
         _copy_fields(cfg.trace, tr, {"enabled": bool, "dir": str, "max_sessions": int, "redact_secrets": bool})
     if rt := raw.get("realtime"):
-        _copy_fields(cfg.realtime, rt, {"upstream_url": str, "voice_mode": str})
+        _copy_fields(cfg.realtime, rt, {"upstream_url": str, "voice_mode": str, "api_key_env": str})
     for name, praw in (raw.get("providers") or {}).items():
         ex = cfg.providers.get(name)
         cfg.providers[name] = ProviderConfig(

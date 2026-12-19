@@ -79,7 +79,7 @@ function Invoke-PyJson([string]$code, [hashtable]$payload) {
 function Show-SettingsDialog {
     $form = New-Object System.Windows.Forms.Form
     $form.Text = T "Skydiving 设置与密钥" "Skydiving Settings & API Key"
-    $form.Size = New-Object System.Drawing.Size(540, 480)
+    $form.Size = New-Object System.Drawing.Size(540, 580)
     $form.StartPosition = "CenterScreen"
     $form.FormBorderStyle = "FixedDialog"
     $form.MaximizeBox = $false
@@ -142,26 +142,56 @@ function Show-SettingsDialog {
     $txtSec.Location = New-Object System.Drawing.Point(145, 210)
     $txtSec.Size = New-Object System.Drawing.Size(355, 24)
 
+    $lblVoiceMode = New-Object System.Windows.Forms.Label
+    $lblVoiceMode.Text = T "语音模式:" "Voice Mode:"
+    $lblVoiceMode.Location = New-Object System.Drawing.Point(20, 246)
+    $lblVoiceMode.Size = New-Object System.Drawing.Size(120, 22)
+
+    $cmbVoiceMode = New-Object System.Windows.Forms.ComboBox
+    $cmbVoiceMode.DropDownStyle = "DropDownList"
+    @("auto", "webrtc_upstream", "off") | ForEach-Object { [void]$cmbVoiceMode.Items.Add($_) }
+    $cmbVoiceMode.Location = New-Object System.Drawing.Point(145, 244)
+    $cmbVoiceMode.Size = New-Object System.Drawing.Size(355, 24)
+
+    $lblRtUrl = New-Object System.Windows.Forms.Label
+    $lblRtUrl.Text = T "实时语音 URL:" "Realtime URL:"
+    $lblRtUrl.Location = New-Object System.Drawing.Point(20, 280)
+    $lblRtUrl.Size = New-Object System.Drawing.Size(120, 22)
+
+    $txtRtUrl = New-Object System.Windows.Forms.TextBox
+    $txtRtUrl.Location = New-Object System.Drawing.Point(145, 278)
+    $txtRtUrl.Size = New-Object System.Drawing.Size(355, 24)
+
+    $lblRtKey = New-Object System.Windows.Forms.Label
+    $lblRtKey.Text = T "实时语音密钥:" "Realtime Key:"
+    $lblRtKey.Location = New-Object System.Drawing.Point(20, 314)
+    $lblRtKey.Size = New-Object System.Drawing.Size(120, 22)
+
+    $txtRtKey = New-Object System.Windows.Forms.TextBox
+    $txtRtKey.UseSystemPasswordChar = $true
+    $txtRtKey.Location = New-Object System.Drawing.Point(145, 312)
+    $txtRtKey.Size = New-Object System.Drawing.Size(355, 24)
+
     $btnSave = New-Object System.Windows.Forms.Button
     $btnSave.Text = T "保存设置" "Save Settings"
-    $btnSave.Location = New-Object System.Drawing.Point(145, 248)
+    $btnSave.Location = New-Object System.Drawing.Point(145, 350)
     $btnSave.Size = New-Object System.Drawing.Size(110, 30)
 
     $btnDoc = New-Object System.Windows.Forms.Button
     $btnDoc.Text = T "环境体检" "Run Doctor"
-    $btnDoc.Location = New-Object System.Drawing.Point(265, 248)
+    $btnDoc.Location = New-Object System.Drawing.Point(265, 350)
     $btnDoc.Size = New-Object System.Drawing.Size(110, 30)
 
     $btnRb = New-Object System.Windows.Forms.Button
     $btnRb.Text = T "回滚 Hosts" "Rollback Hosts"
-    $btnRb.Location = New-Object System.Drawing.Point(385, 248)
+    $btnRb.Location = New-Object System.Drawing.Point(385, 350)
     $btnRb.Size = New-Object System.Drawing.Size(115, 30)
 
     $txtOut = New-Object System.Windows.Forms.TextBox
     $txtOut.Multiline = $true
     $txtOut.ReadOnly = $true
     $txtOut.ScrollBars = "Vertical"
-    $txtOut.Location = New-Object System.Drawing.Point(20, 292)
+    $txtOut.Location = New-Object System.Drawing.Point(20, 392)
     $txtOut.Size = New-Object System.Drawing.Size(480, 130)
     $txtOut.Font = New-Object System.Drawing.Font("Consolas", 9)
 
@@ -184,6 +214,8 @@ function Show-SettingsDialog {
             $chkDual.Checked = [bool]$st.dual_model_enabled
             $txtSec.Text = $st.secondary_model
             $txtSec.Enabled = $chkDual.Checked
+            if ($st.voice_mode) { $cmbVoiceMode.SelectedItem = [string]$st.voice_mode }
+            $txtRtUrl.Text = [string]$st.realtime_upstream_url
             if (-not $st.api_key_env) {
                 $lblHint.Text = T "当前提供商无需 API Key" "No API key required"
             } elseif ($st.api_key_set) {
@@ -205,8 +237,12 @@ function Show-SettingsDialog {
             api_key = $txtKey.Text.Trim()
             dual_model_enabled = $chkDual.Checked
             secondary_model = $txtSec.Text.Trim()
+            voice_mode = [string]$cmbVoiceMode.SelectedItem
+            realtime_upstream_url = $txtRtUrl.Text.Trim()
+            realtime_api_key = $txtRtKey.Text.Trim()
         }
         $txtKey.Text = ""
+        $txtRtKey.Text = ""
         if ($res.code -eq 0) {
             & $loadState
             $txtOut.Text = (T "已保存配置并写入本地 .env（密钥已脱敏）。`r`n" "Saved settings to local .env (masked).`r`n") + $res.out
@@ -227,14 +263,14 @@ function Show-SettingsDialog {
         $txtOut.Text = $res.out + $res.err
     })
 
-    $form.Controls.AddRange(@($lblProv, $cmbProv, $lblUrl, $txtUrl, $lblPri, $txtPri, $lblKey, $txtKey, $lblHint, $chkDual, $lblSec, $txtSec, $btnSave, $btnDoc, $btnRb, $txtOut))
+    $form.Controls.AddRange(@($lblProv, $cmbProv, $lblUrl, $txtUrl, $lblPri, $txtPri, $lblKey, $txtKey, $lblHint, $chkDual, $lblSec, $txtSec, $lblVoiceMode, $cmbVoiceMode, $lblRtUrl, $txtRtUrl, $lblRtKey, $txtRtKey, $btnSave, $btnDoc, $btnRb, $txtOut))
     & $loadState
     [void]$form.ShowDialog()
 }
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.2.0). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v0.2.1). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application

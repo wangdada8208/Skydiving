@@ -145,6 +145,16 @@ def handle_skydive_request(
         return _json_response(200, "OK", {})
 
     if path in ("/realtime/sd", "/v1/connect"):
+        if config.realtime.voice_mode == "off":
+            return _json_response(501, "Not Implemented", {
+                "error": {
+                    "code": "realtime_voice_disabled",
+                    "type": "bridge_capability_error",
+                    "message": "Voice mode is set to 'off' (text only). Change Voice Mode in Settings to enable WebRTC/Realtime passthrough.",
+                    "path": path,
+                    "voice_mode": "off",
+                }
+            })
         rt_url = (config.realtime.upstream_url or "").strip()
         if not rt_url:
             return _json_response(501, "Not Implemented", {
@@ -173,6 +183,10 @@ def handle_skydive_request(
         fwd_headers = {"Content-Type": headers.get("content-type", "application/json")}
         if "user-agent" in headers:
             fwd_headers["User-Agent"] = headers["user-agent"]
+        primary_env = config.providers[config.dual_model.primary.provider].api_key_env
+        rt_token = config.realtime.resolve_api_key(primary_key_env=primary_env)
+        if rt_token:
+            fwd_headers["Authorization"] = f"Bearer {rt_token}"
         try:
             if realtime_opener is not None:
                 st, ct, resp_body = realtime_opener(endpoint, body, fwd_headers)

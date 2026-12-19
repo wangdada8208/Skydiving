@@ -89,6 +89,15 @@ def run_doctor(
             "loaded_env_files": loaded_env_files,
         },
         "dual_model": {"enabled": config.dual_model.enabled, "primary": _slot(config.dual_model.primary), "secondary": _slot(config.dual_model.secondary)},
+        "realtime": {
+            "voice_mode": config.realtime.voice_mode,
+            "upstream_configured": bool(config.realtime.upstream_url.strip()),
+            "api_key_env": config.realtime.api_key_env,
+            "realtime_api_key_configured": config.realtime.has_api_key(
+                primary_key_env=config.providers[config.dual_model.primary.provider].api_key_env,
+                env=env_map,
+            ),
+        },
         "routing": mgr.status(),
         "trace_dir": default_trace_dir(plat, env) if is_win else str(Path(config.trace.dir).expanduser()),
     }

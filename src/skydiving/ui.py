@@ -138,6 +138,11 @@ def write_toml_config(path: Path, cfg: SkydivingConfig) -> None:
         f"dir = {_q(cfg.trace.dir)}",
         f"max_sessions = {cfg.trace.max_sessions}",
         f"redact_secrets = {'true' if cfg.trace.redact_secrets else 'false'}",
+        "",
+        "[realtime]",
+        f"voice_mode = {_q(cfg.realtime.voice_mode)}",
+        f"upstream_url = {_q(cfg.realtime.upstream_url)}",
+        f"api_key_env = {_q(cfg.realtime.api_key_env)}",
     ]
     for pname, p in cfg.providers.items():
         lines += [
@@ -177,6 +182,8 @@ def build_ui_state(
     p_cfg = cfg.providers[primary.provider]
     key_name = p_cfg.api_key_env
     raw_key = env_vals.get(key_name, "").strip() if key_name else ""
+    rt_env_name = cfg.realtime.api_key_env or "SKYDIVING_REALTIME_API_KEY"
+    rt_raw_key = env_vals.get(rt_env_name, "").strip()
     return {
         "provider": primary.provider,
         "base_url": primary.base_url_override or p_cfg.base_url,
@@ -186,6 +193,11 @@ def build_ui_state(
         "primary_model": primary.model,
         "dual_model_enabled": cfg.dual_model.enabled,
         "secondary_model": cfg.dual_model.secondary.model,
+        "voice_mode": cfg.realtime.voice_mode,
+        "realtime_upstream_url": cfg.realtime.upstream_url,
+        "realtime_api_key_env": rt_env_name,
+        "realtime_api_key_set": bool(rt_raw_key),
+        "realtime_api_key_hint": mask_secret(rt_raw_key),
         "providers": [
             {"name": n, "kind": p.kind, "base_url": p.base_url, "api_key_env": p.api_key_env}
             for n, p in cfg.providers.items()
@@ -223,6 +235,16 @@ def apply_ui_config_update(
         sm = str(body["secondary_model"]).strip()
         if sm:
             cfg.dual_model.secondary.model = sm
+    if "voice_mode" in body:
+        vm = str(body["voice_mode"]).strip().lower()
+        if vm in ("off", "auto", "webrtc_upstream"):
+            cfg.realtime.voice_mode = vm
+    if "realtime_upstream_url" in body:
+        cfg.realtime.upstream_url = str(body["realtime_upstream_url"]).strip()
+    if "realtime_api_key_env" in body:
+        rke = str(body["realtime_api_key_env"]).strip()
+        if rke:
+            cfg.realtime.api_key_env = rke
     cfg.validate()
     write_toml_config(config_path, cfg)
 
@@ -231,6 +253,12 @@ def apply_ui_config_update(
     if api_key and key_env:
         write_env_key(env_path, key_env, api_key)
         os.environ[key_env] = api_key
+
+    rt_key = str(body.get("realtime_api_key", "")).strip()
+    rt_key_env = cfg.realtime.api_key_env or "SKYDIVING_REALTIME_API_KEY"
+    if rt_key and rt_key_env:
+        write_env_key(env_path, rt_key_env, rt_key)
+        os.environ[rt_key_env] = rt_key
 
 
 UI_HTML = r"""<!doctype html>

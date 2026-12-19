@@ -9,6 +9,7 @@ from typing import Sequence
 
 from .config import ConfigError, load_config
 from .doctor import run_doctor
+from .lifecycle import ensure_config_file, run_down, run_up
 from .platform_ops import build_ca_trust_commands, default_ca_cert_path, default_hosts_file, normalize_platform
 from .router import DualModelRouter
 from .routes import TransactionalRouteManager
@@ -20,6 +21,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="skydiving", description="Provider-agnostic bridge & transactional route manager for unmodified ChatGPT / Skydive desktop app")
     p.add_argument("--config", "-c", default=None, help="Path to TOML configuration file")
     sub = p.add_subparsers(dest="command", required=True)
+
+    for name in ("up", "down"):
+        sp = sub.add_parser(name, help=f"One-command {name} (recover, routes, server lifecycle)")
+        sp.add_argument("--apply", action="store_true", help="Apply changes (default is dry-run)")
+        sp.add_argument("--dry-run", action="store_true", help="Preview actions without mutating system files")
+        sp.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
+        sp.add_argument("--ca-scope", choices=["user", "machine"], default="user")
+        if name == "up":
+            sp.add_argument("--no-serve", action="store_true", help="Prepare/apply without blocking on HTTP server")
 
     doc = sub.add_parser("doctor")
     doc.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
@@ -63,14 +73,21 @@ def _out(data: object) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    cfg_path = ensure_config_file(args.config) if args.command in ("up", "down") else args.config
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(cfg_path)
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
 
     cmd = args.command
-    if cmd == "doctor":
+    if cmd == "up":
+        do_apply = bool(args.apply and not args.dry_run)
+        _out(run_up(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope, start_server=not args.no_serve))
+    elif cmd == "down":
+        do_apply = bool(args.apply and not args.dry_run)
+        _out(run_down(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope))
+    elif cmd == "doctor":
         _out(run_doctor(cfg, platform_name=args.platform))
     elif cmd == "config":
         _out({"valid": True, "warnings": cfg.validate()} if args.config_cmd == "validate" else cfg.to_public_dict())

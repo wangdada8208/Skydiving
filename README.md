@@ -5,6 +5,22 @@
 > 核心原则：**零二进制补丁（Zero Binary Patching）**——保留官方 `Skydive.app` 外壳不变，通过干净的代理/控制层替换后端 AI 模型，让你自由接入**任意自定义模型与提供商**（不绑定任何特定厂商或默认模型）。  
 > 独立 MIT 开源项目，参考并改进了 [`OpenGCUA/SkyBridge`](https://github.com/OpenGCUA/SkyBridge) 的架构痛点。
 
+## 一键启动 / 停止（双击即用）
+
+不想手动逐条配置证书、`hosts` 和启动命令？直接双击对应平台启动器，或运行一条命令：
+
+- **macOS**：双击 `scripts/Start_Skydiving.command` 启动，双击 `scripts/Stop_Skydiving.command` 停止并自动回滚
+- **Windows**：双击 `scripts\Start_Skydiving.cmd` 启动，双击 `scripts\Stop_Skydiving.cmd` 停止并自动回滚
+- **命令行**：
+  ```bash
+  export PYTHONPATH=src
+  python3 -m skydiving up --dry-run   # 预览全部动作（不改动系统）
+  python3 -m skydiving up --apply     # 一键恢复脏状态 + 准备本地 CA + 写入 hosts + 启动服务（退出/Ctrl+C 自动回滚）
+  python3 -m skydiving down --apply   # 一键停止并字节级还原 hosts
+  ```
+
+> 说明：首次写入系统 `hosts` 或信任系统级 Root CA 时，macOS/Windows 仍会弹出系统自身的密码/UAC 授权框一次（任何应用都无法绕过系统安全机制；Windows `-CaScope user` 当前用户证书信任无需管理员权限）。
+
 ## 设计目标
 
 - **官方原版外壳**：不修改 `Skydive.app` 二进制文件，仅在桥接/代理层替换后端 API。

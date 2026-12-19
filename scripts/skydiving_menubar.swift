@@ -59,8 +59,17 @@ private func resolveAppRoot() -> String {
 
 private func findPython3() -> String? {
     let candidates = [
+        "/opt/homebrew/bin/python3.13",
+        "/opt/homebrew/bin/python3.12",
+        "/opt/homebrew/bin/python3.11",
         "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3.13",
+        "/usr/local/bin/python3.12",
+        "/usr/local/bin/python3.11",
         "/usr/local/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3",
         "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
         "/usr/bin/python3",
     ]
@@ -459,7 +468,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.1.5). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.1.6). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -669,7 +678,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.1.5"
+        return "0.1.6"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

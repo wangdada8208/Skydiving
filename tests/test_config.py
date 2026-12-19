@@ -54,5 +54,38 @@ class TestConfig(unittest.TestCase):
         self.assertNotIn("api_key", public["providers"]["custom"])
 
 
+    def test_toml_fallback_matches_tomllib(self) -> None:
+        import tomllib
+        from skydiving.config import _parse_toml_fallback
+
+        example_path = Path(__file__).resolve().parents[1] / "config" / "skydiving.example.toml"
+        example_text = example_path.read_text(encoding="utf-8")
+        self.assertEqual(_parse_toml_fallback(example_text), tomllib.loads(example_text))
+
+        custom_toml = """
+# comment line
+[server]
+host = "127.0.0.1" # inline comment
+port = 8765
+target_hosts = [
+  "chatgpt.com",
+  "ab.chatgpt.com",
+]
+
+[dual_model]
+enabled = false
+
+[dual_model.primary]
+provider = "custom"
+model = "group/gpt-6.1-terra"
+timeout_seconds = 60.5
+
+[providers.custom]
+base_url = "http://173.254.234.92:3425" # url with colon & port
+api_key_env = "CUSTOM_API_KEY"
+supports_thought_signatures = false
+"""
+        self.assertEqual(_parse_toml_fallback(custom_toml), tomllib.loads(custom_toml))
+
 if __name__ == "__main__":
     unittest.main()

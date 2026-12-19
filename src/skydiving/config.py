@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import os
-import tomllib
+import ast
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # Python 3.9 / 3.10 fallback (macOS system python3)
+    tomllib = None  # type: ignore[assignment]
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -222,8 +226,11 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
         cfg_path = Path(path).expanduser()
         if not cfg_path.is_file():
             raise ConfigError(f"config file not found: {cfg_path}")
-        with cfg_path.open("rb") as fh:
-            _apply_toml(cfg, tomllib.load(fh))
+        if tomllib is not None:
+            with cfg_path.open("rb") as fh:
+                _apply_toml(cfg, tomllib.load(fh))
+        else:
+            _apply_toml(cfg, _parse_toml_fallback(cfg_path.read_text(encoding="utf-8")))
     _apply_env(cfg, os.environ if env is None else env)
     cfg.validate()
     return cfg
@@ -295,3 +302,127 @@ def _apply_env(cfg: SkydivingConfig, env: dict[str, str]) -> None:
     for var, obj, attr, fn in mapping:
         if v := env.get(var):
             setattr(obj, attr, fn(v))
+
+
+def _strip_toml_comment(line: str) -> str:
+    """Strip '#' comment outside single/double quoted strings."""
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+            continue
+        if ch == "#" and in_quote is None:
+            return line[:idx]
+    return line
+
+
+def _parse_toml_value(raw: str) -> Any:
+    val = raw.strip()
+    if not val:
+        return ""
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+        return ast.literal_eval(val)
+    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
+        return val[1:-1]
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        items: list[Any] = []
+        buf: list[str] = []
+        in_quote: str | None = None
+        escaped = False
+        for ch in inner:
+            if escaped:
+                buf.append(ch)
+                escaped = False
+                continue
+            if in_quote == '"' and ch == "\\":
+                buf.append(ch)
+                escaped = True
+                continue
+            if ch in ('"', "'"):
+                if in_quote is None:
+                    in_quote = ch
+                elif in_quote == ch:
+                    in_quote = None
+                buf.append(ch)
+                continue
+            if ch == "," and in_quote is None:
+                token = "".join(buf).strip()
+                if token:
+                    items.append(_parse_toml_value(token))
+                buf = []
+                continue
+            buf.append(ch)
+        token = "".join(buf).strip()
+        if token:
+            items.append(_parse_toml_value(token))
+        return items
+    clean_num = val.replace("_", "")
+    try:
+        return int(clean_num)
+    except ValueError:
+        pass
+    try:
+        return float(clean_num)
+    except ValueError:
+        pass
+    raise ValueError(f"unsupported TOML value: {val!r}")
+
+
+def _parse_toml_fallback(text: str) -> dict[str, Any]:
+    """Pure-stdlib TOML subset parser for Python 3.9/3.10 compatibility."""
+    root: dict[str, Any] = {}
+    current: dict[str, Any] = root
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = _strip_toml_comment(lines[i]).strip()
+        i += 1
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip()
+            current = root
+            for part in sec.split("."):
+                key = part.strip().strip('"').strip("'")
+                nxt = current.get(key)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    current[key] = nxt
+                current = nxt
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip().strip('"').strip("'")
+        val = v.strip()
+        # Handle multiline arrays [...]
+        if val.startswith("[") and "]" not in val:
+            parts = [val]
+            while i < len(lines):
+                nxt_line = _strip_toml_comment(lines[i]).strip()
+                i += 1
+                if nxt_line:
+                    parts.append(nxt_line)
+                if "]" in nxt_line:
+                    break
+            val = " ".join(parts)
+        current[key] = _parse_toml_value(val)
+    return root

@@ -1,10 +1,4 @@
-"""Provider-agnostic router with optional Primary + Secondary dual-model routing.
-
-When `dual_model.enabled` is false (default), all tasks fast-path directly to
-the configured `primary` slot with minimal overhead. When `dual_model.enabled`
-is true, routine/fast tasks route to `secondary` and complex tasks (or errors,
-low confidence, or retry exhaustion) escalate to `primary`.
-"""
+"""Provider-agnostic router with optional Primary + Secondary dual-model routing."""
 
 from __future__ import annotations
 
@@ -27,32 +21,17 @@ class TaskKind(str, Enum):
     PARALLEL_SUBTASK = "parallel_subtask"
 
 
-PRIMARY_TASK_KINDS = frozenset(
-    {
-        TaskKind.PLANNING,
-        TaskKind.REASONING,
-        TaskKind.SCREEN_STRATEGY,
-        TaskKind.ERROR_RECOVERY,
-    }
-)
-
-SECONDARY_TASK_KINDS = frozenset(
-    {
-        TaskKind.ACTION_EXECUTION,
-        TaskKind.TEXT_EDIT,
-        TaskKind.CODE_EDIT,
-        TaskKind.TOOL_CALL,
-        TaskKind.PARALLEL_SUBTASK,
-    }
-)
-
-_PRIMARY_KIND_VALUES: frozenset[str] = frozenset(k.value for k in PRIMARY_TASK_KINDS)
-_SECONDARY_KIND_VALUES: frozenset[str] = frozenset(k.value for k in SECONDARY_TASK_KINDS)
+PRIMARY_TASK_KINDS = frozenset({TaskKind.PLANNING, TaskKind.REASONING, TaskKind.SCREEN_STRATEGY, TaskKind.ERROR_RECOVERY})
+SECONDARY_TASK_KINDS = frozenset({
+    TaskKind.ACTION_EXECUTION, TaskKind.TEXT_EDIT, TaskKind.CODE_EDIT, TaskKind.TOOL_CALL, TaskKind.PARALLEL_SUBTASK,
+})
+_PRIMARY_VALUES: frozenset[str] = frozenset(k.value for k in PRIMARY_TASK_KINDS)
+_SECONDARY_VALUES: frozenset[str] = frozenset(k.value for k in SECONDARY_TASK_KINDS)
 
 
 @dataclass(slots=True)
 class RouteDecision:
-    role: str  # "primary" | "secondary"
+    role: str
     task_kind: str
     provider: str
     model: str
@@ -65,21 +44,15 @@ class RouteDecision:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "role": self.role,
-            "task_kind": self.task_kind,
-            "provider": self.provider,
-            "model": self.model,
-            "thinking_level": self.thinking_level,
-            "reason": self.reason,
-            "escalated": self.escalated,
-            "max_output_tokens": self.max_output_tokens,
-            "timeout_seconds": self.timeout_seconds,
-            "metadata": self.metadata,
+            "role": self.role, "task_kind": self.task_kind, "provider": self.provider,
+            "model": self.model, "thinking_level": self.thinking_level, "reason": self.reason,
+            "escalated": self.escalated, "max_output_tokens": self.max_output_tokens,
+            "timeout_seconds": self.timeout_seconds, "metadata": self.metadata,
         }
 
 
 class DualModelRouter:
-    """Routes tasks to the configured primary slot or optionally splits with secondary."""
+    """Routes to primary by default, or splits tasks with secondary when enabled."""
 
     def __init__(self, config: SkydivingConfig) -> None:
         self.config = config
@@ -97,140 +70,43 @@ class DualModelRouter:
         thinking_level_override: str | None = None,
     ) -> RouteDecision:
         dm = self.config.dual_model
-        kind_str = task_kind.value if isinstance(task_kind, TaskKind) else task_kind.strip().lower()
+        kind = task_kind.value if isinstance(task_kind, TaskKind) else task_kind.strip().lower()
+        overrides = (provider_override, model_override, thinking_level_override)
 
-        # Zero-overhead fast path for default single-model mode
         if not dm.enabled:
-            slot = dm.primary
-            if not provider_override and not model_override and not thinking_level_override:
-                return RouteDecision(
-                    role=slot.role,
-                    task_kind=kind_str,
-                    provider=slot.provider,
-                    model=slot.model,
-                    thinking_level=slot.thinking_level,
-                    reason="dual_model disabled; routing all tasks to primary",
-                    escalated=False,
-                    max_output_tokens=slot.max_output_tokens,
-                    timeout_seconds=slot.timeout_seconds,
-                )
-            return self._build(
-                slot,
-                kind_str,
-                reason="dual_model disabled; routing all tasks to primary",
-                escalated=False,
-                provider_override=provider_override,
-                model_override=model_override,
-                thinking_level_override=thinking_level_override,
-            )
+            if not any(overrides):
+                s = dm.primary
+                return RouteDecision(s.role, kind, s.provider, s.model, s.thinking_level, "dual_model disabled; routing all tasks to primary", False, s.max_output_tokens, s.timeout_seconds)
+            return self._build(dm.primary, kind, "dual_model disabled; routing all tasks to primary", False, overrides)
 
         if force_role in ("primary", "secondary"):
-            slot = dm.primary if force_role == "primary" else dm.secondary
-            return self._build(
-                slot,
-                kind_str,
-                reason=f"explicit force_role='{force_role}'",
-                escalated=False,
-                provider_override=provider_override,
-                model_override=model_override,
-                thinking_level_override=thinking_level_override,
-            )
-
-        # Escalation paths from Secondary -> Primary
+            return self._build(dm.primary if force_role == "primary" else dm.secondary, kind, f"explicit force_role='{force_role}'", False, overrides)
         if previous_error and dm.escalate_on_error:
-            return self._build(
-                dm.primary,
-                kind_str,
-                reason="escalated to primary after secondary error",
-                escalated=True,
-                provider_override=provider_override,
-                model_override=model_override,
-                thinking_level_override=thinking_level_override,
-                metadata={"previous_error_present": True},
-            )
+            return self._build(dm.primary, kind, "escalated to primary after secondary error", True, overrides, {"previous_error_present": True})
         if confidence is not None and confidence < dm.escalate_on_low_confidence:
-            return self._build(
-                dm.primary,
-                kind_str,
-                reason=(
-                    f"escalated to primary: confidence {confidence:.2f} < "
-                    f"threshold {dm.escalate_on_low_confidence:.2f}"
-                ),
-                escalated=True,
-                provider_override=provider_override,
-                model_override=model_override,
-                thinking_level_override=thinking_level_override,
-            )
+            return self._build(dm.primary, kind, f"escalated to primary: confidence {confidence:.2f} < threshold {dm.escalate_on_low_confidence:.2f}", True, overrides)
         if retry_count > dm.max_secondary_retries:
-            return self._build(
-                dm.primary,
-                kind_str,
-                reason=(
-                    f"escalated to primary: retry_count {retry_count} > "
-                    f"max_secondary_retries {dm.max_secondary_retries}"
-                ),
-                escalated=True,
-                provider_override=provider_override,
-                model_override=model_override,
-                thinking_level_override=thinking_level_override,
-            )
-
-        if kind_str in _SECONDARY_KIND_VALUES:
-            return self._build(
-                dm.secondary,
-                kind_str,
-                reason=f"routine/fast task '{kind_str}' assigned to secondary",
-                escalated=False,
-                provider_override=provider_override,
-                model_override=model_override,
-                thinking_level_override=thinking_level_override,
-            )
-
-        if kind_str in _PRIMARY_KIND_VALUES:
-            return self._build(
-                dm.primary,
-                kind_str,
-                reason=f"complex/strategic task '{kind_str}' assigned to primary",
-                escalated=False,
-                provider_override=provider_override,
-                model_override=model_override,
-                thinking_level_override=thinking_level_override,
-            )
-
-        return self._build(
-            dm.primary,
-            kind_str,
-            reason=f"unknown task_kind '{kind_str}'; defaulting to primary",
-            escalated=False,
-            provider_override=provider_override,
-            model_override=model_override,
-            thinking_level_override=thinking_level_override,
-        )
+            return self._build(dm.primary, kind, f"escalated to primary: retry_count {retry_count} > max_secondary_retries {dm.max_secondary_retries}", True, overrides)
+        if kind in _SECONDARY_VALUES:
+            return self._build(dm.secondary, kind, f"routine/fast task '{kind}' assigned to secondary", False, overrides)
+        if kind in _PRIMARY_VALUES:
+            return self._build(dm.primary, kind, f"complex/strategic task '{kind}' assigned to primary", False, overrides)
+        return self._build(dm.primary, kind, f"unknown task_kind '{kind}'; defaulting to primary", False, overrides)
 
     def _build(
         self,
         slot: ModelSlotConfig,
-        kind_str: str,
-        *,
+        kind: str,
         reason: str,
         escalated: bool,
-        provider_override: str | None = None,
-        model_override: str | None = None,
-        thinking_level_override: str | None = None,
+        overrides: tuple[str | None, str | None, str | None],
         metadata: dict[str, Any] | None = None,
     ) -> RouteDecision:
-        provider = provider_override or slot.provider
+        prov_ov, model_ov, think_ov = overrides
+        provider = prov_ov or slot.provider
         if provider not in self.config.providers:
             raise ValueError(f"unknown provider override: '{provider}'")
         return RouteDecision(
-            role=slot.role,
-            task_kind=kind_str,
-            provider=provider,
-            model=model_override or slot.model,
-            thinking_level=thinking_level_override or slot.thinking_level,
-            reason=reason,
-            escalated=escalated,
-            max_output_tokens=slot.max_output_tokens,
-            timeout_seconds=slot.timeout_seconds,
-            metadata=metadata or {},
+            slot.role, kind, provider, model_ov or slot.model, think_ov or slot.thinking_level,
+            reason, escalated, slot.max_output_tokens, slot.timeout_seconds, metadata or {},
         )

@@ -210,7 +210,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [test-linux, build-macos, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_call' && startsWith(inputs.tag, 'v'))
+    if: startsWith(github.ref, 'refs/tags/v') || (inputs.tag != '' && startsWith(inputs.tag, 'v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write

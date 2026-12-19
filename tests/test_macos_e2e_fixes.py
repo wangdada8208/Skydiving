@@ -1,0 +1,551 @@
+"""Tests for macOS Skydive end-to-end fixes: certs, 443 forwarder, DNS bypass, passthrough, e2e-check."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import shutil
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from skydiving.certs import (
+    ensure_host_leaf_cert,
+    ensure_local_ca,
+    inspect_ca_cert,
+    inspect_leaf_cert,
+    verify_cert_chain,
+)
+from skydiving.config import SkydivingConfig
+from skydiving.dns_bypass import (
+    PassthroughLoopError,
+    build_dns_query,
+    clear_dns_cache,
+    detect_https_proxy,
+    is_non_loopback_ip,
+    open_upstream_tls_socket,
+    parse_dns_response,
+    resolve_real_ips,
+)
+from skydiving.doctor import run_skydive_e2e_check
+from skydiving.forwarder import (
+    LoopbackTCPForwarder,
+    forwarder_status,
+    start_forwarder_daemon,
+    stop_forwarder,
+)
+from skydiving.routes import TransactionalRouteManager
+from skydiving.server import create_server
+from skydiving.split_proxy import SplitTLSServer, forward_passthrough_https, forward_passthrough_https_ex
+
+
+def _start_mock_udp_dns(answers: dict[str, list[str]], *, include_cname: bool = False) -> tuple[socket.socket, int, threading.Event, threading.Thread]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(0.2)
+    port = int(sock.getsockname()[1])
+    stop_ev = threading.Event()
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            tid = data[:2]
+            # Parse question section end
+            pos = 12
+            labels: list[str] = []
+            while pos < len(data) and data[pos] != 0:
+                ln = data[pos]
+                pos += 1
+                labels.append(data[pos : pos + ln].decode("ascii", errors="ignore"))
+                pos += ln
+            pos += 5  # null + qtype + qclass
+            qname = ".".join(labels).lower()
+            question = data[12:pos]
+            ips = answers.get(qname, [])
+            ans_buf = bytearray()
+            ancount = 0
+            if include_cname and ips:
+                cname_target = b"\x03cdn\x07example\x03com\x00"
+                # Name pointer to question offset 12 (0xC00C)
+                ans_buf.extend(b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 120, len(cname_target)) + cname_target)
+                ancount += 1
+            for ip_str in ips:
+                packed = socket.inet_pton(socket.AF_INET, ip_str)
+                ans_buf.extend(b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 90, 4) + packed)
+                ancount += 1
+            hdr = tid + struct.pack("!HHHHH", 0x8180, 1, ancount, 0, 0)
+            sock.sendto(hdr + question + bytes(ans_buf), addr)
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    return sock, port, stop_ev, t
+
+
+class TestAppleTLSCerts(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("openssl"), "openssl required")
+    def test_ca_and_leaf_cert_meet_apple_tls_requirements(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ca_p = Path(td) / "skydiving-ca.pem"
+            ca_res = ensure_local_ca(ca_p, apply=True)
+            self.assertEqual(ca_res["status"], "generated")
+            ca_info = inspect_ca_cert(ca_p)
+            self.assertTrue(ca_info["apple_tls_ok"], ca_info["issues"])
+            self.assertEqual(ca_info["version"], 3)
+            self.assertTrue(ca_info["is_ca"])
+            self.assertIn("sha256", ca_info["signature_algorithm"].lower())
+
+            leaf_res = ensure_host_leaf_cert("chatgpt.com", ca_p, apply=True)
+            self.assertEqual(leaf_res["status"], "generated")
+            leaf_p = Path(leaf_res["cert_path"])
+            fullchain_p = Path(leaf_res["fullchain_path"])
+            self.assertTrue(fullchain_p.is_file())
+            self.assertGreaterEqual(fullchain_p.read_text(encoding="utf-8").count("BEGIN CERTIFICATE"), 2)
+
+            leaf_info = inspect_leaf_cert(leaf_p, expected_host="chatgpt.com")
+            self.assertTrue(leaf_info["apple_tls_ok"], leaf_info["issues"])
+            self.assertEqual(leaf_info["version"], 3)
+            self.assertFalse(leaf_info["is_ca"])
+            self.assertFalse(leaf_info["is_self_signed"])
+            self.assertLessEqual(leaf_info["validity_days"], 398)
+            self.assertIn("chatgpt.com", leaf_info["san_dns"])
+            self.assertIn("*.chatgpt.com", leaf_info["san_dns"])
+            self.assertIn("sha256", leaf_info["signature_algorithm"].lower())
+            self.assertTrue(leaf_info["has_ski"])
+            self.assertTrue(leaf_info["has_aki"])
+            self.assertTrue(verify_cert_chain(leaf_p, ca_p))
+
+            # No stray .srl file left next to CA
+            self.assertFalse(ca_p.with_suffix(".srl").exists())
+
+            # Private keys stay 0600 on POSIX
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(ca_p.with_suffix(".key").stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(Path(leaf_res["key_path"]).stat().st_mode), 0o600)
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl required")
+    def test_stale_non_compliant_leaf_cert_is_regenerated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ca_p = Path(td) / "skydiving-ca.pem"
+            ensure_local_ca(ca_p, apply=True)
+            ca_key = ca_p.with_suffix(".key")
+            leaf_p = Path(td) / "chatgpt.com.pem"
+            leaf_key = Path(td) / "chatgpt.com-key.pem"
+            csr_p = Path(td) / "old.csr"
+            # Generate legacy non-compliant leaf (825 days, no SAN/EKU/AKI/SKI)
+            subprocess.run(
+                ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(leaf_key), "-out", str(csr_p), "-subj", "/CN=chatgpt.com"],
+                check=True, capture_output=True,
+            )
+            subprocess.run(
+                ["openssl", "x509", "-req", "-in", str(csr_p), "-CA", str(ca_p), "-CAkey", str(ca_key), "-set_serial", "0x1", "-out", str(leaf_p), "-days", "825"],
+                check=True, capture_output=True,
+            )
+            self.assertTrue(verify_cert_chain(leaf_p, ca_p))
+            bad_info = inspect_leaf_cert(leaf_p, expected_host="chatgpt.com")
+            self.assertFalse(bad_info["apple_tls_ok"])
+
+            # ensure_host_leaf_cert MUST detect non-compliance and regenerate cleanly
+            res = ensure_host_leaf_cert("chatgpt.com", ca_p, apply=True)
+            self.assertEqual(res["status"], "generated")
+            self.assertTrue(res["generated"])
+            self.assertTrue(inspect_leaf_cert(leaf_p, expected_host="chatgpt.com")["apple_tls_ok"])
+
+
+class TestLoopbackForwarder(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("openssl"), "openssl required")
+    def test_forwarder_relays_tls_to_split_tls_and_handles_port_in_use(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ca_p = Path(td) / "skydiving-ca.pem"
+            cfg = SkydivingConfig()
+            cfg.routing.ca_cert_path = str(ca_p)
+            logs: list[str] = []
+            bridge = SplitTLSServer(cfg, port=0, ca_cert_path=ca_p, log_fn=logs.append, warm_dns=False)
+            tls_port = bridge.start()
+            fwd = LoopbackTCPForwarder(listen_port=0, target_port=tls_port, listen_v6=None)
+            fwd_port = fwd.start()
+            try:
+                ctx = ssl.create_default_context(cafile=str(ca_p))
+                raw = socket.create_connection(("127.0.0.1", fwd_port), timeout=5.0)
+                ts = ctx.wrap_socket(raw, server_hostname="chatgpt.com")
+                conn = http.client.HTTPConnection("chatgpt.com", fwd_port, timeout=5.0)
+                conn.sock = ts
+                conn.request("GET", "/healthz", headers={"Host": "chatgpt.com", "Connection": "close"})
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(data["protocol"], "skydive-v1")
+                self.assertTrue(any("INTERCEPT GET chatgpt.com/healthz -> 200" in ln for ln in logs))
+
+                # Second forwarder on same port MUST raise clear already-in-use error
+                dup = LoopbackTCPForwarder(listen_port=fwd_port, target_port=tls_port, listen_v6=None)
+                with self.assertRaises(RuntimeError) as ctx_err:
+                    dup.start()
+                self.assertIn("already in use", str(ctx_err.exception))
+            finally:
+                fwd.stop()
+                bridge.stop()
+
+    def test_forwarder_daemon_start_idempotent_status_and_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "state" / "forwarder.pid"
+            log_file = Path(td) / "forwarder.log"
+            # Pick a free ephemeral port
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                listen_port = int(s.getsockname()[1])
+
+            started = start_forwarder_daemon(
+                listen_port=listen_port,
+                target_port=18443,
+                pid_file=pid_file,
+                log_file=log_file,
+                listen_v6=None,
+            )
+            self.assertEqual(started["status"], "started", started)
+            self.assertTrue(started["running"])
+            self.assertTrue(pid_file.is_file())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(pid_file.stat().st_mode), 0o644)
+            try:
+                st = forwarder_status(pid_file=pid_file, listen_port=listen_port, target_port=18443)
+                self.assertTrue(st["running"])
+                self.assertTrue(st["port_open_v4"])
+
+                # Idempotent re-start keeps same PID
+                again = start_forwarder_daemon(
+                    listen_port=listen_port,
+                    target_port=18443,
+                    pid_file=pid_file,
+                    log_file=log_file,
+                    listen_v6=None,
+                )
+                self.assertEqual(again["status"], "already_running")
+                self.assertEqual(again["pid"], started["pid"])
+            finally:
+                stopped = stop_forwarder(pid_file=pid_file)
+                self.assertTrue(stopped["stopped"], stopped)
+                self.assertFalse(pid_file.exists())
+
+
+class TestDNSBypassAndPassthrough(unittest.TestCase):
+    def tearDown(self) -> None:
+        clear_dns_cache()
+
+    def test_dns_query_and_parser_reject_loopback_and_follow_cname(self) -> None:
+        self.assertFalse(is_non_loopback_ip("127.0.0.1"))
+        self.assertFalse(is_non_loopback_ip("127.0.0.9"))
+        self.assertFalse(is_non_loopback_ip("::1"))
+        self.assertFalse(is_non_loopback_ip("0.0.0.0"))
+        self.assertTrue(is_non_loopback_ip("104.18.32.47"))
+
+        tid, pkt = build_dns_query("chatgpt.com")
+        self.assertEqual(struct.unpack("!H", pkt[:2])[0], tid)
+
+        # Mock UDP DNS returning loopback + real IP behind a CNAME
+        sock, port, stop_ev, t = _start_mock_udp_dns(
+            {"chatgpt.com": ["127.0.0.1", "104.18.32.47"], "loop.test": ["127.0.0.1"]},
+            include_cname=True,
+        )
+        try:
+            ips = resolve_real_ips(
+                "chatgpt.com",
+                dns_servers=[("127.0.0.1", port)],
+                allow_doh=False,
+                allow_system_fallback=False,
+                use_cache=False,
+            )
+            self.assertEqual(ips, ["104.18.32.47"])
+
+            # Pure loopback answer must be rejected
+            loop_ips = resolve_real_ips(
+                "loop.test",
+                dns_servers=[("127.0.0.1", port)],
+                allow_doh=False,
+                allow_system_fallback=False,
+                use_cache=False,
+            )
+            self.assertEqual(loop_ips, [])
+        finally:
+            stop_ev.set()
+            sock.close()
+            t.join(timeout=2.0)
+
+    def test_passthrough_bypasses_hosts_loop_and_preserves_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ca_p = Path(td) / "ca.pem"
+            leaf_res = ensure_host_leaf_cert("chatgpt.com", ca_p, apply=True)
+            srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            srv_ctx.load_cert_chain(leaf_res["fullchain_path"], leaf_res["key_path"])
+
+            ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ls.bind(("127.0.0.1", 0))
+            ls.listen(5)
+            up_port = int(ls.getsockname()[1])
+            seen_reqs: list[str] = []
+            stop_ev = threading.Event()
+
+            def _mock_upstream() -> None:
+                ls.settimeout(0.2)
+                while not stop_ev.is_set():
+                    try:
+                        c, _ = ls.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with srv_ctx.wrap_socket(c, server_side=True) as ts:
+                        raw = ts.recv(4096).decode("iso-8859-1", errors="replace")
+                        seen_reqs.append(raw)
+                        if raw.startswith("HEAD "):
+                            ts.sendall(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 42\r\nConnection: close\r\n\r\n"
+                            )
+                        elif " /sse" in raw:
+                            ts.sendall(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                                b"data: chunk1\n\ndata: chunk2\n\n"
+                            )
+                        else:
+                            body = b'{"ok":true,"upstream":"real"}'
+                            ts.sendall(
+                                b"HTTP/1.1 200 OK\r\n"
+                                b"Content-Type: application/json\r\n"
+                                b"Set-Cookie: a=1; Path=/\r\n"
+                                b"Set-Cookie: b=2; Path=/\r\n"
+                                b"Content-Encoding: identity\r\n"
+                                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                                + body
+                            )
+
+            t = threading.Thread(target=_mock_upstream, daemon=True)
+            t.start()
+            client_ctx = ssl.create_default_context(cafile=str(ca_p))
+            try:
+                # Simulate /etc/hosts hijacking chatgpt.com -> 127.0.0.1,
+                # while explicit dns_resolver returns a real non-loopback IP (redirected in test via create_connection patch).
+                real_conn = socket.create_connection
+
+                def _fake_connect(addr, timeout=None, *a, **kw):
+                    if addr[0] == "203.0.113.10":
+                        return real_conn(("127.0.0.1", up_port), timeout=timeout)
+                    return real_conn(addr, timeout=timeout, *a, **kw)
+
+                with patch.dict(os.environ, {}, clear=True), patch(
+                    "socket.gethostbyname", return_value="127.0.0.1"
+                ), patch(
+                    "skydiving.dns_bypass.socket.create_connection", side_effect=_fake_connect
+                ):
+                    st, _, data, ct, hdrs, via, dst, streamed = forward_passthrough_https_ex(
+                        "chatgpt.com",
+                        "GET",
+                        "/api/auth/session",
+                        {"accept-encoding": "br, gzip", "host": "chatgpt.com"},
+                        b"",
+                        upstream_port=443,
+                        dns_resolver=lambda _h: "203.0.113.10",
+                        allow_doh=False,
+                        ssl_context=client_ctx,
+                    )
+                    # HEAD request returns empty body without stalling
+                    st_h, _, data_h, ct_h, hdrs_h, _, _, _ = forward_passthrough_https_ex(
+                        "chatgpt.com", "HEAD", "/robots-custom", {"host": "chatgpt.com"}, b"",
+                        upstream_port=443, dns_resolver=lambda _h: "203.0.113.10",
+                        allow_doh=False, ssl_context=client_ctx,
+                    )
+                    self.assertEqual(st_h, 200)
+                    self.assertEqual(data_h, b"")
+                    self.assertEqual(ct_h, "text/plain")
+                    self.assertTrue(any(k.lower() == "content-length" and v == "42" for k, v in hdrs_h))
+
+                    # SSE streams directly onto provided socket without buffering to caller
+                    c_pair_a, c_pair_b = socket.socketpair()
+                    try:
+                        st_sse, _, data_sse, ct_sse, _, _, _, streamed_sse = forward_passthrough_https_ex(
+                            "chatgpt.com", "GET", "/sse", {"host": "chatgpt.com"}, b"",
+                            upstream_port=443, dns_resolver=lambda _h: "203.0.113.10",
+                            allow_doh=False, ssl_context=client_ctx, stream_to=c_pair_a,
+                        )
+                        c_pair_a.close()
+                        raw_sse = c_pair_b.recv(4096)
+                    finally:
+                        c_pair_b.close()
+                    self.assertEqual(st_sse, 200)
+                    self.assertTrue(streamed_sse)
+                    self.assertEqual(data_sse, b"")
+                    self.assertIn("text/event-stream", ct_sse)
+                    self.assertIn(b"data: chunk1", raw_sse)
+                    self.assertIn(b"data: chunk2", raw_sse)
+
+                self.assertEqual(st, 200)
+                self.assertFalse(streamed)
+                self.assertEqual(via, "direct")
+                self.assertEqual(dst, "203.0.113.10")
+                self.assertEqual(json.loads(data)["upstream"], "real")
+                cookies = [v for k, v in hdrs if k.lower() == "set-cookie"]
+                self.assertEqual(len(cookies), 2)
+                self.assertEqual(ct, "application/json")
+                # Accept-Encoding was replaced by identity (no br/gzip) and Host is not duplicated
+                req_low = seen_reqs[0].lower()
+                self.assertNotIn("br", req_low)
+                self.assertNotIn("gzip", req_low)
+                self.assertEqual(req_low.count("host:"), 1)
+
+                # No resolver and no proxy -> explicit loop prevention 502
+                with patch.dict(os.environ, {}, clear=True):
+                    st_b, _, data_b, _ = forward_passthrough_https(
+                        "chatgpt.com", "GET", "/", {}, b"",
+                        dns_resolver=lambda _h: "127.0.0.1",
+                        allow_doh=False,
+                    )
+                self.assertEqual(st_b, 502)
+                self.assertEqual(json.loads(data_b)["error"]["code"], "passthrough_loop_prevented")
+            finally:
+                stop_ev.set()
+                ls.close()
+                t.join(timeout=2.0)
+
+    def test_detect_https_proxy_and_local_proxy_uses_real_ip_in_connect(self) -> None:
+        env = {"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": "localhost,127.0.0.1"}
+        self.assertEqual(detect_https_proxy("chatgpt.com", env=env, platform_name="linux"), ("http", "127.0.0.1", 7890))
+        self.assertIsNone(detect_https_proxy("127.0.0.1", env=env, platform_name="linux"))
+
+        # Verify local proxy receives CONNECT <real_ip>:443 (not chatgpt.com:443) to avoid /etc/hosts loop!
+        connect_lines: list[str] = []
+        proxy_ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        proxy_ls.bind(("127.0.0.1", 0))
+        proxy_ls.listen(2)
+        proxy_port = int(proxy_ls.getsockname()[1])
+
+        def _fake_proxy() -> None:
+            c, _ = proxy_ls.accept()
+            with c:
+                req = c.recv(4096).decode("iso-8859-1", errors="replace")
+                connect_lines.append(req.split("\r\n", 1)[0])
+                c.sendall(b"HTTP/1.1 502 StopTest\r\nContent-Length: 0\r\n\r\n")
+
+        t = threading.Thread(target=_fake_proxy, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(OSError):
+                open_upstream_tls_socket(
+                    "chatgpt.com",
+                    443,
+                    proxy=("http", "127.0.0.1", proxy_port),
+                    dns_resolver=lambda _h: "104.18.32.47",
+                    allow_doh=False,
+                    timeout=2.0,
+                )
+            self.assertEqual(connect_lines, ["CONNECT 104.18.32.47:443 HTTP/1.1"])
+        finally:
+            proxy_ls.close()
+            t.join(timeout=2.0)
+
+
+class TestRouteJournalAndE2ECheck(unittest.TestCase):
+    def test_route_journal_is_world_readable_non_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hosts = root / "hosts"
+            hosts.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+            mgr = TransactionalRouteManager(
+                state_dir=root / "state", hosts_file=hosts, pf_anchor_file=root / "pf.anchor", target_platform="darwin"
+            )
+            mgr.apply(dry_run=False)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(mgr.journal_path.stat().st_mode), 0o644)
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl required")
+    def test_e2e_check_api_and_origin_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ca_p = root / "certs" / "skydiving-ca.pem"
+            ensure_host_leaf_cert("chatgpt.com", ca_p, apply=True)
+            hosts = root / "hosts"
+            hosts.write_text(
+                "127.0.0.1 localhost\n# BEGIN SKYDIVING MANAGED ROUTE\n127.0.0.1 chatgpt.com\n::1 chatgpt.com\n# END SKYDIVING MANAGED ROUTE\n",
+                encoding="utf-8",
+            )
+            cfg = SkydivingConfig()
+            cfg.routing.ca_cert_path = str(ca_p)
+            cfg.routing.hosts_file = str(hosts)
+            cfg.routing.state_dir = str(root / "state")
+            cfg.trace.dir = str(root / "traces")
+            cfg.server.port = 0
+            cfg.server.split_tls_port = 0
+            cfg.dual_model.primary.model = "my-live-model"
+
+            bridge = SplitTLSServer(cfg, port=0, ca_cert_path=ca_p, warm_dns=False)
+            tls_port = bridge.start()
+            cfg.server.split_tls_port = tls_port
+            fwd = LoopbackTCPForwarder(listen_port=0, target_port=tls_port, listen_v6=None)
+            fwd_port = fwd.start()
+
+            sock, dns_port, stop_ev, t_dns = _start_mock_udp_dns({"chatgpt.com": ["104.18.32.47"]})
+            srv = create_server(cfg, config_path=root / "skydiving.toml", env_path=root / ".env")
+            http_port = int(srv.server_address[1])
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                res = run_skydive_e2e_check(
+                    cfg,
+                    forward_port=fwd_port,
+                    platform_name="linux",
+                    env={"SKYDIVING_API_KEY": "sk-topsecret-value-never-leak"},
+                    dns_servers=[("127.0.0.1", dns_port)],
+                    allow_doh=False,
+                )
+                self.assertNotIn("sk-topsecret-value-never-leak", json.dumps(res))
+                by_id = {c["id"]: c for c in res["checks"]}
+                self.assertEqual(by_id["ca_cert"]["status"], "pass")
+                self.assertEqual(by_id["leaf_cert"]["status"], "pass")
+                self.assertEqual(by_id["hosts_route"]["status"], "pass")
+                self.assertEqual(by_id["split_tls_port"]["status"], "pass")
+                self.assertEqual(by_id["port_443_forward"]["status"], "pass")
+                self.assertEqual(by_id["upstream_dns_bypass"]["status"], "pass")
+                self.assertEqual(by_id["primary_model"]["status"], "pass")
+
+                # Verify UI endpoint blocks cross-origin and serves valid JSON on loopback
+                c = http.client.HTTPConnection("127.0.0.1", http_port, timeout=5)
+                c.request("POST", "/skydiving/ui/api/e2e-check", body=b"{}", headers={"Origin": "https://evil.example"})
+                r_bad = c.getresponse()
+                r_bad.read()
+                self.assertEqual(r_bad.status, 403)
+                c.close()
+
+                c2 = http.client.HTTPConnection("127.0.0.1", http_port, timeout=5)
+                c2.request("POST", "/skydiving/ui/api/e2e-check", body=json.dumps({"forward_port": fwd_port}).encode("utf-8"), headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{http_port}"})
+                r_ok = c2.getresponse()
+                payload = json.loads(r_ok.read().decode("utf-8"))
+                c2.close()
+                self.assertEqual(r_ok.status, 200)
+                self.assertIn("checks", payload)
+                self.assertEqual(len(payload["checks"]), 9)
+            finally:
+                stop_ev.set()
+                sock.close()
+                t_dns.join(timeout=2.0)
+                srv.shutdown()
+                srv.server_close()
+                fwd.stop()
+                bridge.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

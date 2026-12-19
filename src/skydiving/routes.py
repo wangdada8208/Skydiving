@@ -169,7 +169,8 @@ class TransactionalRouteManager:
 
     def _write_journal(self, state: str, **extra: Any) -> None:
         payload = {"state": state, "os_platform": self.os_platform, "timestamp": int(time.time()), "hosts_file": str(self.hosts_file), "pf_anchor_file": "" if self.os_platform == "win32" else str(self.pf_anchor_file), **extra}
-        _atomic_write(self.journal_path, json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"), mode=0o600)
+        # Journal stores non-secret route metadata; 0644 lets non-root UI/doctor read status after root apply.
+        _atomic_write(self.journal_path, json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"), mode=0o644)
 
     def _platform_plans(self) -> tuple[list[list[str]], list[list[str]], dict[str, Any] | None, dict[str, Any] | None]:
         dns = build_dns_flush_command(self.os_platform)

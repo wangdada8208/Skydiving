@@ -1083,6 +1083,30 @@ UI_HTML = r"""<!doctype html>
   .stat span { font-size: 11.5px; color: var(--muted); display: block; }
   .stat b { font-size: 14px; display: block; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+  /* E2E Check List */
+  .e2e-list {
+    display: grid;
+    gap: 8px;
+  }
+  .e2e-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px 12px;
+    align-items: start;
+    padding: 11px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .e2e-row.pass { border-color: var(--ok-border); background: var(--ok-bg); }
+  .e2e-row.warn { border-color: var(--warn-border); background: var(--warn-bg); }
+  .e2e-row.fail { border-color: var(--danger-border); background: var(--danger-bg); }
+  .e2e-body { min-width: 0; display: grid; gap: 3px; }
+  .e2e-title { font-size: 13px; font-weight: 700; color: var(--text); }
+  .e2e-summary { font-size: 12.5px; color: var(--text); }
+  .e2e-detail { font-size: 11.5px; color: var(--muted); font-family: var(--mono); word-break: break-all; }
+  .e2e-hint { font-size: 12px; color: var(--text); padding-top: 3px; border-top: 1px dashed var(--border-strong); }
+
   /* Toast */
   .toast {
     position: fixed;
@@ -1121,6 +1145,7 @@ UI_HTML = r"""<!doctype html>
     .seg { grid-auto-flow: row; grid-auto-columns: auto; }
     .seg button { white-space: normal; text-align: left; }
     .pill { white-space: normal; }
+    .e2e-row { grid-template-columns: 1fr; }
   }
 </style>
 </head>
@@ -1401,6 +1426,22 @@ UI_HTML = r"""<!doctype html>
 
   <!-- TAB 3: STATUS & OPS -->
   <section class="tab-panel" id="panel-ops" role="tabpanel" aria-labelledby="tab-ops" hidden>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>Skydive 全链路实测体检</h2>
+          <p>逐跳实测本地 CA、系统信任、叶子证书、Hosts 接管、443 转发、Split-TLS、真实上游 DNS 绕过与模型配置。</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="pill" id="e2eOverallPill"><span class="dot"></span><span>尚未实测</span></span>
+          <button class="btn primary sm" id="e2eCheckBtn" type="button">一键实测全链路</button>
+        </div>
+      </div>
+      <div class="e2e-list" id="e2eList">
+        <div class="hint-line">点击右上角「一键实测全链路」，逐项定位断链环节。</div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-head">
         <div>
@@ -2340,6 +2381,79 @@ $("testVoiceBtn").addEventListener("click", async () => {
 });
 
 /* Ops events */
+function renderE2EResult(d) {
+  const list = $("e2eList");
+  list.textContent = "";
+  const sum = d.summary || { pass: 0, warn: 0, fail: 0, total: 0 };
+  const pill = $("e2eOverallPill");
+  if (d.overall === "pass") setPill(pill, "ok", `全部通过 (${sum.pass}/${sum.total})`);
+  else if (d.overall === "warn") setPill(pill, "warn", `存在提示 (${sum.pass}通过 · ${sum.warn}提示)`);
+  else setPill(pill, "danger", `发现阻断 (${sum.fail}失败 · ${sum.warn}提示)`);
+
+  (d.checks || []).forEach(ch => {
+    const st = ch.status === "pass" ? "pass" : (ch.status === "warn" ? "warn" : "fail");
+    const row = document.createElement("div");
+    row.className = "e2e-row " + st;
+
+    const badge = document.createElement("span");
+    badge.className = "pill " + (st === "pass" ? "ok" : (st === "warn" ? "warn" : "danger"));
+    badge.textContent = st === "pass" ? "通过" : (st === "warn" ? "提示" : "失败");
+
+    const body = document.createElement("div");
+    body.className = "e2e-body";
+
+    const title = document.createElement("div");
+    title.className = "e2e-title";
+    title.textContent = ch.label || ch.id;
+    body.appendChild(title);
+
+    const summary = document.createElement("div");
+    summary.className = "e2e-summary";
+    summary.textContent = ch.summary || "";
+    body.appendChild(summary);
+
+    if (ch.detail) {
+      const det = document.createElement("div");
+      det.className = "e2e-detail";
+      det.textContent = ch.detail;
+      body.appendChild(det);
+    }
+    if (ch.hint && st !== "pass") {
+      const hint = document.createElement("div");
+      hint.className = "e2e-hint";
+      hint.textContent = "建议：" + ch.hint;
+      body.appendChild(hint);
+    }
+
+    row.appendChild(badge);
+    row.appendChild(body);
+    list.appendChild(row);
+  });
+}
+
+$("e2eCheckBtn").addEventListener("click", async () => {
+  const btn = $("e2eCheckBtn");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "实测中…";
+  try {
+    const d = await api("/skydiving/ui/api/e2e-check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    renderE2EResult(d);
+    $("output").textContent = JSON.stringify(d, null, 2);
+    showToast(d.overall === "pass" ? "全链路实测全部通过" : (d.overall === "warn" ? "全链路存在待确认提示" : "发现未打通环节，请按提示修复"));
+  } catch (e) {
+    setPill($("e2eOverallPill"), "danger", "实测失败");
+    $("output").textContent = "全链路实测失败: " + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
 $("refreshStateBtn").addEventListener("click", () => {
   api("/skydiving/ui/api/state").then(s => { renderState(s); showToast("状态已刷新"); }).catch(e => { $("output").textContent = e.message; });
 });

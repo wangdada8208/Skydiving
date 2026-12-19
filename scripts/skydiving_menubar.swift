@@ -12,6 +12,37 @@ private let kProviders: [(name: String, baseURL: String, keyEnv: String)] = [
     ("ollama", "http://127.0.0.1:11434", ""),
 ]
 
+private let kVoicePresetKeys: [String] = [
+    "custom",
+    "openai_realtime",
+    "openai_compat",
+    "gemini_live",
+    "bailian_cn",
+    "bailian_intl",
+]
+
+private struct RuntimeStatusSnapshot {
+    var httpPort: Int = 8765
+    var splitTLSPort: Int = 8443
+    var primaryHost: String = "chatgpt.com"
+    var caCertPath: String = ""
+    var leafCertPath: String = ""
+    var stateDir: String = ""
+    var pidFile: String = ""
+    var primaryModel: String = ""
+    var voiceMode: String = "auto"
+    var voiceModel: String = ""
+    var voiceConfigured: Bool = false
+    var caExists: Bool = false
+    var leafExists: Bool = false
+    var caTrusted: Bool = false
+    var hostsRouted: Bool = false
+    var forwarderRunning: Bool = false
+    var forwarderPortOpen: Bool = false
+    var splitTLSOpen: Bool = false
+    var serviceHealthy: Bool = false
+}
+
 private func supportDirURL() -> URL {
     let base = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Skydiving", isDirectory: true)
@@ -124,12 +155,66 @@ private func resolveUserConfigPaths(appRoot: String) -> (configPath: String, env
     )
 }
 
+private func runPythonScriptJSON(
+    appRoot: String,
+    envPath: String,
+    script: String,
+    stdinPayload: [String: Any]? = nil
+) -> (Int32, String) {
+    guard let py = findPython3() else {
+        return (1, "{\"error\":\"python3 not found\"}")
+    }
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: py)
+    task.arguments = ["-c", script]
+    task.currentDirectoryURL = URL(fileURLWithPath: appRoot)
+
+    var env = ProcessInfo.processInfo.environment
+    let prevPP = env["PYTHONPATH"] ?? ""
+    env["PYTHONPATH"] = prevPP.isEmpty ? "\(appRoot)/src" : "\(appRoot)/src:\(prevPP)"
+    env["SKYDIVING_ENV_FILE"] = envPath
+    let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    let prevPath = env["PATH"] ?? ""
+    env["PATH"] = prevPath.isEmpty ? extraPath : "\(extraPath):\(prevPath)"
+    task.environment = env
+
+    let inPipe = Pipe()
+    let outPipe = Pipe()
+    task.standardInput = inPipe
+    task.standardOutput = outPipe
+    task.standardError = outPipe
+
+    do {
+        try task.run()
+        if let payload = stdinPayload,
+           let data = try? JSONSerialization.data(withJSONObject: payload) {
+            inPipe.fileHandleForWriting.write(data)
+        }
+        try? inPipe.fileHandleForWriting.close()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        return (task.terminationStatus, String(data: outData, encoding: .utf8) ?? "")
+    } catch {
+        return (1, "{\"error\":\"\(error.localizedDescription)\"}")
+    }
+}
+
 final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NSComboBoxDelegate {
     let window: NSWindow
     private let appRoot: String
     private var lang: String
     private let onStatusChange: (String) -> Void
+    private let onOpenWebUI: () -> Void
 
+    // Preserve fields managed primarily in the Web Control Panel so quick save never clobbers them.
+    private var loadedVoicePreset: String = "custom"
+    private var loadedVoiceTransport: String = "auto"
+    private var loadedVoiceHost: String = ""
+    private var loadedVoiceKeySource: String = "auto"
+    private var voicePresetModified: Bool = false
+
+    private let lblTip = NSTextField(labelWithString: "")
+    private let btnOpenWeb = NSButton()
     private let lblProvider = NSTextField(labelWithString: "")
     private let lblBaseURL = NSTextField(labelWithString: "")
     private let lblPrimary = NSTextField(labelWithString: "")
@@ -162,12 +247,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     private let btnRollback = NSButton()
     private let txtOutput = NSTextView()
 
-    init(appRoot: String, lang: String, onStatusChange: @escaping (String) -> Void) {
+    init(
+        appRoot: String,
+        lang: String,
+        onStatusChange: @escaping (String) -> Void,
+        onOpenWebUI: @escaping () -> Void
+    ) {
         self.appRoot = appRoot
         self.lang = lang
         self.onStatusChange = onStatusChange
+        self.onOpenWebUI = onOpenWebUI
 
-        let rect = NSRect(x: 0, y: 0, width: 540, height: 720)
+        let rect = NSRect(x: 0, y: 0, width: 560, height: 760)
         self.window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -191,6 +282,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     private func buildUI() {
         guard let content = window.contentView else { return }
 
+        lblTip.textColor = .secondaryLabelColor
+        lblTip.font = NSFont.systemFont(ofSize: 11.5)
+        lblTip.lineBreakMode = .byWordWrapping
+        lblTip.maximumNumberOfLines = 2
+        btnOpenWeb.bezelStyle = .rounded
+        btnOpenWeb.target = self
+        btnOpenWeb.action = #selector(openWebClicked)
+
         popProvider.addItems(withTitles: kProviders.map { $0.name })
         popProvider.target = self
         popProvider.action = #selector(providerChanged)
@@ -212,9 +311,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         cmbVoiceModel.isSelectable = true
         cmbVoiceModel.usesDataSource = false
         cmbVoiceModel.addItems(withObjectValues: [
+            "gpt-realtime",
+            "gpt-4o-realtime-preview",
             "qwen3.8-omni-flash-realtime",
             "qwen3.5-omni-plus-realtime",
             "qwen-omni-turbo-realtime",
+            "gemini-2.5-flash-native-audio-preview-09-2025",
         ])
         cmbVoiceModel.delegate = self
         cmbVoiceModel.target = self
@@ -243,8 +345,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
 
         let leftX: CGFloat = 24
         let fieldX: CGFloat = 156
-        let fieldW: CGFloat = 356
-        var y: CGFloat = 670
+        let fieldW: CGFloat = 376
+        var y: CGFloat = 710
+
+        lblTip.frame = NSRect(x: leftX, y: y - 4, width: 356, height: 32)
+        btnOpenWeb.frame = NSRect(x: leftX + 366, y: y, width: 142, height: 28)
+        content.addSubview(lblTip)
+        content.addSubview(btnOpenWeb)
+        y -= 44
 
         func placeRow(_ label: NSTextField, _ control: NSView, height: CGFloat = 24) {
             label.frame = NSRect(x: leftX, y: y + 2, width: 124, height: 20)
@@ -280,32 +388,37 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         content.addSubview(lblRealtimeKeyHint)
         y -= 14
 
-        btnSave.frame = NSRect(x: fieldX, y: y - 4, width: 108, height: 30)
-        btnDoctor.frame = NSRect(x: fieldX + 118, y: y - 4, width: 112, height: 30)
-        btnRollback.frame = NSRect(x: fieldX + 240, y: y - 4, width: 116, height: 30)
+        btnSave.frame = NSRect(x: fieldX, y: y - 4, width: 112, height: 30)
+        btnDoctor.frame = NSRect(x: fieldX + 124, y: y - 4, width: 116, height: 30)
+        btnRollback.frame = NSRect(x: fieldX + 252, y: y - 4, width: 124, height: 30)
         content.addSubview(btnSave)
         content.addSubview(btnDoctor)
         content.addSubview(btnRollback)
         y -= 22
 
-        let scroll = NSScrollView(frame: NSRect(x: leftX, y: 20, width: 492, height: max(110, y - 24)))
+        let scroll = NSScrollView(frame: NSRect(x: leftX, y: 20, width: 512, height: max(110, y - 24)))
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         txtOutput.isEditable = false
         txtOutput.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        txtOutput.frame = NSRect(x: 0, y: 0, width: 490, height: max(110, y - 24))
+        txtOutput.frame = NSRect(x: 0, y: 0, width: 510, height: max(110, y - 24))
         scroll.documentView = txtOutput
         content.addSubview(scroll)
     }
 
     func applyLanguage(_ newLang: String) {
         self.lang = newLang
-        window.title = t("Skydiving 设置与密钥", "Skydiving Settings & API Key")
+        window.title = t("Skydiving 快速设置（原生弹窗）", "Skydiving Quick Settings")
+        lblTip.stringValue = t(
+            "推荐打开「控制面板」拉取模型列表、执行文本/语音连通测试与 3 步语音向导。",
+            "Use Control Panel for model fetching, text/voice tests, and the 3-step voice wizard."
+        )
+        btnOpenWeb.title = t("打开控制面板…", "Open Panel…")
         lblProvider.stringValue = t("提供商:", "Provider:")
         lblBaseURL.stringValue = t("Base URL:", "Base URL:")
         lblPrimary.stringValue = t("主模型:", "Primary Model:")
         lblApiKey.stringValue = t("API Key:", "API Key:")
-        txtApiKey.placeholderString = t("输入新密钥以保存/更新（留空则保持不变）", "Enter new key to save/update (blank keeps current)")
+        txtApiKey.placeholderString = t("输入新密钥以保存/更新（留空保持不变）", "Enter new key to update (blank keeps current)")
         chkDual.title = t("启用可选双模型路由（Secondary）", "Enable optional dual-model routing (Secondary)")
         lblSecondary.stringValue = t("副模型:", "Secondary Model:")
         lblVoiceMode.stringValue = t("语音模式:", "Voice Mode:")
@@ -313,7 +426,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         let prevIdx = popVoicePreset.indexOfSelectedItem
         popVoicePreset.removeAllItems()
         popVoicePreset.addItems(withTitles: [
-            t("自定义 WebRTC URL", "Custom WebRTC URL"),
+            t("自定义端点 URL", "Custom Endpoint URL"),
+            "OpenAI Realtime",
+            t("OpenAI 兼容中转", "OpenAI Compatible Relay"),
+            "Gemini Live",
             t("阿里云百炼（北京）", "Alibaba Cloud Bailian (Beijing)"),
             t("阿里云百炼（新加坡）", "Alibaba Cloud Bailian (Singapore)"),
         ])
@@ -321,17 +437,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
             popVoicePreset.selectItem(at: prevIdx)
         }
         lblRealtimeHost.stringValue = t("业务空间/Host:", "Workspace / Host:")
-        txtRealtimeHost.placeholderString = t("llm-xxx 或完整 *.maas.aliyuncs.com 域名", "llm-xxx or full *.maas.aliyuncs.com host")
+        txtRealtimeHost.placeholderString = t("域名或业务空间 ID", "Host or workspace ID")
         lblVoiceModel.stringValue = t("语音模型:", "Voice Model:")
         cmbVoiceModel.placeholderString = t("选择或输入模型 ID", "Pick or type model ID")
         lblRealtimeURL.stringValue = t("实时语音 URL:", "Realtime URL:")
         lblRealtimeKey.stringValue = t("实时语音密钥:", "Realtime Key:")
-        txtRealtimeKey.placeholderString = t("可选；留空保持不变或复用主密钥", "Optional; blank keeps current or reuses primary")
+        txtRealtimeKey.placeholderString = t("可选；留空保持不变", "Optional; blank keeps current")
         btnSave.title = t("保存设置", "Save Settings")
         btnDoctor.title = t("环境体检", "Run Doctor")
         btnRollback.title = t("回滚 Hosts", "Rollback Hosts")
         if txtOutput.string.isEmpty {
-            txtOutput.string = t("就绪。所有 API Key 仅以 0600 权限保存在本地 .env，绝不回显明文。", "Ready. API keys are stored locally in .env (0600) and never echoed.")
+            txtOutput.string = t("就绪。所有 API Key 仅以 0600 权限保存在本地 .env，绝不回显明文；保存不会冲掉控制面板中的语音高级字段。", "Ready. API keys are stored locally in .env (0600) and never echoed; quick save preserves all Control Panel voice fields.")
         }
     }
 
@@ -341,39 +457,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         window.makeKeyAndOrderFront(nil)
     }
 
-    private func runPythonJSON(script: String, stdinPayload: [String: Any]? = nil) -> (Int32, String) {
-        guard let py = findPython3() else {
-            return (1, "{\"error\":\"python3 not found\"}")
-        }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: py)
-        task.arguments = ["-c", script]
-        task.currentDirectoryURL = URL(fileURLWithPath: appRoot)
+    func runDoctorAndShow() {
+        show()
+        doctorClicked()
+    }
 
-        var env = ProcessInfo.processInfo.environment
-        let prevPP = env["PYTHONPATH"] ?? ""
-        env["PYTHONPATH"] = prevPP.isEmpty ? "\(appRoot)/src" : "\(appRoot)/src:\(prevPP)"
-        task.environment = env
-
-        let inPipe = Pipe()
-        let outPipe = Pipe()
-        task.standardInput = inPipe
-        task.standardOutput = outPipe
-        task.standardError = outPipe
-
-        do {
-            try task.run()
-            if let payload = stdinPayload,
-               let data = try? JSONSerialization.data(withJSONObject: payload) {
-                inPipe.fileHandleForWriting.write(data)
-            }
-            try? inPipe.fileHandleForWriting.close()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            return (task.terminationStatus, String(data: outData, encoding: .utf8) ?? "")
-        } catch {
-            return (1, "{\"error\":\"\(error.localizedDescription)\"}")
-        }
+    @objc private func openWebClicked() {
+        onOpenWebUI()
     }
 
     private func loadCurrentState() {
@@ -390,7 +480,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         st = build_ui_state(cfg, env_path=ep, trace_stats={}, pool_stats={}, route_status={})
         print(json.dumps(st, ensure_ascii=False))
         """
-        let (code, out) = runPythonJSON(
+        let (code, out) = runPythonScriptJSON(
+            appRoot: appRoot,
+            envPath: paths.envPath,
             script: pyScript,
             stdinPayload: ["config_path": paths.configPath, "env_path": paths.envPath]
         )
@@ -426,19 +518,23 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         }
         txtRealtimeURL.stringValue = (st["realtime_upstream_url"] as? String) ?? ""
         let parsed = st["realtime_parsed"] as? [String: Any]
-        let pKey = (parsed?["preset"] as? String) ?? "custom"
-        let pHost = (parsed?["host"] as? String) ?? ""
+        let pKey = ((st["realtime_preset"] as? String) ?? ((parsed?["preset"] as? String) ?? "custom")).lowercased()
+        let pHost = (st["realtime_host"] as? String) ?? ((parsed?["host"] as? String) ?? "")
         let pModel = (st["realtime_model"] as? String) ?? ((parsed?["model"] as? String) ?? "")
-        if pKey == "bailian_cn" {
-            popVoicePreset.selectItem(at: 1)
-        } else if pKey == "bailian_intl" {
-            popVoicePreset.selectItem(at: 2)
-        } else {
-            popVoicePreset.selectItem(at: 0)
-        }
+        let pTransport = (st["realtime_transport"] as? String) ?? "auto"
+        let pKeySource = (st["realtime_key_source"] as? String) ?? "auto"
+
+        self.loadedVoicePreset = pKey.isEmpty ? "custom" : pKey
+        self.loadedVoiceTransport = pTransport.isEmpty ? "auto" : pTransport
+        self.loadedVoiceHost = pHost
+        self.loadedVoiceKeySource = pKeySource.isEmpty ? "auto" : pKeySource
+        self.voicePresetModified = false
+
+        let presetIdx = kVoicePresetKeys.firstIndex(of: self.loadedVoicePreset) ?? 0
+        popVoicePreset.selectItem(at: presetIdx)
         txtRealtimeHost.stringValue = pHost
         cmbVoiceModel.stringValue = pModel
-        let isCustom = (pKey == "custom")
+        let isCustom = (presetIdx == 0)
         txtRealtimeHost.isEnabled = !isCustom
         cmbVoiceModel.isEnabled = true
         txtRealtimeURL.isEditable = isCustom
@@ -446,9 +542,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         let rtSet = (st["realtime_api_key_set"] as? Bool) ?? false
         let rtHint = (st["realtime_api_key_hint"] as? String) ?? ""
         if rtSet {
-            lblRealtimeKeyHint.stringValue = t("已配置 (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint))", "Configured (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint))")
+            lblRealtimeKeyHint.stringValue = t("已配置 (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint)) · 来源: \(pKeySource)", "Configured (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint)) · source: \(pKeySource)")
         } else {
-            lblRealtimeKeyHint.stringValue = t("未单独配置 (\(rtEnv))；留空则复用主密钥", "Not set (\(rtEnv)); falls back to primary key")
+            lblRealtimeKeyHint.stringValue = t("未单独配置 (\(rtEnv)) · 当前来源: \(pKeySource)", "Not set (\(rtEnv)) · source: \(pKeySource)")
         }
     }
 
@@ -464,16 +560,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     }
 
     private func selectedVoicePresetKey() -> String {
-        switch popVoicePreset.indexOfSelectedItem {
-        case 1: return "bailian_cn"
-        case 2: return "bailian_intl"
-        default: return "custom"
+        let idx = popVoicePreset.indexOfSelectedItem
+        if idx >= 0 && idx < kVoicePresetKeys.count {
+            return kVoicePresetKeys[idx]
         }
+        return "custom"
     }
 
-    private func buildBailianURL(preset: String, hostOrID: String, model: String) -> String {
-        let region = (preset == "bailian_cn") ? "cn-beijing" : "ap-southeast-1"
-        var raw = hostOrID.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func stripHostOnly(_ rawInput: String) -> String {
+        var raw = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         for pfx in ["https://", "http://", "wss://", "ws://"] {
             if raw.lowercased().hasPrefix(pfx) {
                 raw = String(raw.dropFirst(pfx.count))
@@ -482,24 +577,74 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         if let slash = raw.firstIndex(of: "/") { raw = String(raw[..<slash]) }
         if let q = raw.firstIndex(of: "?") { raw = String(raw[..<q]) }
         while raw.hasSuffix(".") { raw.removeLast() }
-        if raw.isEmpty { return "" }
-        let host = raw.lowercased().contains(".maas.aliyuncs.com") ? raw : "\(raw).\(region).maas.aliyuncs.com"
+        return raw
+    }
+
+    private func buildPresetURL(preset: String, hostOrID: String, model: String, transport: String) -> String {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if m.isEmpty {
-            return "https://\(host)/api/v1/webrtc/realtime"
-        }
         let enc = m.addingPercentEncoding(withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? m
-        return "https://\(host)/api/v1/webrtc/realtime?model=\(enc)"
+        if preset == "bailian_cn" || preset == "bailian_intl" {
+            let region = (preset == "bailian_cn") ? "cn-beijing" : "ap-southeast-1"
+            let raw = stripHostOnly(hostOrID)
+            if raw.isEmpty { return "" }
+            let host = raw.lowercased().contains(".maas.aliyuncs.com") ? raw : "\(raw).\(region).maas.aliyuncs.com"
+            return m.isEmpty ? "https://\(host)/api/v1/webrtc/realtime" : "https://\(host)/api/v1/webrtc/realtime?model=\(enc)"
+        }
+        if preset == "openai_realtime" {
+            let host = stripHostOnly(hostOrID).isEmpty ? "api.openai.com" : stripHostOnly(hostOrID)
+            let scheme = (transport == "websocket") ? "wss" : "https"
+            return m.isEmpty ? "\(scheme)://\(host)/v1/realtime" : "\(scheme)://\(host)/v1/realtime?model=\(enc)"
+        }
+        if preset == "gemini_live" {
+            let host = stripHostOnly(hostOrID).isEmpty ? "generativelanguage.googleapis.com" : stripHostOnly(hostOrID)
+            return "wss://\(host)/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        }
+        if preset == "openai_compat" {
+            var raw = hostOrID.trimmingCharacters(in: .whitespacesAndNewlines)
+            while raw.hasSuffix("/") { raw.removeLast() }
+            if raw.isEmpty { return "" }
+            if !raw.contains("://") {
+                raw = ((transport == "websocket") ? "wss://" : "https://") + raw
+            }
+            guard var comps = URLComponents(string: raw), let host = comps.host, !host.isEmpty else {
+                return ""
+            }
+            let origScheme = (comps.scheme ?? "https").lowercased()
+            if transport == "websocket" {
+                comps.scheme = (origScheme == "http" || origScheme == "ws") ? "ws" : "wss"
+            } else {
+                comps.scheme = (origScheme == "http" || origScheme == "ws") ? "http" : "https"
+            }
+            var path = comps.path
+            while path.hasSuffix("/") { path.removeLast() }
+            for suffix in ["/chat/completions", "/completions", "/responses", "/models", "/realtime/sd", "/realtime"] {
+                if path.lowercased().hasSuffix(suffix) {
+                    path = String(path.dropLast(suffix.count))
+                    while path.hasSuffix("/") { path.removeLast() }
+                    break
+                }
+            }
+            if path.isEmpty { path = "/v1" }
+            comps.path = path + "/realtime"
+            comps.query = m.isEmpty ? nil : "model=\(enc)"
+            return comps.string ?? ""
+        }
+        return txtRealtimeURL.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     @objc private func voicePresetChanged() {
+        voicePresetModified = true
         let key = selectedVoicePresetKey()
         let isCustom = (key == "custom")
         txtRealtimeHost.isEnabled = !isCustom
         cmbVoiceModel.isEnabled = true
         txtRealtimeURL.isEditable = isCustom
-        if !isCustom && cmbVoiceModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if (key == "bailian_cn" || key == "bailian_intl") && cmbVoiceModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             cmbVoiceModel.stringValue = "qwen3.8-omni-flash-realtime"
+        } else if key == "openai_realtime" && txtRealtimeHost.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            txtRealtimeHost.stringValue = "api.openai.com"
+        } else if key == "gemini_live" && txtRealtimeHost.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            txtRealtimeHost.stringValue = "generativelanguage.googleapis.com"
         }
         updateRealtimeURLPreview()
     }
@@ -507,41 +652,61 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
     @objc private func updateRealtimeURLPreview() {
         let key = selectedVoicePresetKey()
         if key == "custom" { return }
-        txtRealtimeURL.stringValue = buildBailianURL(
+        let effTransport = (key == loadedVoicePreset) ? loadedVoiceTransport : (key == "gemini_live" ? "websocket" : "webrtc")
+        txtRealtimeURL.stringValue = buildPresetURL(
             preset: key,
             hostOrID: txtRealtimeHost.stringValue,
-            model: cmbVoiceModel.stringValue
+            model: cmbVoiceModel.stringValue,
+            transport: effTransport
         )
     }
 
     func controlTextDidChange(_ obj: Notification) {
         if let tf = obj.object as? NSControl, (tf === txtRealtimeHost || tf === cmbVoiceModel) {
+            voicePresetModified = true
             updateRealtimeURLPreview()
         }
     }
 
     func comboBoxSelectionDidChange(_ notification: Notification) {
         if let cb = notification.object as? NSComboBox, cb === cmbVoiceModel {
-            DispatchQueue.main.async { self.updateRealtimeURLPreview() }
+            voicePresetModified = true
+            DispatchQueue.main.async { [weak self] in
+                self?.updateRealtimeURLPreview()
+            }
         }
     }
 
     @objc private func saveClicked() {
         let paths = resolveUserConfigPaths(appRoot: appRoot)
-        let payload: [String: Any] = [
+        let selPreset = voicePresetModified ? selectedVoicePresetKey() : loadedVoicePreset
+        let selTransport = voicePresetModified
+            ? ((selPreset == loadedVoicePreset) ? loadedVoiceTransport : (selPreset == "gemini_live" ? "websocket" : (selPreset == "custom" ? "auto" : "webrtc")))
+            : loadedVoiceTransport
+        let selHost = (selPreset == "custom")
+            ? ""
+            : txtRealtimeHost.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        var payload: [String: Any] = [
             "config_path": paths.configPath,
             "env_path": paths.envPath,
             "provider": popProvider.titleOfSelectedItem ?? "custom",
             "base_url": txtBaseURL.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
             "primary_model": txtPrimary.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            "api_key": txtApiKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
             "dual_model_enabled": (chkDual.state == .on),
             "secondary_model": txtSecondary.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
             "voice_mode": popVoiceMode.titleOfSelectedItem ?? "auto",
+            "realtime_preset": selPreset,
+            "realtime_transport": selTransport,
+            "realtime_host": selHost,
+            "realtime_key_source": loadedVoiceKeySource,
             "realtime_upstream_url": txtRealtimeURL.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
             "realtime_model": cmbVoiceModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            "realtime_api_key": txtRealtimeKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
+        let newKey = txtApiKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !newKey.isEmpty { payload["api_key"] = newKey }
+        let newRtKey = txtRealtimeKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !newRtKey.isEmpty { payload["realtime_api_key"] = newRtKey }
+
         let pyScript = """
         import json, sys
         from pathlib import Path
@@ -551,11 +716,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         cp = Path(req.pop("config_path"))
         ep = Path(req.pop("env_path"))
         cfg = load_config(cp if cp.is_file() else None)
-        apply_ui_config_update(cfg, req, config_path=cp, env_path=ep)
+        warns = apply_ui_config_update(cfg, req, config_path=cp, env_path=ep)
         st = build_ui_state(cfg, env_path=ep, trace_stats={}, pool_stats={}, route_status={})
-        print(json.dumps({"status": "saved", "config_path": str(cp), "api_key_set": st["api_key_set"], "api_key_hint": st["api_key_hint"]}, ensure_ascii=False))
+        print(json.dumps({"status": "saved", "config_path": str(cp), "api_key_set": st["api_key_set"], "api_key_hint": st["api_key_hint"], "warnings": warns}, ensure_ascii=False))
         """
-        let (code, out) = runPythonJSON(script: pyScript, stdinPayload: payload)
+        let (code, out) = runPythonScriptJSON(appRoot: appRoot, envPath: paths.envPath, script: pyScript, stdinPayload: payload)
         txtApiKey.stringValue = ""
         txtRealtimeKey.stringValue = ""
         if code == 0 {
@@ -575,14 +740,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         import json, sys
         from pathlib import Path
         from skydiving.config import load_config
-        from skydiving.doctor import run_doctor
+        from skydiving.doctor import run_skydive_e2e_check
         req = json.loads(sys.stdin.read())
         cp = Path(req["config_path"])
         cfg_p = cp if cp.is_file() else None
         cfg = load_config(cfg_p)
-        print(json.dumps(run_doctor(cfg, config_path=cfg_p), ensure_ascii=False, indent=2))
+        print(json.dumps(run_skydive_e2e_check(cfg, config_path=cfg_p), ensure_ascii=False, indent=2))
         """
-        let (_, out) = runPythonJSON(script: pyScript, stdinPayload: ["config_path": paths.configPath])
+        let (_, out) = runPythonScriptJSON(appRoot: appRoot, envPath: paths.envPath, script: pyScript, stdinPayload: ["config_path": paths.configPath])
         txtOutput.string = out
     }
 
@@ -604,19 +769,28 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
         )
         print(json.dumps(mgr.rollback(dry_run=False), ensure_ascii=False, indent=2))
         """
-        let (_, out) = runPythonJSON(script: pyScript, stdinPayload: ["config_path": paths.configPath])
+        let (_, out) = runPythonScriptJSON(appRoot: appRoot, envPath: paths.envPath, script: pyScript, stdinPayload: ["config_path": paths.configPath])
         txtOutput.string = out
         onStatusChange(t("已执行回滚", "Rollback executed"))
     }
 }
 
-final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
+final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var statusLine: NSMenuItem!
+    private var statusServiceLine: NSMenuItem!
+    private var statusForwarderLine: NSMenuItem!
+    private var statusCALine: NSMenuItem!
+    private var statusHostsLine: NSMenuItem!
+    private var statusModelsLine: NSMenuItem!
     private var startMenuItem: NSMenuItem!
     private var stopMenuItem: NSMenuItem!
+
     private var isServiceRunning: Bool = false
+    private var isRefreshingStatus: Bool = false
+    private var snapshot = RuntimeStatusSnapshot()
     private var serverProcess: Process?
+    private var serverLogHandle: FileHandle?
     private var settingsController: SettingsWindowController?
     private var updateProgressController: UpdateProgressWindowController?
     private var activeDownloader: AppUpdateDownloader?
@@ -634,7 +808,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.3.0). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.3.1). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -674,12 +848,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
             return
         }
         logMessage("Status bar item initialized successfully.")
-        DispatchQueue.global(qos: .utility).async {
-            let ok = self.checkHealthz()
-            DispatchQueue.main.async {
-                if ok { self.setRunningUI(true) }
-            }
-        }
+        refreshStatusAsync()
     }
 
     private func setupMainMenu() {
@@ -717,27 +886,54 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
 
+    private func makeInfoItem(_ title: String) -> NSMenuItem {
+        let mi = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        mi.isEnabled = false
+        return mi
+    }
+
     private func rebuildMenu() {
         let menu = NSMenu()
-        let line = NSMenuItem(title: currentStatusTitle(), action: nil, keyEquivalent: "")
-        line.isEnabled = false
+        menu.delegate = self
+
+        let line = makeInfoItem(currentStatusTitle())
         self.statusLine = line
         menu.addItem(line)
+
+        self.statusServiceLine = makeInfoItem("")
+        self.statusForwarderLine = makeInfoItem("")
+        self.statusCALine = makeInfoItem("")
+        self.statusHostsLine = makeInfoItem("")
+        self.statusModelsLine = makeInfoItem("")
+        menu.addItem(statusServiceLine)
+        menu.addItem(statusForwarderLine)
+        menu.addItem(statusCALine)
+        menu.addItem(statusHostsLine)
+        menu.addItem(statusModelsLine)
+
         menu.addItem(NSMenuItem.separator())
 
-        menu.addItem(withTitle: t("设置与密钥…", "Settings & API Key…"), action: #selector(openSettings), keyEquivalent: ",")
-        let sItem = NSMenuItem(title: t("启动", "Start"), action: #selector(startService), keyEquivalent: "s")
+        menu.addItem(withTitle: t("打开控制面板（模型 / 语音 / 连通测试）…", "Open Control Panel (Models / Voice / Tests)…"), action: #selector(openControlPanel), keyEquivalent: "o")
+        menu.addItem(withTitle: t("一键接管流量（信任 CA + Hosts + 443 转发）…", "Enable Routing (Trust CA + Hosts + :443)…"), action: #selector(enableRoutingAdmin), keyEquivalent: "")
+        menu.addItem(withTitle: t("生成并信任本地 CA 证书…", "Generate & Trust Local CA Cert…"), action: #selector(generateAndTrustCA), keyEquivalent: "")
+
+        menu.addItem(NSMenuItem.separator())
+
+        let sItem = NSMenuItem(title: t("启动服务", "Start Service"), action: #selector(startServiceClicked), keyEquivalent: "s")
         sItem.isEnabled = !isServiceRunning
         self.startMenuItem = sItem
         menu.addItem(sItem)
+
         let xItem = NSMenuItem(title: t("停止并回滚", "Stop & Rollback"), action: #selector(stopService), keyEquivalent: "x")
-        xItem.isEnabled = isServiceRunning
+        xItem.isEnabled = isServiceRunning || snapshot.hostsRouted || snapshot.forwarderRunning
         self.stopMenuItem = xItem
         menu.addItem(xItem)
-        menu.addItem(withTitle: t("接管流量（管理员授权）…", "Enable Routing (Admin)…"), action: #selector(enableRoutingAdmin), keyEquivalent: "")
-        menu.addItem(withTitle: t("生成本地 CA 证书", "Generate Local CA Cert"), action: #selector(generateLocalCA), keyEquivalent: "")
+
+        menu.addItem(NSMenuItem.separator())
+
+        menu.addItem(withTitle: t("快速设置（原生弹窗）…", "Quick Settings (Native)…"), action: #selector(openSettings), keyEquivalent: ",")
+        menu.addItem(withTitle: t("全链路体检", "Doctor & E2E Check"), action: #selector(runDoctor), keyEquivalent: "d")
         menu.addItem(withTitle: t("检查更新", "Check for Updates"), action: #selector(checkUpdates), keyEquivalent: "u")
-        menu.addItem(withTitle: t("环境体检", "Doctor"), action: #selector(runDoctor), keyEquivalent: "d")
 
         let langMenuItem = NSMenuItem(title: t("语言 / Language", "Language / 语言"), action: nil, keyEquivalent: "")
         let langSub = NSMenu()
@@ -752,18 +948,28 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         langMenuItem.submenu = langSub
         menu.addItem(langMenuItem)
 
-        menu.addItem(withTitle: t("查看日志", "Open Log"), action: #selector(openLog), keyEquivalent: "l")
+        menu.addItem(withTitle: t("查看服务日志", "Open Service Log"), action: #selector(openServiceLog), keyEquivalent: "")
+        menu.addItem(withTitle: t("查看菜单栏日志", "Open Menu Bar Log"), action: #selector(openLog), keyEquivalent: "l")
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: t("退出", "Quit"), action: #selector(quitApp), keyEquivalent: "q")
 
         menu.items.forEach { if $0.action != nil { $0.target = self } }
         statusItem.menu = menu
+        applySnapshotToUI()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        snapshot.hostsRouted = isHostsRouted()
+        applySnapshotToUI()
+        refreshStatusAsync()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         if let proc = serverProcess, proc.isRunning {
             proc.terminate()
         }
+        try? serverLogHandle?.close()
+        serverLogHandle = nil
         logMessage("Skydiving menu bar exiting.")
     }
 
@@ -780,58 +986,12 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    @discardableResult
-    private func runPython(_ args: [String], trackAsServer: Bool = false) -> Process? {
-        guard let py = findPython3() else {
-            showAlert(title: t("未找到 python3", "python3 Not Found"), message: t("请先安装 Python 3.11+。", "Please install Python 3.11+."))
-            return nil
-        }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: py)
-        task.arguments = ["-m", "skydiving"] + args
-        task.currentDirectoryURL = URL(fileURLWithPath: rootDir)
-
-        var env = ProcessInfo.processInfo.environment
-        let prevPP = env["PYTHONPATH"] ?? ""
-        env["PYTHONPATH"] = prevPP.isEmpty ? "\(rootDir)/src" : "\(rootDir)/src:\(prevPP)"
-        let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env["PATH"] = extraPath + ((env["PATH"] ?? "").isEmpty ? "" : ":\(env["PATH"]!)")
-        task.environment = env
-
-        let logFile = logDirURL().appendingPathComponent("menubar.log")
-        if let handle = try? FileHandle(forWritingTo: logFile) {
-            handle.seekToEndOfFile()
-            task.standardOutput = handle
-            task.standardError = handle
-        }
-
-        do {
-            try task.run()
-            logMessage("Started python3 \(args.joined(separator: " ")) (pid=\(task.processIdentifier))")
-            if trackAsServer {
-                self.serverProcess = task
-            }
-            return task
-        } catch {
-            statusLine.title = t("状态：启动失败", "Status: Launch failed")
-            showAlert(title: t("启动失败", "Launch Failed"), message: error.localizedDescription)
-            return nil
-        }
-    }
-
-    @objc private func openSettings() {
-        if settingsController == nil {
-            settingsController = SettingsWindowController(appRoot: rootDir, lang: lang) { [weak self] msg in
-                self?.statusLine.title = (self?.t("状态：", "Status: ") ?? "") + msg
-            }
-        } else {
-            settingsController?.applyLanguage(lang)
-        }
-        settingsController?.show()
-    }
-
     private func serviceLogURL() -> URL {
         return logDirURL().appendingPathComponent("service.log")
+    }
+
+    private func forwarderLogURL() -> URL {
+        return logDirURL().appendingPathComponent("forwarder.log")
     }
 
     private func tailServiceLog(lines: Int = 12) -> String {
@@ -842,7 +1002,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         return text.split(separator: "\n", omittingEmptySubsequences: false).suffix(lines).joined(separator: "\n")
     }
 
-    private func checkHealthz(port: Int = 8765) -> Bool {
+    private func checkHealthz(port: Int) -> Bool {
         let (code, _, _) = runShell("/usr/bin/curl", ["-fsS", "--max-time", "1", "http://127.0.0.1:\(port)/healthz"])
         return code == 0
     }
@@ -852,22 +1012,181 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         return hostsText.contains("SKYDIVING MANAGED ROUTE")
     }
 
-    private func currentStatusTitle() -> String {
-        if !isServiceRunning {
-            return isHostsRouted()
-                ? t("状态：已停止（Hosts 残留接管块）", "Status: Stopped (hosts block present)")
-                : t("状态：已停止", "Status: Stopped")
+    private func loadSnapshotFromPython() -> RuntimeStatusSnapshot? {
+        let paths = resolveUserConfigPaths(appRoot: rootDir)
+        let pyScript = """
+        import json, sys
+        from pathlib import Path
+        from skydiving.config import load_config
+        from skydiving.certs import verify_cert_system_trust
+        from skydiving.forwarder import default_forwarder_pid_file, forwarder_status, probe_tcp_port
+        req = json.loads(sys.stdin.read())
+        cp = Path(req["config_path"])
+        cfg = load_config(cp if cp.is_file() else None)
+        host = (cfg.server.target_hosts[0] if cfg.server.target_hosts else "chatgpt.com").strip().lower()
+        ca_p = Path(cfg.routing.ca_cert_path).expanduser().resolve()
+        leaf_p = (ca_p.parent / f"{host}.pem").resolve()
+        pid_p = default_forwarder_pid_file(cfg.routing.state_dir).resolve()
+        fwd = forwarder_status(pid_file=pid_p, listen_port=443, target_port=cfg.server.split_tls_port)
+        trust_target = leaf_p if leaf_p.is_file() else ca_p
+        trust = verify_cert_system_trust(trust_target, host=host if trust_target == leaf_p else None, platform_name="darwin") if trust_target.is_file() else {"trusted": False}
+        hosts_p = Path(cfg.routing.hosts_file)
+        hosts_txt = hosts_p.read_text(encoding="utf-8", errors="replace") if hosts_p.is_file() else ""
+        out = {
+            "http_port": cfg.server.port,
+            "split_tls_port": cfg.server.split_tls_port,
+            "primary_host": host,
+            "ca_cert_path": str(ca_p),
+            "leaf_cert_path": str(leaf_p),
+            "state_dir": str(Path(cfg.routing.state_dir).expanduser().resolve()),
+            "pid_file": str(pid_p),
+            "primary_model": cfg.dual_model.primary.model,
+            "voice_mode": cfg.realtime.voice_mode,
+            "voice_model": cfg.realtime.model,
+            "voice_configured": bool(cfg.realtime.upstream_url.strip()),
+            "ca_exists": ca_p.is_file(),
+            "leaf_exists": leaf_p.is_file(),
+            "ca_trusted": bool(trust.get("trusted") is True),
+            "hosts_routed": "SKYDIVING MANAGED ROUTE" in hosts_txt,
+            "forwarder_running": bool(fwd.get("running")),
+            "forwarder_port_open": bool(fwd.get("port_open_v4")),
+            "split_tls_open": probe_tcp_port("127.0.0.1", cfg.server.split_tls_port, timeout=0.4),
+            "service_healthy": probe_tcp_port("127.0.0.1", cfg.server.port, timeout=0.4),
         }
-        return isHostsRouted()
-            ? t("状态：已接管流量 (127.0.0.1:8765)", "Status: Traffic routed (127.0.0.1:8765)")
-            : t("状态：本地服务运行中（未接管流量）", "Status: Local proxy running (traffic not routed)")
+        print(json.dumps(out, ensure_ascii=False))
+        """
+        let (code, out) = runPythonScriptJSON(
+            appRoot: rootDir,
+            envPath: paths.envPath,
+            script: pyScript,
+            stdinPayload: ["config_path": paths.configPath]
+        )
+        guard code == 0,
+              let data = out.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        var snap = RuntimeStatusSnapshot()
+        snap.httpPort = (obj["http_port"] as? Int) ?? 8765
+        snap.splitTLSPort = (obj["split_tls_port"] as? Int) ?? 8443
+        snap.primaryHost = (obj["primary_host"] as? String) ?? "chatgpt.com"
+        snap.caCertPath = (obj["ca_cert_path"] as? String) ?? ""
+        snap.leafCertPath = (obj["leaf_cert_path"] as? String) ?? ""
+        snap.stateDir = (obj["state_dir"] as? String) ?? ""
+        snap.pidFile = (obj["pid_file"] as? String) ?? ""
+        snap.primaryModel = (obj["primary_model"] as? String) ?? ""
+        snap.voiceMode = (obj["voice_mode"] as? String) ?? "auto"
+        snap.voiceModel = (obj["voice_model"] as? String) ?? ""
+        snap.voiceConfigured = (obj["voice_configured"] as? Bool) ?? false
+        snap.caExists = (obj["ca_exists"] as? Bool) ?? false
+        snap.leafExists = (obj["leaf_exists"] as? Bool) ?? false
+        snap.caTrusted = (obj["ca_trusted"] as? Bool) ?? false
+        snap.hostsRouted = (obj["hosts_routed"] as? Bool) ?? false
+        snap.forwarderRunning = (obj["forwarder_running"] as? Bool) ?? false
+        snap.forwarderPortOpen = (obj["forwarder_port_open"] as? Bool) ?? false
+        snap.splitTLSOpen = (obj["split_tls_open"] as? Bool) ?? false
+        snap.serviceHealthy = (obj["service_healthy"] as? Bool) ?? false
+        return snap
+    }
+
+    private func refreshStatusAsync(completion: ((RuntimeStatusSnapshot) -> Void)? = nil) {
+        if isRefreshingStatus && completion == nil { return }
+        isRefreshingStatus = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let loaded = self.loadSnapshotFromPython()
+            let healthy: Bool
+            if let s = loaded {
+                healthy = s.serviceHealthy && self.checkHealthz(port: s.httpPort)
+            } else {
+                healthy = self.checkHealthz(port: self.snapshot.httpPort)
+            }
+            DispatchQueue.main.async {
+                self.isRefreshingStatus = false
+                if var s = loaded {
+                    s.serviceHealthy = healthy
+                    self.snapshot = s
+                } else {
+                    self.snapshot.serviceHealthy = healthy
+                    self.snapshot.hostsRouted = self.isHostsRouted()
+                }
+                self.isServiceRunning = healthy
+                self.applySnapshotToUI()
+                completion?(self.snapshot)
+            }
+        }
+    }
+
+    private func currentStatusTitle() -> String {
+        let readyAll = isServiceRunning && snapshot.splitTLSOpen && snapshot.forwarderPortOpen && snapshot.caTrusted && snapshot.hostsRouted
+        if readyAll {
+            return t("状态：运行中 · 全链路已就绪", "Status: Running · Full chain ready")
+        }
+        if isServiceRunning && snapshot.hostsRouted {
+            return t("状态：运行中 · 接管尚未完整", "Status: Running · Setup incomplete")
+        }
+        if isServiceRunning {
+            return t("状态：本地服务运行中（未接管流量）", "Status: Local service running (not routed)")
+        }
+        if snapshot.hostsRouted || snapshot.forwarderRunning {
+            return t("状态：已停止（存在接管残留，请点停止并回滚）", "Status: Stopped (routing active)")
+        }
+        return t("状态：已停止", "Status: Stopped")
+    }
+
+    private func applySnapshotToUI() {
+        statusLine?.title = currentStatusTitle()
+
+        let svcState = isServiceRunning
+            ? (snapshot.splitTLSOpen ? t("运行中", "On") : t("仅HTTP(8443未开)", "HTTP only"))
+            : t("已停止", "Off")
+        statusServiceLine?.title = "  · " + t("服务 :\(snapshot.httpPort) / Split-TLS :\(snapshot.splitTLSPort)：\(svcState)", "Service :\(snapshot.httpPort) / TLS :\(snapshot.splitTLSPort): \(svcState)")
+
+        let fwdState: String
+        if snapshot.forwarderPortOpen && snapshot.forwarderRunning {
+            fwdState = t("运行中 (127.0.0.1:443)", "Running (:443)")
+        } else if snapshot.forwarderPortOpen {
+            fwdState = t("端口已占用/外部转发", "Port 443 open")
+        } else {
+            fwdState = t("未启动", "Stopped")
+        }
+        statusForwarderLine?.title = "  · " + t("443 转发：\(fwdState)", "Port 443 forward: \(fwdState)")
+
+        let caState: String
+        if !snapshot.caExists {
+            caState = t("未生成", "Missing")
+        } else if snapshot.caTrusted {
+            caState = t("已信任", "Trusted")
+        } else {
+            caState = t("未信任", "Untrusted")
+        }
+        statusCALine?.title = "  · " + t("CA 信任：\(caState)", "CA trust: \(caState)")
+
+        let hState = snapshot.hostsRouted ? t("已启用 (\(snapshot.primaryHost))", "Active (\(snapshot.primaryHost))") : t("未启用", "Inactive")
+        statusHostsLine?.title = "  · " + t("Hosts 接管：\(hState)", "Hosts route: \(hState)")
+
+        let pModel = snapshot.primaryModel.isEmpty ? "-" : snapshot.primaryModel
+        let vText: String
+        if snapshot.voiceMode == "off" {
+            vText = t("已关闭", "off")
+        } else if snapshot.voiceConfigured {
+            vText = snapshot.voiceModel.isEmpty ? t("已配置", "configured") : snapshot.voiceModel
+        } else {
+            vText = t("未配置", "unset")
+        }
+        statusModelsLine?.title = "  · " + t("文本：\(pModel) · 语音：\(vText)", "Text: \(pModel) · Voice: \(vText)")
+
+        startMenuItem?.isEnabled = !isServiceRunning
+        stopMenuItem?.isEnabled = isServiceRunning || snapshot.hostsRouted || snapshot.forwarderRunning
     }
 
     private func setRunningUI(_ running: Bool, customTitle: String? = nil) {
         self.isServiceRunning = running
-        self.statusLine.title = customTitle ?? currentStatusTitle()
-        self.startMenuItem?.isEnabled = !running
-        self.stopMenuItem?.isEnabled = running || isHostsRouted()
+        self.snapshot.serviceHealthy = running
+        applySnapshotToUI()
+        if let title = customTitle {
+            self.statusLine?.title = title
+        }
     }
 
     private func shellSingleQuote(_ s: String) -> String {
@@ -885,101 +1204,337 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         return (code, (outStr + "\n" + errStr).trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    private func runCAInitAsUser() -> (Int32, String) {
+        guard let py = findPython3() else {
+            return (1, "python3 not found")
+        }
+        let paths = resolveUserConfigPaths(appRoot: rootDir)
+        var args = ["-m", "skydiving"]
+        if FileManager.default.fileExists(atPath: paths.configPath) {
+            args += ["--config", paths.configPath]
+        }
+        args.append("ca-init")
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: py)
+        task.arguments = args
+        task.currentDirectoryURL = URL(fileURLWithPath: rootDir)
+        var env = ProcessInfo.processInfo.environment
+        let existingPP = env["PYTHONPATH"] ?? ""
+        env["PYTHONPATH"] = existingPP.isEmpty ? "\(rootDir)/src" : "\(rootDir)/src:\(existingPP)"
+        env["SKYDIVING_ENV_FILE"] = paths.envPath
+        let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        let prevPath = env["PATH"] ?? ""
+        env["PATH"] = prevPath.isEmpty ? extraPath : "\(extraPath):\(prevPath)"
+        task.environment = env
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = pipe
+        do {
+            try task.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            return (task.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        } catch {
+            return (1, error.localizedDescription)
+        }
+    }
+
+    private func verifyTLSOverPort(port: Int, host: String, caPath: String) -> (Bool, String) {
+        let paths = resolveUserConfigPaths(appRoot: rootDir)
+        let pyScript = """
+        import json, sys
+        from pathlib import Path
+        from skydiving.doctor import _probe_tls_healthz
+        req = json.loads(sys.stdin.read())
+        res = _probe_tls_healthz("127.0.0.1", int(req["port"]), req["host"], Path(req["ca_path"]), timeout=2.5)
+        print(json.dumps(res, ensure_ascii=False))
+        """
+        let (code, out) = runPythonScriptJSON(
+            appRoot: rootDir,
+            envPath: paths.envPath,
+            script: pyScript,
+            stdinPayload: ["port": port, "host": host, "ca_path": caPath]
+        )
+        if code == 0,
+           let data = out.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let ok = (obj["ok"] as? Bool) ?? false
+            let err = (obj["error"] as? String) ?? ""
+            return (ok, err)
+        }
+        return (false, out.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private func openControlPanelURL(port: Int) {
+        if let u = URL(string: "http://127.0.0.1:\(port)/ui") {
+            NSWorkspace.shared.open(u)
+        }
+    }
+
+    @objc private func openControlPanel() {
+        let port = snapshot.httpPort
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            if self.checkHealthz(port: port) {
+                DispatchQueue.main.async {
+                    self.setRunningUI(true)
+                    self.openControlPanelURL(port: port)
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                self.startService(thenOpenUI: true)
+            }
+        }
+    }
+
+    private func ensureSettingsController() -> SettingsWindowController {
+        if let sc = settingsController {
+            sc.applyLanguage(lang)
+            return sc
+        }
+        let sc = SettingsWindowController(
+            appRoot: rootDir,
+            lang: lang,
+            onStatusChange: { [weak self] msg in
+                guard let self = self else { return }
+                self.statusLine?.title = self.t("状态：", "Status: ") + msg
+                self.refreshStatusAsync()
+            },
+            onOpenWebUI: { [weak self] in
+                self?.openControlPanel()
+            }
+        )
+        settingsController = sc
+        return sc
+    }
+
+    @objc private func openSettings() {
+        ensureSettingsController().show()
+    }
+
+    @objc private func generateAndTrustCA() {
+        statusLine?.title = t("状态：正在生成并信任本地 CA…", "Status: Generating & trusting CA…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let (initCode, initOut) = self.runCAInitAsUser()
+            guard initCode == 0 else {
+                logMessage("ca-init failed: \(initOut)")
+                DispatchQueue.main.async {
+                    self.applySnapshotToUI()
+                    self.showAlert(title: self.t("生成 CA 证书失败", "CA Generation Failed"), message: initOut)
+                }
+                return
+            }
+            logMessage("Local CA & Apple-compliant leaf cert ready (ca-init exit 0).")
+            guard let snap = self.loadSnapshotFromPython(), !snap.caCertPath.isEmpty else {
+                DispatchQueue.main.async {
+                    self.refreshStatusAsync()
+                    self.showAlert(title: self.t("读取证书路径失败", "Failed Reading Cert Paths"), message: initOut)
+                }
+                return
+            }
+
+            let targetVerify = snap.leafExists ? snap.leafCertPath : snap.caCertPath
+            var verifyArgs = ["verify-cert", "-c", targetVerify]
+            if snap.leafExists {
+                verifyArgs += ["-p", "ssl", "-s", snap.primaryHost]
+            }
+            let (preCode, _, _) = self.runShell("/usr/bin/security", verifyArgs)
+            if preCode == 0 {
+                logMessage("Local CA & leaf cert already trusted by macOS System keychain.")
+                DispatchQueue.main.async {
+                    self.refreshStatusAsync()
+                    self.showAlert(
+                        title: self.t("本地 CA 已就绪并受系统信任", "Local CA Ready & Trusted"),
+                        message: self.t(
+                            "CA 证书：\(snap.caCertPath)\n域名叶子证书（\(snap.primaryHost)）已通过 macOS 系统 SSL 信任校验。",
+                            "CA: \(snap.caCertPath)\nLeaf cert for \(snap.primaryHost) passed macOS SSL trust verification."
+                        )
+                    )
+                }
+                return
+            }
+
+            let trustCmd = "/usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \(self.shellSingleQuote(snap.caCertPath))"
+            logMessage("Importing local CA into System.keychain via admin authorization: \(snap.caCertPath)")
+            let (admCode, admOut) = self.runAdminShell(trustCmd)
+            let (postCode, postOut, postErr) = self.runShell("/usr/bin/security", verifyArgs)
+            let postDetail = (String(data: postOut, encoding: .utf8) ?? "") + (String(data: postErr, encoding: .utf8) ?? "")
+            logMessage("CA trust result: adminExit=\(admCode), verifyExit=\(postCode), detail=\(postDetail.trimmingCharacters(in: .whitespacesAndNewlines))")
+
+            DispatchQueue.main.async {
+                self.refreshStatusAsync()
+                if admCode == 0 && postCode == 0 {
+                    self.showAlert(
+                        title: self.t("本地 CA 已导入并受系统信任", "Local CA Trusted"),
+                        message: self.t(
+                            "已将 \(snap.caCertPath) 导入系统钥匙串（System.keychain），并且 \(snap.primaryHost) 叶子证书已通过 SSL 信任校验。",
+                            "Imported \(snap.caCertPath) into System.keychain. Leaf cert for \(snap.primaryHost) passed SSL verification."
+                        )
+                    )
+                } else {
+                    let msg = self.t(
+                        "授权退出码：\(admCode)\n校验退出码：\(postCode)\n\(admOut)\n\(postDetail)",
+                        "Admin exit: \(admCode)\nVerify exit: \(postCode)\n\(admOut)\n\(postDetail)"
+                    ).trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.showAlert(title: self.t("信任 CA 证书未完成", "CA Trust Incomplete"), message: msg)
+                }
+            }
+        }
+    }
+
     @objc private func enableRoutingAdmin() {
         guard let py = findPython3() else {
-            showAlert(title: t("未找到 python3", "python3 Not Found"), message: t("请先安装 Python 3.9+。", "Please install Python 3.9+."))
+            showAlert(title: t("未找到 python3", "python3 Not Found"), message: t("请先安装 Python 3.11+。", "Please install Python 3.11+."))
             return
         }
-        let paths = resolveUserConfigPaths(appRoot: rootDir)
-        let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(shellSingleQuote(paths.configPath)) " : ""
-        let pyPath = shellSingleQuote(rootDir + "/src")
-        let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
-        let pfAnchor = "com.apple/com.skydiving.local"
-        let pfRule = "rdr on lo0 inet proto tcp from 127.0.0.1 to 127.0.0.1 port 443 -> 127.0.0.1 port 8443\nrdr on lo0 inet6 proto tcp from ::1 to ::1 port 443 -> ::1 port 8443\n"
-        let cmd = "cd \(shellSingleQuote(dataDir)) && PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes apply --apply && printf %b \(shellSingleQuote(pfRule)) | /sbin/pfctl -a \(pfAnchor) -f - && (/sbin/pfctl -E >/dev/null 2>&1 || true) && (dscacheutil -flushcache || true) && (killall -HUP mDNSResponder || true)"
-        logMessage("Requesting admin privileges to enable routing.")
-        DispatchQueue.global(qos: .userInitiated).async {
-            let (code, output) = self.runAdminShell(cmd)
-            DispatchQueue.main.async {
-                self.setRunningUI(self.isServiceRunning)
-                if code == 0 {
-                    logMessage("Routing enabled via admin authorization.")
-                    self.showAlert(title: self.t("已接管流量", "Routing Enabled"), message: self.t("已写入 /etc/hosts 并刷新 DNS。停止时请点击「停止并回滚」。", "Updated /etc/hosts and flushed DNS. Use 'Stop & Rollback' to revert."))
-                } else {
-                    logMessage("Enable routing failed/cancelled (code=\(code)): \(output)")
-                    self.showAlert(title: self.t("接管流量未完成", "Routing Not Enabled"), message: output.isEmpty ? self.t("已取消或授权失败。", "Cancelled or authorization failed.") : output)
-                }
-            }
-        }
-    }
-
-    @objc private func generateLocalCA() {
-        guard let py = findPython3() else {
-            showAlert(title: t("未找到 python3", "python3 Not Found"), message: t("请先安装 Python 3.9+。", "Please install Python 3.9+."))
-            return
-        }
-        let paths = resolveUserConfigPaths(appRoot: rootDir)
-        var args = ["ca-init"]
-        if FileManager.default.fileExists(atPath: paths.configPath) {
-            args = ["--config", paths.configPath] + args
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: py)
-            task.arguments = ["-m", "skydiving"] + args
-            task.currentDirectoryURL = URL(fileURLWithPath: self.rootDir)
-            var env = ProcessInfo.processInfo.environment
-            let existingPP = env["PYTHONPATH"] ?? ""
-            env["PYTHONPATH"] = existingPP.isEmpty ? self.rootDir + "/src" : self.rootDir + "/src:" + existingPP
-            env["SKYDIVING_ENV_FILE"] = paths.envPath
-            task.environment = env
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = pipe
-            do {
-                try task.run()
-                task.waitUntilExit()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                let out = String(data: data, encoding: .utf8) ?? ""
+        statusLine?.title = t("状态：正在一键接管流量…", "Status: Enabling routing…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            // Step 1: Ensure CA + Apple-compliant leaf cert exist under normal user space BEFORE elevating.
+            let (initCode, initOut) = self.runCAInitAsUser()
+            guard initCode == 0 else {
+                logMessage("Enable routing aborted: ca-init failed: \(initOut)")
                 DispatchQueue.main.async {
-                    if task.terminationStatus == 0 {
-                        logMessage("Local CA ready (ca-init exit 0).")
-                        self.showAlert(title: self.t("本地 CA 证书已就绪", "Local CA Ready"), message: out)
-                    } else {
-                        logMessage("Local CA generation failed: \(out)")
-                        self.showAlert(title: self.t("生成 CA 证书失败", "CA Generation Failed"), message: out)
+                    self.applySnapshotToUI()
+                    self.showAlert(title: self.t("准备 CA 证书失败", "CA Preparation Failed"), message: initOut)
+                }
+                return
+            }
+            guard let snap = self.loadSnapshotFromPython(), !snap.caCertPath.isEmpty else {
+                DispatchQueue.main.async {
+                    self.applySnapshotToUI()
+                    self.showAlert(title: self.t("无法读取运行配置", "Config Load Failed"), message: initOut)
+                }
+                return
+            }
+
+            let paths = resolveUserConfigPaths(appRoot: self.rootDir)
+            let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(self.shellSingleQuote(paths.configPath)) " : ""
+            let pyPath = self.shellSingleQuote(self.rootDir + "/src")
+            let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
+            let fwdLog = self.forwarderLogURL().path
+            let caQuoted = self.shellSingleQuote(snap.caCertPath)
+            let leafQuoted = self.shellSingleQuote(snap.leafCertPath)
+            let hostQuoted = self.shellSingleQuote(snap.primaryHost)
+            let pidQuoted = self.shellSingleQuote(snap.pidFile)
+            let fwdLogQuoted = self.shellSingleQuote(fwdLog)
+
+            // Step 2: Single admin prompt — trust CA in System.keychain (if needed), apply /etc/hosts,
+            // launch loopback TCP 443 -> splitTLSPort forwarder (100% reliable on macOS 13-27 Apple Silicon), flush DNS.
+            let trustCheck = snap.leafExists
+                ? "/usr/bin/security verify-cert -c \(leafQuoted) -p ssl -s \(hostQuoted) >/dev/null 2>&1"
+                : "/usr/bin/security verify-cert -c \(caQuoted) >/dev/null 2>&1"
+            let cmd = [
+                "cd \(self.shellSingleQuote(dataDir))",
+                "(\(trustCheck) || /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \(caQuoted))",
+                "PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)routes apply --apply",
+                "PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)forwarder start --listen-port 443 --target-port \(snap.splitTLSPort) --pid-file \(pidQuoted) --log-file \(fwdLogQuoted) --restart",
+                "(dscacheutil -flushcache || true)",
+                "(killall -HUP mDNSResponder || true)",
+            ].joined(separator: " && ")
+
+            logMessage("Requesting admin privileges: trust CA + hosts + loopback 443->\(snap.splitTLSPort) forwarder + flush DNS.")
+            let (code, output) = self.runAdminShell(cmd)
+            if code != 0 {
+                logMessage("Enable routing failed/cancelled (code=\(code)): \(output)")
+                DispatchQueue.main.async {
+                    self.refreshStatusAsync()
+                    self.showAlert(
+                        title: self.t("接管流量未完成", "Routing Not Enabled"),
+                        message: output.isEmpty ? self.t("已取消或授权失败。", "Cancelled or authorization failed.") : output
+                    )
+                }
+                return
+            }
+
+            // Step 3: Ensure local service is running so we can verify real TLS handshake over 127.0.0.1:443.
+            let finishVerify: () -> Void = {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let verifyTarget = snap.leafExists ? snap.leafCertPath : snap.caCertPath
+                    var vArgs = ["verify-cert", "-c", verifyTarget]
+                    if snap.leafExists { vArgs += ["-p", "ssl", "-s", snap.primaryHost] }
+                    let (trustCode, _, _) = self.runShell("/usr/bin/security", vArgs)
+                    let (tls443Ok, tls443Err) = self.verifyTLSOverPort(port: 443, host: snap.primaryHost, caPath: snap.caCertPath)
+                    let (tlsSplitOk, tlsSplitErr) = self.verifyTLSOverPort(port: snap.splitTLSPort, host: snap.primaryHost, caPath: snap.caCertPath)
+
+                    let summaryZh = [
+                        (trustCode == 0 ? "✅" : "❌") + " 本地 CA 系统信任（System.keychain）",
+                        "✅ Hosts 已接管（\(snap.primaryHost) -> 127.0.0.1 / ::1）",
+                        (tlsSplitOk ? "✅" : "❌") + " Split-TLS (:\(snap.splitTLSPort)) \(tlsSplitOk ? "TLS 握手正常" : tlsSplitErr)",
+                        (tls443Ok ? "✅" : "❌") + " 443 回环转发 (127.0.0.1:443 -> :\(snap.splitTLSPort)) \(tls443Ok ? "TLS 握手实测通过" : tls443Err)",
+                        "",
+                        (trustCode == 0 && tls443Ok && tlsSplitOk)
+                            ? "现在可以打开 ChatGPT / Skydive 测试连接。停止时请点击「停止并回滚」。"
+                            : "仍有环节未通过，请打开控制面板「状态与运维 -> 一键实测全链路」或查看服务日志。",
+                    ].joined(separator: "\n")
+
+                    let summaryEn = [
+                        (trustCode == 0 ? "✅" : "❌") + " Local CA trusted (System.keychain)",
+                        "✅ Hosts routed (\(snap.primaryHost) -> 127.0.0.1 / ::1)",
+                        (tlsSplitOk ? "✅" : "❌") + " Split-TLS (:\(snap.splitTLSPort)) \(tlsSplitOk ? "TLS OK" : tlsSplitErr)",
+                        (tls443Ok ? "✅" : "❌") + " Port 443 forward (127.0.0.1:443 -> :\(snap.splitTLSPort)) \(tls443Ok ? "TLS OK" : tls443Err)",
+                        "",
+                        (trustCode == 0 && tls443Ok && tlsSplitOk)
+                            ? "Ready to test ChatGPT / Skydive. Use 'Stop & Rollback' to revert."
+                            : "Some checks failed. Open Control Panel -> Status & Ops -> E2E Check or inspect service.log.",
+                    ].joined(separator: "\n")
+
+                    logMessage("Routing verification: trust=\(trustCode) splitTLS=\(tlsSplitOk) tls443=\(tls443Ok)")
+                    DispatchQueue.main.async {
+                        self.refreshStatusAsync()
+                        self.showAlert(
+                            title: (trustCode == 0 && tls443Ok && tlsSplitOk)
+                                ? self.t("接管流量已就绪", "Routing Enabled & Verified")
+                                : self.t("接管已完成（部分检查待处理）", "Routing Enabled (Check Needed)"),
+                            message: self.t(summaryZh, summaryEn)
+                        )
                     }
                 }
-            } catch {
+            }
+
+            if self.checkHealthz(port: snap.httpPort) {
+                finishVerify()
+            } else {
                 DispatchQueue.main.async {
-                    self.showAlert(title: self.t("生成 CA 证书失败", "CA Generation Failed"), message: error.localizedDescription)
+                    self.startService(thenOpenUI: false, onHealthy: finishVerify)
                 }
             }
         }
     }
 
-    @objc private func startService() {
+    @objc private func startServiceClicked() {
+        startService(thenOpenUI: false)
+    }
+
+    private func startService(thenOpenUI: Bool, onHealthy: (() -> Void)? = nil) {
+        let port = snapshot.httpPort
         if let proc = serverProcess, proc.isRunning {
-            DispatchQueue.global(qos: .userInitiated).async {
-                let ok = self.checkHealthz()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else { return }
+                let ok = self.checkHealthz(port: port)
                 DispatchQueue.main.async {
-                    if ok { self.setRunningUI(true) }
+                    if ok {
+                        self.setRunningUI(true)
+                        if thenOpenUI { self.openControlPanelURL(port: port) }
+                        onHealthy?()
+                    }
                 }
             }
             return
         }
         guard let py = findPython3() else {
             setRunningUI(false, customTitle: t("状态：启动失败（未找到 python3）", "Status: Start failed (no python3)"))
-            showAlert(title: t("未找到 python3", "python3 Not Found"), message: t("请先安装 Python 3.9+。", "Please install Python 3.9+."))
+            showAlert(title: t("未找到 python3", "python3 Not Found"), message: t("请先安装 Python 3.11+。", "Please install Python 3.11+."))
             return
         }
 
         let paths = resolveUserConfigPaths(appRoot: rootDir)
-        statusLine.title = t("状态：正在启动…", "Status: Starting…")
+        statusLine?.title = t("状态：正在启动…", "Status: Starting…")
         startMenuItem?.isEnabled = false
         stopMenuItem?.isEnabled = true
 
-        // Prepare fresh service.log header so any error tail is unambiguous
         let svcLog = serviceLogURL()
         let header = "[\(ISO8601DateFormatter().string(from: Date()))] Starting skydiving serve\n"
         try? header.write(to: svcLog, atomically: true, encoding: .utf8)
@@ -1001,13 +1556,24 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         env["PYTHONUNBUFFERED"] = "1"
         env["SKYDIVING_ENV_FILE"] = paths.envPath
         let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env["PATH"] = extraPath + ((env["PATH"] ?? "").isEmpty ? "" : ":\(env["PATH"]!)")
+        let prevPath = env["PATH"] ?? ""
+        env["PATH"] = prevPath.isEmpty ? extraPath : "\(extraPath):\(prevPath)"
         task.environment = env
 
-        if let fh = try? FileHandle(forWritingTo: svcLog) {
+        let logHandle = try? FileHandle(forWritingTo: svcLog)
+        if let fh = logHandle {
             fh.seekToEndOfFile()
             task.standardOutput = fh
             task.standardError = fh
+            self.serverLogHandle = fh
+        }
+        task.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                try? logHandle?.close()
+                if let strongSelf = self, strongSelf.serverLogHandle === logHandle {
+                    strongSelf.serverLogHandle = nil
+                }
+            }
         }
 
         do {
@@ -1015,18 +1581,25 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
             self.serverProcess = task
             logMessage("Started service pid=\(task.processIdentifier) py=\(py) args=\(args.joined(separator: " "))")
         } catch {
+            try? serverLogHandle?.close()
+            serverLogHandle = nil
             setRunningUI(false, customTitle: t("状态：启动失败", "Status: Start failed"))
             showAlert(title: t("启动失败", "Start Failed"), message: error.localizedDescription)
             return
         }
 
-        // Poll /healthz every 250ms for up to 8s (never hang forever!)
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let targetPort = self.loadSnapshotFromPython()?.httpPort ?? port
             for _ in 0..<32 {
-                if self.checkHealthz() {
+                if self.checkHealthz(port: targetPort) {
                     DispatchQueue.main.async {
+                        self.snapshot.httpPort = targetPort
                         self.setRunningUI(true)
-                        logMessage("Service healthy on http://127.0.0.1:8765/healthz")
+                        logMessage("Service healthy on http://127.0.0.1:\(targetPort)/healthz")
+                        self.refreshStatusAsync()
+                        if thenOpenUI { self.openControlPanelURL(port: targetPort) }
+                        onHealthy?()
                     }
                     return
                 }
@@ -1056,46 +1629,73 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func stopService() {
-        statusLine.title = t("状态：正在停止…", "Status: Stopping…")
+        statusLine?.title = t("状态：正在停止并回滚…", "Status: Stopping & rolling back…")
         if let proc = serverProcess, proc.isRunning {
+            let pid = proc.processIdentifier
             proc.terminate()
-            let deadline = Date().addingTimeInterval(2.0)
+            let deadline = Date().addingTimeInterval(2.5)
             while proc.isRunning && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.1)
             }
-        }
-        serverProcess = nil
-        // Rollback hosts only if our managed marker is present (request admin auth)
-        if isHostsRouted(), let py = findPython3() {
-            let paths = resolveUserConfigPaths(appRoot: rootDir)
-            let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(shellSingleQuote(paths.configPath)) " : ""
-            let pyPath = shellSingleQuote(rootDir + "/src")
-            let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
-            let pfAnchor = "com.apple/com.skydiving.local"
-            let cmd = "cd \(shellSingleQuote(dataDir)) && (/sbin/pfctl -a \(pfAnchor) -F nat >/dev/null 2>&1 || true) && PYTHONPATH=\(pyPath) \(shellSingleQuote(py)) -m skydiving \(cfgFlag)routes rollback --apply && (dscacheutil -flushcache || true) && (killall -HUP mDNSResponder || true)"
-            let (code, output) = runAdminShell(cmd)
-            if code != 0 {
-                logMessage("Admin rollback failed/cancelled (code=\(code)): \(output)")
-                showAlert(title: t("回滚 Hosts 失败", "Hosts Rollback Failed"), message: output)
+            if proc.isRunning {
+                _ = runShell("/bin/kill", ["-9", "\(pid)"])
             }
         }
-        setRunningUI(false)
-        logMessage("Service stopped.")
+        serverProcess = nil
+        try? serverLogHandle?.close()
+        serverLogHandle = nil
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let snap = self.loadSnapshotFromPython() ?? self.snapshot
+            let needAdmin = self.isHostsRouted()
+                || snap.forwarderRunning
+                || (!snap.pidFile.isEmpty && FileManager.default.fileExists(atPath: snap.pidFile))
+                || FileManager.default.fileExists(atPath: "/etc/pf.anchors/com.skydiving.local")
+
+            if needAdmin, let py = findPython3() {
+                let paths = resolveUserConfigPaths(appRoot: self.rootDir)
+                let cfgFlag = FileManager.default.fileExists(atPath: paths.configPath) ? "--config \(self.shellSingleQuote(paths.configPath)) " : ""
+                let pyPath = self.shellSingleQuote(self.rootDir + "/src")
+                let dataDir = URL(fileURLWithPath: paths.envPath).deletingLastPathComponent().path
+                let pidArg = snap.pidFile.isEmpty ? "" : " --pid-file \(self.shellSingleQuote(snap.pidFile))"
+                let cmd = [
+                    "cd \(self.shellSingleQuote(dataDir))",
+                    "(PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)forwarder stop\(pidArg) >/dev/null 2>&1 || true)",
+                    "(/sbin/pfctl -a com.apple/com.skydiving.local -F nat >/dev/null 2>&1 || true)",
+                    "(/sbin/pfctl -a com.skydiving.local -F all >/dev/null 2>&1 || true)",
+                    "PYTHONPATH=\(pyPath) \(self.shellSingleQuote(py)) -m skydiving \(cfgFlag)routes rollback --apply",
+                    "(dscacheutil -flushcache || true)",
+                    "(killall -HUP mDNSResponder || true)",
+                ].joined(separator: " && ")
+
+                let (code, output) = self.runAdminShell(cmd)
+                if code != 0 {
+                    logMessage("Admin rollback failed/cancelled (code=\(code)): \(output)")
+                    DispatchQueue.main.async {
+                        self.showAlert(title: self.t("回滚未完成", "Rollback Failed"), message: output)
+                    }
+                } else {
+                    logMessage("Forwarder stopped, legacy pf cleared, hosts rolled back, DNS flushed.")
+                }
+            }
+            DispatchQueue.main.async {
+                self.setRunningUI(false)
+                self.refreshStatusAsync()
+                logMessage("Service stopped.")
+            }
+        }
     }
 
     @objc private func runDoctor() {
-        openSettings()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            let paths = resolveUserConfigPaths(appRoot: self.rootDir)
-            self.runPython(["--config", paths.configPath, "doctor"])
-        }
+        ensureSettingsController().runDoctorAndShow()
     }
 
     private func currentVersion() -> String {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.3.0"
+        return "0.3.1"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {
@@ -1143,13 +1743,14 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
 
     @objc private func checkUpdates() {
         let cur = currentVersion()
-        statusLine.title = t("状态：正在检查更新…", "Status: Checking updates…")
+        statusLine?.title = t("状态：正在检查更新…", "Status: Checking updates…")
         logMessage("Checking for updates (current=v\(cur))")
 
         let pc = ensureProgressController()
         pc.showIndeterminate(t("正在检查更新…", "Checking for updates…"))
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
             let url = "https://api.github.com/repos/wangdada8208/Skydiving/releases/latest"
             let (code, out, err) = self.runShell("/usr/bin/curl", [
                 "-fsSL", "--max-time", "15",
@@ -1164,7 +1765,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
                       let obj = try? JSONSerialization.jsonObject(with: out) as? [String: Any],
                       let tag = obj["tag_name"] as? String else {
                     let errMsg = String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Unknown error"
-                    self.statusLine.title = self.t("状态：检查更新失败", "Status: Update check failed")
+                    self.statusLine?.title = self.t("状态：检查更新失败", "Status: Update check failed")
                     self.showAlert(
                         title: self.t("检查更新失败", "Update Check Failed"),
                         message: self.t("无法获取 GitHub Release 信息：\n\(errMsg)", "Could not fetch GitHub Release info:\n\(errMsg)")
@@ -1185,7 +1786,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
                 }
 
                 if !self.isNewer(tag, than: cur) {
-                    self.statusLine.title = self.t("状态：已是最新 (v\(cur))", "Status: Up to date (v\(cur))")
+                    self.statusLine?.title = self.t("状态：已是最新 (v\(cur))", "Status: Up to date (v\(cur))")
                     self.showAlert(
                         title: self.t("已是最新版本", "You're Up to Date"),
                         message: self.t("当前版本 v\(cur) 已是最新（远端最新：\(tag)）。", "Current version v\(cur) is the latest (GitHub latest: \(tag)).")
@@ -1193,7 +1794,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
                     return
                 }
 
-                self.statusLine.title = self.t("状态：发现新版本 \(tag)", "Status: Update available (\(tag))")
+                self.statusLine?.title = self.t("状态：发现新版本 \(tag)", "Status: Update available (\(tag))")
                 NSApp.activate(ignoringOtherApps: true)
                 let alert = NSAlert()
                 alert.messageText = self.t("发现新版本 \(tag)", "Update Available: \(tag)")
@@ -1232,7 +1833,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
 
         let pc = ensureProgressController()
         pc.showDeterminate(t("正在下载 \(tag)（0%）…", "Downloading \(tag) (0%)…"), percent: 0)
-        statusLine.title = t("状态：正在下载 \(tag)…", "Status: Downloading \(tag)…")
+        statusLine?.title = t("状态：正在下载 \(tag)…", "Status: Downloading \(tag)…")
         logMessage("Downloading update \(tag) from \(zipURL)")
 
         let dl = AppUpdateDownloader(
@@ -1273,7 +1874,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
                 guard let self = self else { return }
                 DispatchQueue.main.async {
                     pc.hide()
-                    self.statusLine.title = self.t("状态：更新失败", "Status: Update failed")
+                    self.statusLine?.title = self.t("状态：更新失败", "Status: Update failed")
                     self.showAlert(title: self.t("更新失败", "Update Failed"), message: msg)
                 }
             }
@@ -1298,8 +1899,20 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         settingsController?.applyLanguage("en")
     }
 
+    @objc private func openServiceLog() {
+        let svcLog = serviceLogURL()
+        if !FileManager.default.fileExists(atPath: svcLog.path) {
+            try? "".write(to: svcLog, atomically: true, encoding: .utf8)
+        }
+        NSWorkspace.shared.open(svcLog)
+    }
+
     @objc private func openLog() {
-        NSWorkspace.shared.open(logDirURL().appendingPathComponent("menubar.log"))
+        let logFile = logDirURL().appendingPathComponent("menubar.log")
+        if !FileManager.default.fileExists(atPath: logFile.path) {
+            try? "".write(to: logFile, atomically: true, encoding: .utf8)
+        }
+        NSWorkspace.shared.open(logFile)
     }
 
     @objc private func quitApp() { NSApp.terminate(nil) }

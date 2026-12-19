@@ -114,11 +114,15 @@ class TestControlPanelUI(unittest.TestCase):
         sdir = Path(__file__).resolve().parents[1] / "scripts"
         ps1 = (sdir / "Skydiving_Tray.ps1").read_text(encoding="utf-8")
         swift = (sdir / "skydiving_menubar.swift").read_text(encoding="utf-8")
-        # Browser control panel must be removed from native menu bar / tray
+        # Windows tray keeps native dialog and must not call undefined Invoke-SkydivingPy
         self.assertNotIn("http://127.0.0.1:8765/ui", ps1)
-        self.assertNotIn("http://127.0.0.1:8765/ui", swift)
+        self.assertNotIn("Invoke-SkydivingPy", ps1)
+        self.assertIn("Invoke-PyJson", ps1)
+        # macOS menu bar promotes the full Web Control Panel (/ui) while keeping safe native quick settings
+        self.assertIn("http://127.0.0.1:\\(port)/ui", swift)
+        self.assertIn("openControlPanel", swift)
         # Native Settings window + bilingual labels + language switcher
-        for label in ("Settings & API Key", "设置与密钥", "Stop & Rollback", "停止并回滚", "Check for Updates", "检查更新", "Language"):
+        for label in ("Settings", "设置", "Stop & Rollback", "停止并回滚", "Check for Updates", "检查更新", "Language"):
             self.assertIn(label, ps1)
             self.assertIn(label, swift)
         self.assertIn("NSWindow", swift)
@@ -126,6 +130,14 @@ class TestControlPanelUI(unittest.TestCase):
         self.assertIn("isReleasedWhenClosed = false", swift)
         self.assertIn("NSText.paste", swift)
         self.assertIn("NSApp.mainMenu", swift)
+        self.assertIn("NSMenuDelegate", swift)
+        self.assertIn("forwarder start", swift)
+        self.assertIn("forwarder stop", swift)
+        self.assertIn("add-trusted-cert", swift)
+        self.assertIn("verify-cert", swift)
+        self.assertIn("openServiceLog", swift)
+        self.assertIn("realtime_preset", swift)
+        self.assertIn("realtime_key_source", swift)
         self.assertIn("System.Windows.Forms.Form", ps1)
         self.assertIn("UseSystemPasswordChar", ps1)
         self.assertEqual(ps1.count("{"), ps1.count("}"))

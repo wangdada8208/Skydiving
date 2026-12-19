@@ -5,21 +5,34 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
+import traceback
 import webbrowser
+from pathlib import Path
 from typing import Sequence
 
-from pathlib import Path
-
+from .certs import (
+    ensure_host_leaf_cert,
+    inspect_ca_cert,
+    install_ca_system_trust,
+    verify_cert_system_trust,
+)
 from .config import ConfigError, load_config, load_effective_env
-from .doctor import run_doctor
-from .certs import ensure_host_leaf_cert
+from .doctor import run_doctor, run_skydive_e2e_check
+from .forwarder import (
+    default_forwarder_pid_file,
+    forwarder_status,
+    run_forwarder_foreground,
+    start_forwarder_daemon,
+    stop_forwarder,
+)
 from .lifecycle import ensure_config_file, ensure_local_ca, run_down, run_up
-from .split_proxy import Socks5ProxyServer, SplitTLSServer
 from .platform_ops import build_ca_trust_commands, default_ca_cert_path, default_hosts_file, normalize_platform
 from .router import DualModelRouter
 from .routes import TransactionalRouteManager
 from .server import create_server
+from .split_proxy import Socks5ProxyServer, SplitTLSServer
 from .trace import TrajectoryRecorder
 from .updater import apply_update, check_update
 
@@ -41,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
     doc = sub.add_parser("doctor")
     doc.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
 
+    e2e = sub.add_parser("e2e-check", help="Run live full-chain Skydive diagnostics")
+    e2e.add_argument("--host", default=None)
+    e2e.add_argument("--port", type=int, default=443)
+    e2e.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
+
     cfg = sub.add_parser("config").add_subparsers(dest="config_cmd", required=True)
     cfg.add_parser("validate")
     cfg.add_parser("show")
@@ -49,9 +67,35 @@ def build_parser() -> argparse.ArgumentParser:
     ca.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
     ca.add_argument("--scope", choices=["user", "machine"], default="user")
 
-    ca_init = sub.add_parser("ca-init", help="Generate local Root CA cert in user space (no elevation required)")
+    ca_init = sub.add_parser("ca-init", help="Generate local Root CA and Apple-compliant leaf cert in user space")
     ca_init.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
-    ca_init.add_argument("--scope", choices=["user", "machine"], default="user")
+    ca_init.add_argument("--scope", choices=["user", "machine"], default="machine")
+    ca_init.add_argument("--trust", action="store_true", help="Also import local CA into OS trust store")
+
+    ca_trust = sub.add_parser("ca-trust", help="Verify or install local Root CA in OS trust store")
+    ca_trust.add_argument("--platform", choices=["darwin", "win32", "linux"], default=None)
+    ca_trust.add_argument("--scope", choices=["user", "machine"], default="machine")
+    ca_trust.add_argument("--ca-path", default=None, help="Explicit absolute path to CA PEM (recommended when elevated)")
+    ca_trust.add_argument("--leaf-path", default=None, help="Optional leaf PEM path for SSL verification")
+    ca_trust.add_argument("--host", default=None)
+    ca_trust.add_argument("--apply", action="store_true", help="Actually import CA into trust store")
+
+    fw = sub.add_parser("forwarder", help="Manage loopback TCP 443 -> split_tls_port transparent forwarder")
+    fw_sub = fw.add_subparsers(dest="fw_cmd", required=True)
+    for act in ("start", "stop", "status", "run"):
+        fsp = fw_sub.add_parser(act)
+        fsp.add_argument("--listen-port", type=int, default=443)
+        fsp.add_argument("--target-port", type=int, default=None)
+        fsp.add_argument("--pid-file", default=None)
+        if act in ("start", "run"):
+            fsp.add_argument("--log-file", default=None)
+            fsp.add_argument("--listen-v4", default="127.0.0.1")
+            fsp.add_argument("--listen-v6", default="::1")
+            fsp.add_argument("--no-ipv6", action="store_true")
+        if act == "start":
+            fsp.add_argument("--restart", action="store_true")
+        if act == "run":
+            fsp.add_argument("--ready-file", default=None)
 
     rt = sub.add_parser("route-task")
     rt.add_argument("task_kind")
@@ -111,23 +155,99 @@ def main(argv: Sequence[str] | None = None) -> int:
         _out(run_down(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope))
     elif cmd == "doctor":
         _out(run_doctor(cfg, platform_name=args.platform, config_path=cfg_path))
+    elif cmd == "e2e-check":
+        res = run_skydive_e2e_check(cfg, target_host=args.host, forward_port=args.port, platform_name=args.platform, config_path=cfg_path)
+        _out(res)
+        return 0 if res.get("overall") != "fail" else 1
     elif cmd == "config":
         _out({"valid": True, "warnings": cfg.validate()} if args.config_cmd == "validate" else cfg.to_public_dict())
     elif cmd == "ca-commands":
         plat = normalize_platform(args.platform)
         ca_p = default_ca_cert_path("win32") if plat == "win32" and cfg.routing.ca_cert_path.startswith("~") else cfg.routing.ca_cert_path
-        _out(build_ca_trust_commands(ca_p, platform_name=plat, scope=args.scope))
+        _out(build_ca_trust_commands(str(Path(ca_p).expanduser()), platform_name=plat, scope=args.scope))
     elif cmd == "ca-init":
         plat = normalize_platform(args.platform)
         ca_p = default_ca_cert_path("win32") if plat == "win32" and cfg.routing.ca_cert_path.startswith("~") else cfg.routing.ca_cert_path
         ca_path_obj = Path(ca_p).expanduser()
         res = ensure_local_ca(ca_path_obj, apply=True)
+        primary_host = cfg.server.target_hosts[0] if cfg.server.target_hosts else "chatgpt.com"
         if res.get("status") in ("exists", "generated"):
-            primary_host = cfg.server.target_hosts[0] if cfg.server.target_hosts else "chatgpt.com"
+            res["ca_info"] = inspect_ca_cert(ca_path_obj)
             res["leaf_cert"] = ensure_host_leaf_cert(primary_host, ca_path_obj, apply=True)
-        res["trust_commands"] = build_ca_trust_commands(ca_p, platform_name=plat, scope=args.scope)
+            leaf_path_obj = Path(res["leaf_cert"]["cert_path"]) if res["leaf_cert"].get("cert_path") else None
+            if args.trust:
+                res["trust_install"] = install_ca_system_trust(
+                    ca_path_obj,
+                    scope=args.scope,
+                    platform_name=plat,
+                    verify_leaf_path=leaf_path_obj,
+                    verify_host=primary_host,
+                )
+            res["trust_status"] = verify_cert_system_trust(
+                leaf_path_obj if (leaf_path_obj and leaf_path_obj.is_file()) else ca_path_obj,
+                host=primary_host if (leaf_path_obj and leaf_path_obj.is_file()) else None,
+                platform_name=plat,
+            )
+        res["trust_commands"] = build_ca_trust_commands(str(ca_path_obj), platform_name=plat, scope=args.scope)
         _out(res)
         return 0 if res.get("status") in ("exists", "generated") else 1
+    elif cmd == "ca-trust":
+        plat = normalize_platform(args.platform)
+        ca_str = args.ca_path or (default_ca_cert_path("win32") if plat == "win32" and cfg.routing.ca_cert_path.startswith("~") else cfg.routing.ca_cert_path)
+        ca_obj = Path(ca_str).expanduser()
+        primary_host = args.host or (cfg.server.target_hosts[0] if cfg.server.target_hosts else "chatgpt.com")
+        leaf_obj = Path(args.leaf_path).expanduser() if args.leaf_path else (ca_obj.parent / f"{primary_host.strip().lower()}.pem")
+        if args.apply:
+            res = install_ca_system_trust(
+                ca_obj,
+                scope=args.scope,
+                platform_name=plat,
+                verify_leaf_path=leaf_obj if leaf_obj.is_file() else None,
+                verify_host=primary_host,
+            )
+            _out(res)
+            return 0 if res.get("trusted") is True else 1
+        target_cert = leaf_obj if leaf_obj.is_file() else ca_obj
+        ver = verify_cert_system_trust(
+            target_cert,
+            host=primary_host if target_cert == leaf_obj else None,
+            platform_name=plat,
+        )
+        _out(ver)
+        return 0 if ver.get("trusted") is True else 1
+    elif cmd == "forwarder":
+        pid_file = Path(args.pid_file).expanduser() if args.pid_file else default_forwarder_pid_file(cfg.routing.state_dir)
+        target_port = cfg.server.split_tls_port if args.target_port is None else args.target_port
+        fc = args.fw_cmd
+        if fc == "status":
+            _out(forwarder_status(pid_file=pid_file, listen_port=args.listen_port, target_port=target_port))
+            return 0
+        if fc == "stop":
+            res = stop_forwarder(pid_file=pid_file)
+            _out(res)
+            return 0 if res.get("status") in ("stopped", "no_pid_file", "stale_pid_cleaned") else 1
+        if fc == "start":
+            res = start_forwarder_daemon(
+                listen_port=args.listen_port,
+                target_port=target_port,
+                pid_file=pid_file,
+                log_file=args.log_file,
+                restart=bool(args.restart),
+                listen_v4=args.listen_v4,
+                listen_v6=None if args.no_ipv6 else args.listen_v6,
+            )
+            _out(res)
+            return 0 if res.get("running") else 1
+        if fc == "run":
+            return run_forwarder_foreground(
+                listen_port=args.listen_port,
+                target_port=target_port,
+                pid_file=pid_file,
+                ready_file=args.ready_file,
+                log_file=args.log_file,
+                listen_v4=args.listen_v4,
+                listen_v6=None if args.no_ipv6 else args.listen_v6,
+            )
     elif cmd == "route-task":
         _out(DualModelRouter(cfg).route(
             args.task_kind, previous_error=args.previous_error, confidence=args.confidence,
@@ -176,6 +296,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         srv = create_server(cfg, config_path=resolved_cfg)
         split_srv: SplitTLSServer | None = None
         socks_srv: Socks5ProxyServer | None = None
+
+        def _log(msg: str) -> None:
+            print(msg, flush=True)
+
         try:
             split_srv = SplitTLSServer(
                 cfg,
@@ -183,6 +307,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 port=cfg.server.split_tls_port,
                 reload_fn=getattr(srv, "reload_config", None),
                 env_loader=getattr(srv, "effective_env", None),
+                log_fn=_log,
             )
             tls_port = split_srv.start()
             socks_srv = Socks5ProxyServer(
@@ -191,6 +316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 split_tls_host=cfg.server.host,
                 split_tls_port=tls_port,
                 target_hosts=cfg.server.target_hosts,
+                log_fn=_log,
             )
             socks_port = socks_srv.start()
             print(
@@ -206,12 +332,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             if split_srv is not None:
                 split_srv.stop()
                 split_srv = None
-            print(f"Skydiving listening on http://{cfg.server.host}:{cfg.server.port} (Split-TLS/SOCKS5 unavailable: {exc})", flush=True)
+            print(
+                f"Skydiving listening on http://{cfg.server.host}:{cfg.server.port} "
+                f"(Split-TLS/SOCKS5 unavailable: {exc})\n{traceback.format_exc(limit=3)}",
+                flush=True,
+            )
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
-            pass
+            print("Skydiving shutting down cleanly...", flush=True)
         finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
             if socks_srv is not None:
                 socks_srv.stop()
             if split_srv is not None:

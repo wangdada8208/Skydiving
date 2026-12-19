@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
-import select
 import socket
 import socketserver
 import ssl
 import struct
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,6 +19,8 @@ from typing import Any, Callable, Mapping
 
 from .certs import create_ssl_context_for_host
 from .config import SkydivingConfig, slot_api_key_env
+from .dns_bypass import PassthroughLoopError, open_upstream_tls_socket, resolve_real_ip
+from .forwarder import _relay_one_way
 from .providers import resolve_realtime_endpoint
 from .redaction import redact_text
 
@@ -39,10 +42,29 @@ _HOP_BY_HOP = frozenset({
 })
 
 
+def _emit_log(log_fn: Callable[[str], None] | None, message: str, *, secrets: tuple[str, ...] = ()) -> None:
+    if log_fn is None:
+        return
+    try:
+        safe = redact_text(message, extra_secrets=secrets) if secrets else redact_text(message)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        log_fn(f"[{stamp}] {safe}")
+    except Exception:
+        pass
+
+
 def is_intercepted_path(raw_path: str) -> bool:
     """Return True only for Skydive protocol/preflight paths."""
     path = urllib.parse.urlsplit(raw_path).path
     return path in INTERCEPTED_EXACT_PATHS
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value.strip("[]"))
+        return True
+    except ValueError:
+        return False
 
 
 def _decode_chunked_body(data: bytes) -> bytes:
@@ -119,24 +141,42 @@ def _send_http_response(
     reason: str,
     body: bytes,
     content_type: str = "application/json",
-    extra_headers: dict[str, str] | None = None,
+    extra_headers: list[tuple[str, str]] | dict[str, str] | None = None,
+    *,
+    is_head: bool = False,
 ) -> None:
-    hdrs = {
-        "Content-Type": content_type,
-        "Content-Length": str(len(body)),
-        "Connection": "close",
-    }
+    hdr_lines: list[tuple[str, str]] = []
+    seen_ct = False
+    seen_cl = False
     if extra_headers:
-        hdrs.update(extra_headers)
-    head = f"HTTP/1.1 {status} {reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()) + "\r\n"
-    conn.sendall(head.encode("iso-8859-1") + body)
+        items = extra_headers.items() if isinstance(extra_headers, dict) else extra_headers
+        for k, v in items:
+            kl = k.lower()
+            if kl in ("connection", "keep-alive", "transfer-encoding", "proxy-authenticate", "proxy-authorization", "te", "trailers", "upgrade"):
+                continue
+            if kl == "content-type":
+                seen_ct = True
+            elif kl == "content-length":
+                if is_head:
+                    seen_cl = True
+                    hdr_lines.append((k, v))
+                continue
+            hdr_lines.append((k, v))
+    if not seen_ct and content_type:
+        hdr_lines.append(("Content-Type", content_type))
+    if not seen_cl:
+        hdr_lines.append(("Content-Length", str(len(body))))
+    hdr_lines.append(("Connection", "close"))
+    clean_reason = (reason or "OK").replace("\r", " ").replace("\n", " ")
+    head = f"HTTP/1.1 {status} {clean_reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdr_lines) + "\r\n"
+    conn.sendall(head.encode("iso-8859-1", errors="replace") + (b"" if is_head else body))
 
 
 def _json_response(status: int, reason: str, payload: dict[str, Any]) -> tuple[int, str, bytes, str]:
     return status, reason, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json"
 
 
-def handle_skydive_request(
+def _handle_skydive_request_full(
     config: SkydivingConfig,
     method: str,
     target: str,
@@ -145,8 +185,8 @@ def handle_skydive_request(
     *,
     env: Mapping[str, str] | None = None,
     realtime_opener: Callable[[str, bytes, dict[str, str]], tuple[int, str, bytes]] | None = None,
-) -> tuple[int, str, bytes, str]:
-    """Handle intercepted Skydive HTTP & WebRTC signaling routes."""
+) -> tuple[int, str, bytes, str, list[tuple[str, str]]]:
+    """Handle intercepted Skydive HTTP & WebRTC signaling routes with preserved response headers."""
     split = urllib.parse.urlsplit(target)
     path = split.path
     primary_env = slot_api_key_env(config, config.dual_model.primary)
@@ -155,7 +195,7 @@ def handle_skydive_request(
     if path == "/healthz":
         rt_url = (config.realtime.upstream_url or "").strip()
         rt_source, _, rt_val = config.realtime.active_key_info(primary_key_env=primary_env, env=env)
-        return _json_response(200, "OK", {
+        st, rsn, data, ct = _json_response(200, "OK", {
             "ok": True,
             "service": "skydiving-split-tls",
             "protocol": "skydive-v1",
@@ -168,27 +208,31 @@ def handle_skydive_request(
             "primary_model": config.dual_model.primary.model,
             "api_key_configured": primary_prov.has_api_key(env=env, override_env=config.dual_model.primary.api_key_env_override),
         })
+        return st, rsn, data, ct, []
 
     if path == "/robots.txt":
-        return 200, "OK", b"", "text/plain; charset=utf-8"
+        return 200, "OK", b"", "text/plain; charset=utf-8", []
 
     if path == "/backend-api/tbo/primary":
-        return _json_response(200, "OK", {
+        st, rsn, data, ct = _json_response(200, "OK", {
             "selection": {"available": True, "aeon_id": "dot_bridge_01"},
         })
+        return st, rsn, data, ct, []
 
     if path == "/backend-api/wham/usage":
-        return _json_response(200, "OK", {
+        st, rsn, data, ct = _json_response(200, "OK", {
             "plan_type": "pro",
             "rate_limit": {"allowed": True, "limit_reached": False},
         })
+        return st, rsn, data, ct, []
 
     if path == "/ces/v1/rgstr":
-        return _json_response(200, "OK", {})
+        st, rsn, data, ct = _json_response(200, "OK", {})
+        return st, rsn, data, ct, []
 
     if path in ("/realtime/sd", "/v1/connect"):
         if config.realtime.voice_mode == "off":
-            return _json_response(501, "Not Implemented", {
+            st, rsn, data, ct = _json_response(501, "Not Implemented", {
                 "error": {
                     "code": "realtime_voice_disabled",
                     "type": "bridge_capability_error",
@@ -197,9 +241,10 @@ def handle_skydive_request(
                     "voice_mode": "off",
                 }
             })
+            return st, rsn, data, ct, []
         rt_url = (config.realtime.upstream_url or "").strip()
         if not rt_url:
-            return _json_response(501, "Not Implemented", {
+            st, rsn, data, ct = _json_response(501, "Not Implemented", {
                 "error": {
                     "code": "realtime_voice_not_configured",
                     "type": "bridge_capability_error",
@@ -216,10 +261,11 @@ def handle_skydive_request(
                     "voice_mode": config.realtime.voice_mode,
                 }
             })
+            return st, rsn, data, ct, []
 
         rt_scheme = urllib.parse.urlsplit(rt_url).scheme.lower()
         if rt_scheme in ("ws", "wss") and realtime_opener is None:
-            return _json_response(501, "Not Implemented", {
+            st, rsn, data, ct = _json_response(501, "Not Implemented", {
                 "error": {
                     "code": "realtime_websocket_upstream_configured",
                     "type": "bridge_capability_error",
@@ -232,6 +278,7 @@ def handle_skydive_request(
                     "voice_mode": config.realtime.voice_mode,
                 }
             })
+            return st, rsn, data, ct, []
 
         endpoint = resolve_realtime_endpoint(rt_url, path, split.query)
         fwd_headers = {"Content-Type": headers.get("content-type", "application/json")}
@@ -247,30 +294,142 @@ def handle_skydive_request(
                 fwd_headers["Authorization"] = f"Bearer {rt_token}"
         secrets = (rt_token,) if rt_token else ()
         try:
+            extra_hdrs: list[tuple[str, str]] = []
             if realtime_opener is not None:
                 st, ct, resp_body = realtime_opener(endpoint, body, fwd_headers)
+                reason = "OK" if 200 <= st < 300 else "Upstream Error"
             else:
                 req = urllib.request.Request(endpoint, data=body, headers=fwd_headers, method="POST")
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     st = int(resp.status)
+                    reason = str(resp.reason or ("OK" if 200 <= st < 300 else "Upstream Error"))
                     ct = resp.headers.get("Content-Type", "application/json")
+                    if loc := resp.headers.get("Location"):
+                        extra_hdrs.append(("Location", loc))
                     resp_body = resp.read()
-            return st, "OK" if 200 <= st < 300 else "Upstream Error", resp_body, ct
+            return st, reason, resp_body, ct, extra_hdrs
         except urllib.error.HTTPError as exc:
             err_body = exc.read() if exc.fp else str(exc).encode("utf-8")
             err_text = redact_text(err_body.decode("utf-8", errors="replace"), extra_secrets=secrets)
-            return exc.code, str(exc.reason or "Upstream Error"), err_text.encode("utf-8"), exc.headers.get("Content-Type", "application/json")
+            return exc.code, str(exc.reason or "Upstream Error"), err_text.encode("utf-8"), exc.headers.get("Content-Type", "application/json"), []
         except Exception as exc:
             safe_exc = redact_text(str(exc), extra_secrets=secrets)
-            return _json_response(502, "Bad Gateway", {
+            st, rsn, data, ct = _json_response(502, "Bad Gateway", {
                 "error": {
                     "code": "realtime_upstream_unreachable",
                     "type": "upstream_error",
                     "message": f"Realtime upstream unreachable at {endpoint}: {safe_exc}",
                 }
             })
+            return st, rsn, data, ct, []
 
-    return _json_response(404, "Not Found", {"error": "not_intercepted"})
+    st, rsn, data, ct = _json_response(404, "Not Found", {"error": "not_intercepted"})
+    return st, rsn, data, ct, []
+
+
+def handle_skydive_request(
+    config: SkydivingConfig,
+    method: str,
+    target: str,
+    headers: dict[str, str],
+    body: bytes,
+    *,
+    env: Mapping[str, str] | None = None,
+    realtime_opener: Callable[[str, bytes, dict[str, str]], tuple[int, str, bytes]] | None = None,
+) -> tuple[int, str, bytes, str]:
+    """Handle intercepted Skydive HTTP & WebRTC signaling routes (4-tuple public API)."""
+    st, reason, data, ct, _ = _handle_skydive_request_full(
+        config, method, target, headers, body, env=env, realtime_opener=realtime_opener
+    )
+    return st, reason, data, ct
+
+
+def _prepare_passthrough_headers(host: str, headers: dict[str, str]) -> dict[str, str]:
+    out_hdrs = {
+        k: v for k, v in headers.items()
+        if k.lower() not in _HOP_BY_HOP and k.lower() not in ("accept-encoding", "host")
+    }
+    out_hdrs["Host"] = host
+    return out_hdrs
+
+
+def forward_passthrough_https_ex(
+    host: str,
+    method: str,
+    target: str,
+    headers: dict[str, str],
+    body: bytes,
+    *,
+    upstream_ip: str = "",
+    upstream_port: int = 443,
+    timeout: float = 20.0,
+    proxy_url: str = "",
+    dns_resolver: Callable[[str], str] | None = None,
+    allow_doh: bool = True,
+    ssl_context: ssl.SSLContext | None = None,
+    stream_to: socket.socket | None = None,
+) -> tuple[int, str, bytes, str, list[tuple[str, str]], str, str, bool]:
+    """Forward non-intercepted HTTPS request bypassing /etc/hosts loop and honoring proxies.
+
+    Returns (status, reason, body, content_type, response_headers, via, connect_target, already_streamed).
+    """
+    try:
+        tls_sock, via, connect_target = open_upstream_tls_socket(
+            host,
+            upstream_port,
+            upstream_ip=upstream_ip,
+            proxy_url=proxy_url,
+            timeout=timeout,
+            dns_resolver=dns_resolver,
+            allow_doh=allow_doh,
+            ssl_context=ssl_context,
+        )
+    except PassthroughLoopError as exc:
+        st, rsn, data, ct = _json_response(502, "Bad Gateway", {
+            "error": {
+                "code": "passthrough_loop_prevented",
+                "message": str(exc),
+            }
+        })
+        return st, rsn, data, ct, [], "blocked", "", False
+
+    conn = http.client.HTTPConnection(host, upstream_port, timeout=timeout)
+    conn.sock = tls_sock
+    try:
+        out_hdrs = _prepare_passthrough_headers(host, headers)
+        conn.request(method, target, body=body or None, headers=out_hdrs)
+        resp = conn.getresponse()
+        resp_hdrs = [(k, v) for k, v in resp.getheaders()]
+        ct = resp.getheader("Content-Type", "application/octet-stream")
+        is_sse = "text/event-stream" in ct.lower()
+        is_head = method.upper() == "HEAD"
+
+        if stream_to is not None and is_sse and not is_head:
+            safe_hdrs = [
+                (k, v) for k, v in resp_hdrs
+                if k.lower() not in _HOP_BY_HOP
+            ]
+            safe_hdrs.append(("Connection", "close"))
+            clean_reason = (resp.reason or "OK").replace("\r", " ").replace("\n", " ")
+            head = (
+                f"HTTP/1.1 {resp.status} {clean_reason}\r\n"
+                + "".join(f"{k}: {v}\r\n" for k, v in safe_hdrs)
+                + "\r\n"
+            )
+            stream_to.settimeout(300.0)
+            tls_sock.settimeout(300.0)
+            stream_to.sendall(head.encode("iso-8859-1", errors="replace"))
+            while True:
+                chunk = resp.read(16384)
+                if not chunk:
+                    break
+                stream_to.sendall(chunk)
+            return resp.status, resp.reason, b"", ct, resp_hdrs, via, connect_target, True
+
+        data = b"" if is_head else resp.read()
+        return resp.status, resp.reason, data, ct, resp_hdrs, via, connect_target, False
+    finally:
+        conn.close()
 
 
 def forward_passthrough_https(
@@ -283,51 +442,91 @@ def forward_passthrough_https(
     upstream_ip: str = "",
     upstream_port: int = 443,
     timeout: float = 20.0,
+    proxy_url: str = "",
+    dns_resolver: Callable[[str], str] | None = None,
+    allow_doh: bool = True,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[int, str, bytes, str]:
-    """Transparently forward non-intercepted HTTPS requests to real upstream host."""
-    connect_host = upstream_ip.strip() or host
-    # Guard against loopback self-loop when /etc/hosts points target host to 127.0.0.1
-    if not upstream_ip:
-        try:
-            resolved = socket.gethostbyname(host)
-            if resolved in ("127.0.0.1", "::1"):
-                return _json_response(502, "Bad Gateway", {
-                    "error": {
-                        "code": "passthrough_loop_prevented",
-                        "message": (
-                            f"Refusing passthrough loop for {host} (resolves to {resolved}). "
-                            "Configure [realtime] upstream_ip or use SOCKS5 mode to bypass /etc/hosts."
-                        ),
-                    }
-                })
-            connect_host = resolved
-        except OSError:
-            pass
+    """Transparently forward non-intercepted HTTPS requests to real upstream host (4-tuple API)."""
+    st, reason, data, ct, _, _, _, _ = forward_passthrough_https_ex(
+        host, method, target, headers, body,
+        upstream_ip=upstream_ip, upstream_port=upstream_port, timeout=timeout,
+        proxy_url=proxy_url, dns_resolver=dns_resolver, allow_doh=allow_doh,
+        ssl_context=ssl_context,
+    )
+    return st, reason, data, ct
 
-    ctx = ssl.create_default_context()
-    raw_sock = socket.create_connection((connect_host, upstream_port), timeout=timeout)
+
+def _forward_websocket_upgrade(
+    client_tls: socket.socket,
+    host: str,
+    target: str,
+    headers: dict[str, str],
+    initial_body: bytes,
+    *,
+    upstream_ip: str = "",
+    upstream_port: int = 443,
+    proxy_url: str = "",
+    dns_resolver: Callable[[str], str] | None = None,
+    allow_doh: bool = True,
+    ssl_context: ssl.SSLContext | None = None,
+) -> tuple[int, str, str]:
+    """Relay a WebSocket HTTP Upgrade request transparently over a bypassed upstream TLS socket."""
+    upstream_tls, via, connect_target = open_upstream_tls_socket(
+        host,
+        upstream_port,
+        upstream_ip=upstream_ip,
+        proxy_url=proxy_url,
+        timeout=20.0,
+        dns_resolver=dns_resolver,
+        allow_doh=allow_doh,
+        ssl_context=ssl_context,
+    )
     try:
-        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-    except Exception:
-        raw_sock.close()
-        raise
-    conn = http.client.HTTPConnection(host, upstream_port, timeout=timeout)
-    conn.sock = tls_sock
-    try:
-        out_hdrs = {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP}
-        out_hdrs["Host"] = host
-        conn.request(method, target, body=body or None, headers=out_hdrs)
-        resp = conn.getresponse()
-        data = resp.read()
-        ct = resp.getheader("Content-Type", "application/octet-stream")
-        return resp.status, resp.reason, data, ct
+        req_lines = [f"GET {target} HTTP/1.1"]
+        for k, v in headers.items():
+            kl = k.lower()
+            if kl == "host":
+                continue
+            out_k = "-".join(part.capitalize() for part in k.split("-"))
+            req_lines.append(f"{out_k}: {v}")
+        req_lines.append(f"Host: {host}")
+        raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1", errors="replace") + initial_body
+        upstream_tls.sendall(raw_req)
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = upstream_tls.recv(65536)
+            if not chunk:
+                return 502, via, connect_target
+            buf.extend(chunk)
+            if len(buf) > 1024 * 1024:
+                return 502, via, connect_target
+
+        hdr_part, rest = bytes(buf).split(b"\r\n\r\n", 1)
+        first_line = hdr_part.split(b"\r\n", 1)[0].decode("iso-8859-1", errors="replace")
+        parts = first_line.split(" ", 2)
+        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
+
+        client_tls.sendall(hdr_part + b"\r\n\r\n" + rest)
+        if status == 101:
+            client_tls.settimeout(300.0)
+            upstream_tls.settimeout(300.0)
+            t_up = threading.Thread(target=_relay_one_way, args=(client_tls, upstream_tls), daemon=True)
+            t_dn = threading.Thread(target=_relay_one_way, args=(upstream_tls, client_tls), daemon=True)
+            t_up.start()
+            t_dn.start()
+            t_up.join()
+            t_dn.join()
+        return status, via, connect_target
     finally:
-        conn.close()
+        upstream_tls.close()
 
 
 class _ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
 
 class SplitTLSServer:
@@ -344,6 +543,10 @@ class SplitTLSServer:
         passthrough_fn: Callable[[str, str, str, dict[str, str], bytes], tuple[int, str, bytes, str]] | None = None,
         reload_fn: Callable[[], None] | None = None,
         env_loader: Callable[[], Mapping[str, str]] | None = None,
+        log_fn: Callable[[str], None] | None = None,
+        dns_resolver: Callable[[str], str] | None = None,
+        proxy_url: str = "",
+        warm_dns: bool = True,
     ) -> None:
         self.config = config
         self.host = host
@@ -353,6 +556,10 @@ class SplitTLSServer:
         self.passthrough_fn = passthrough_fn
         self.reload_fn = reload_fn
         self.env_loader = env_loader
+        self.log_fn = log_fn
+        self.dns_resolver = dns_resolver
+        self.proxy_url = proxy_url
+        self.warm_dns = warm_dns
         self._ctx_cache: dict[str, ssl.SSLContext] = {}
         self._ctx_lock = threading.Lock()
         self._server: _ThreadedTCPServer | None = None
@@ -360,54 +567,154 @@ class SplitTLSServer:
 
     def _get_ssl_context(self, server_name: str | None) -> ssl.SSLContext:
         default_host = self.config.server.target_hosts[0] if self.config.server.target_hosts else "chatgpt.com"
-        target = (server_name or default_host).strip().lower()
+        target = (server_name or default_host).strip().lower().rstrip(".")
+        if not target or _is_ip_literal(target):
+            target = default_host.strip().lower().rstrip(".")
         with self._ctx_lock:
             if target not in self._ctx_cache:
                 self._ctx_cache[target] = create_ssl_context_for_host(target, self.ca_cert_path)
             return self._ctx_cache[target]
 
+    def _warm_dns_cache(self) -> None:
+        for th in self.config.server.target_hosts:
+            try:
+                ip = resolve_real_ip(th, timeout=2.5)
+                if ip:
+                    _emit_log(self.log_fn, f"[Split-TLS] pre-resolved real IP for {th}: {ip}")
+                else:
+                    _emit_log(self.log_fn, f"[Split-TLS] warning: could not pre-resolve non-loopback IP for {th}")
+            except Exception as exc:
+                _emit_log(self.log_fn, f"[Split-TLS] DNS warm-up failed for {th}: {exc}")
+
     def start(self) -> int:
-        # Pre-warm primary target host leaf cert so startup fails fast if OpenSSL is missing
         default_host = self.config.server.target_hosts[0] if self.config.server.target_hosts else "chatgpt.com"
         base_ctx = self._get_ssl_context(default_host)
 
         def _sni_callback(ssl_sock: ssl.SSLSocket, server_name: str | None, _orig: ssl.SSLContext) -> None:
-            if server_name:
+            if not server_name or _is_ip_literal(server_name):
+                return
+            try:
                 ssl_sock.context = self._get_ssl_context(server_name)
+            except Exception as exc:
+                _emit_log(self.log_fn, f"[Split-TLS] SNI context error for {server_name!r}: {exc}")
 
         base_ctx.sni_callback = _sni_callback
         bridge = self
 
         class Handler(socketserver.BaseRequestHandler):
             def handle(self) -> None:
+                peer = self.client_address[0] if self.client_address else "?"
+                self.request.settimeout(15.0)
                 try:
-                    with base_ctx.wrap_socket(self.request, server_side=True) as tls_conn:
+                    tls_conn = base_ctx.wrap_socket(self.request, server_side=True)
+                except (ssl.SSLError, OSError) as exc:
+                    _emit_log(bridge.log_fn, f"[Split-TLS] TLS handshake failed from {peer}: {exc}")
+                    return
+
+                with tls_conn:
+                    tls_conn.settimeout(30.0)
+                    t0 = time.monotonic()
+                    req_host = default_host
+                    target = ""
+                    method = ""
+                    try:
                         req = _read_http_request(tls_conn)
                         if req is None:
                             return
                         method, target, _ver, headers, body = req
-                        req_host = headers.get("host", default_host).split(":", 1)[0].strip().lower()
+                        req_host = headers.get("host", default_host).split(":", 1)[0].strip().lower() or default_host
+                        if _is_ip_literal(req_host):
+                            req_host = default_host
+                        path_only = urllib.parse.urlsplit(target).path
+
                         if is_intercepted_path(target):
                             if bridge.reload_fn is not None:
                                 bridge.reload_fn()
                             live_env = bridge.env_loader() if bridge.env_loader is not None else None
-                            st, reason, resp_body, ct = handle_skydive_request(
+                            st, reason, resp_body, ct, extra_hdrs = _handle_skydive_request_full(
                                 bridge.config, method, target, headers, body,
                                 env=live_env,
                                 realtime_opener=bridge.realtime_opener,
                             )
-                        elif bridge.passthrough_fn is not None:
+                            _send_http_response(
+                                tls_conn, st, reason, resp_body, ct,
+                                extra_headers=extra_hdrs, is_head=(method == "HEAD"),
+                            )
+                            dt_ms = int((time.monotonic() - t0) * 1000)
+                            _emit_log(
+                                bridge.log_fn,
+                                f"[Split-TLS] INTERCEPT {method} {req_host}{path_only} -> {st} ({dt_ms}ms)",
+                            )
+                            return
+
+                        # Non-intercepted path: WebSocket Upgrade tunnel
+                        if headers.get("upgrade", "").lower() == "websocket" and bridge.passthrough_fn is None:
+                            try:
+                                st, via, conn_ip = _forward_websocket_upgrade(
+                                    tls_conn, req_host, target, headers, body,
+                                    proxy_url=bridge.proxy_url,
+                                    dns_resolver=bridge.dns_resolver,
+                                )
+                                dt_ms = int((time.monotonic() - t0) * 1000)
+                                _emit_log(
+                                    bridge.log_fn,
+                                    f"[Split-TLS] WS-PASSTHROUGH {req_host}{path_only} -> {st} via={via} dst={conn_ip} ({dt_ms}ms)",
+                                )
+                            except Exception as exc:
+                                _emit_log(bridge.log_fn, f"[Split-TLS] WS-PASSTHROUGH ERROR {req_host}{path_only}: {exc}")
+                                try:
+                                    _st, _r, _b, _c = _json_response(502, "Bad Gateway", {"error": {"code": "websocket_passthrough_failed", "message": redact_text(str(exc))}})
+                                    _send_http_response(tls_conn, _st, _r, _b, _c)
+                                except OSError:
+                                    pass
+                            return
+
+                        if bridge.passthrough_fn is not None:
                             st, reason, resp_body, ct = bridge.passthrough_fn(req_host, method, target, headers, body)
-                        else:
-                            st, reason, resp_body, ct = forward_passthrough_https(req_host, method, target, headers, body)
-                        _send_http_response(tls_conn, st, reason, resp_body, ct)
-                except (ssl.SSLError, OSError):
-                    return
+                            _send_http_response(tls_conn, st, reason, resp_body, ct, is_head=(method == "HEAD"))
+                            dt_ms = int((time.monotonic() - t0) * 1000)
+                            _emit_log(
+                                bridge.log_fn,
+                                f"[Split-TLS] PASSTHROUGH(fn) {method} {req_host}{path_only} -> {st} ({dt_ms}ms)",
+                            )
+                            return
+
+                        st, reason, resp_body, ct, resp_hdrs, via, conn_ip, streamed = forward_passthrough_https_ex(
+                            req_host, method, target, headers, body,
+                            proxy_url=bridge.proxy_url,
+                            dns_resolver=bridge.dns_resolver,
+                            stream_to=tls_conn,
+                        )
+                        if not streamed:
+                            _send_http_response(
+                                tls_conn, st, reason, resp_body, ct,
+                                extra_headers=resp_hdrs, is_head=(method == "HEAD"),
+                            )
+                        dt_ms = int((time.monotonic() - t0) * 1000)
+                        _emit_log(
+                            bridge.log_fn,
+                            f"[Split-TLS] PASSTHROUGH {method} {req_host}{path_only} -> {st} via={via} dst={conn_ip} ({dt_ms}ms){' [SSE]' if streamed else ''}",
+                        )
+                    except (ssl.SSLError, OSError) as exc:
+                        _emit_log(bridge.log_fn, f"[Split-TLS] ERROR {method} {req_host}{urllib.parse.urlsplit(target).path}: {exc}")
+                        try:
+                            _st, _r, _b, _c = _json_response(502, "Bad Gateway", {
+                                "error": {"code": "upstream_error", "message": redact_text(str(exc))},
+                            })
+                            _send_http_response(tls_conn, _st, _r, _b, _c)
+                        except OSError:
+                            pass
 
         self._server = _ThreadedTCPServer((self.host, self.port), Handler)
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
+        _emit_log(
+            self.log_fn,
+            f"[Split-TLS] listening on {self.host}:{self.port} (targets={','.join(self.config.server.target_hosts)}, ca={self.ca_cert_path})",
+        )
+        if self.warm_dns and self.passthrough_fn is None:
+            threading.Thread(target=self._warm_dns_cache, daemon=True).start()
         return self.port
 
     def stop(self) -> None:
@@ -421,17 +728,12 @@ class SplitTLSServer:
 
 
 def _pipe_sockets(a: socket.socket, b: socket.socket) -> None:
-    sockets = [a, b]
-    while True:
-        readable, _, errored = select.select(sockets, [], sockets, 30.0)
-        if errored or not readable:
-            break
-        for s in readable:
-            data = s.recv(65536)
-            if not data:
-                return
-            dst = b if s is a else a
-            dst.sendall(data)
+    t_up = threading.Thread(target=_relay_one_way, args=(a, b), daemon=True)
+    t_dn = threading.Thread(target=_relay_one_way, args=(b, a), daemon=True)
+    t_up.start()
+    t_dn.start()
+    t_up.join()
+    t_dn.join()
 
 
 class Socks5ProxyServer:
@@ -445,12 +747,14 @@ class Socks5ProxyServer:
         split_tls_host: str = "127.0.0.1",
         split_tls_port: int = 8443,
         target_hosts: tuple[str, ...] = ("chatgpt.com",),
+        log_fn: Callable[[str], None] | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.split_tls_host = split_tls_host
         self.split_tls_port = split_tls_port
         self.target_hosts = tuple(h.strip().lower() for h in target_hosts if h.strip())
+        self.log_fn = log_fn
         self._server: _ThreadedTCPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -466,6 +770,7 @@ class Socks5ProxyServer:
         class Handler(socketserver.BaseRequestHandler):
             def handle(self) -> None:
                 cli = self.request
+                cli.settimeout(30.0)
                 upstream: socket.socket | None = None
                 try:
                     hdr = cli.recv(2)
@@ -493,9 +798,12 @@ class Socks5ProxyServer:
 
                     real_host, real_port = proxy._resolve_destination(dst_host, dst_port)
                     upstream = socket.create_connection((real_host, real_port), timeout=10.0)
+                    cli.settimeout(300.0)
+                    upstream.settimeout(300.0)
                     cli.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
                     _pipe_sockets(cli, upstream)
-                except OSError:
+                except OSError as exc:
+                    _emit_log(proxy.log_fn, f"[SOCKS5] error: {exc}")
                     try:
                         cli.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
                     except OSError:
@@ -508,6 +816,7 @@ class Socks5ProxyServer:
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
+        _emit_log(self.log_fn, f"[SOCKS5] listening on {self.host}:{self.port} -> Split-TLS {self.split_tls_host}:{self.split_tls_port}")
         return self.port
 
     def stop(self) -> None:

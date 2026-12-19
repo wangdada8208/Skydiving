@@ -1,0 +1,569 @@
+"""Pure-stdlib loopback TCP transparent forwarder (e.g. 127.0.0.1/[::1]:443 -> 127.0.0.1:8443).
+
+Used on macOS where BSD PF `rdr on lo0` does not reliably redirect locally originated
+connections sent to 127.0.0.1:443 / [::1]:443. Binding strictly to loopback avoids
+exposing the local Split-TLS bridge on any LAN/external interface.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+_RELAY_CHUNK = 65536
+_RELAY_TIMEOUT = 300.0
+
+
+def default_forwarder_pid_file(state_dir: str | Path) -> Path:
+    return Path(state_dir).expanduser() / "forwarder.pid"
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.skydiving.", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _read_pid_record(pid_file: Path) -> dict[str, Any] | None:
+    if not pid_file.is_file():
+        return None
+    try:
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        if not raw:
+            return None
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            return data if isinstance(data, dict) and isinstance(data.get("pid"), int) else None
+        return {"pid": int(raw)}
+    except Exception:
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Process exists and belongs to another user (e.g. root-owned forwarder).
+        return True
+    except OSError:
+        return False
+
+
+def _pid_command_line(pid: int) -> str:
+    if os.name == "posix":
+        proc_cmdline = Path(f"/proc/{pid}/cmdline")
+        if proc_cmdline.is_file():
+            try:
+                return proc_cmdline.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+            except OSError:
+                pass
+        try:
+            res = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if res.returncode == 0:
+                return res.stdout.strip()
+        except Exception:
+            pass
+    return ""
+
+
+def is_skydiving_forwarder_pid(pid: int) -> bool:
+    """Verify pid is alive and actually belongs to Skydiving's forwarder process."""
+    if not _pid_alive(pid):
+        return False
+    cmdline = _pid_command_line(pid).lower()
+    if not cmdline:
+        # Fallback if ps is unavailable/restricted: refuse only if clearly unreadable?
+        # Wait: when running as non-root checking root forwarder on macOS, `ps -p` still shows command=.
+        return False
+    return "skydiving" in cmdline and "forwarder" in cmdline
+
+
+def describe_port_owner(port: int) -> str:
+    """Best-effort human-readable description of the process holding TCP port."""
+    try:
+        res = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            lines = [ln.strip() for ln in res.stdout.strip().splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                return "; ".join(lines[1:4])
+    except Exception:
+        pass
+    return ""
+
+
+def probe_tcp_port(host: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _relay_one_way(src: socket.socket, dst: socket.socket) -> None:
+    try:
+        while True:
+            data = src.recv(_RELAY_CHUNK)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def _make_server_class(family: socket.AddressFamily) -> type[socketserver.ThreadingMixIn]:
+    class _LoopbackTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        address_family = family
+        allow_reuse_address = True
+        daemon_threads = True
+        request_queue_size = 128
+
+    return _LoopbackTCPServer
+
+
+class LoopbackTCPForwarder:
+    """Loopback-only TCP forwarder supporting IPv4 (127.0.0.1) and best-effort IPv6 (::1)."""
+
+    def __init__(
+        self,
+        *,
+        listen_port: int = 443,
+        target_host: str = "127.0.0.1",
+        target_port: int = 8443,
+        listen_v4: str = "127.0.0.1",
+        listen_v6: str | None = "::1",
+        relay_timeout: float = _RELAY_TIMEOUT,
+        log_fn: Callable[[str], None] | None = None,
+    ) -> None:
+        self.listen_port = int(listen_port)
+        self.target_host = target_host
+        self.target_port = int(target_port)
+        self.listen_v4 = listen_v4
+        self.listen_v6 = listen_v6
+        self.relay_timeout = relay_timeout
+        self.log_fn = log_fn
+        self._servers: list[socketserver.TCPServer] = []
+        self._threads: list[threading.Thread] = []
+        self.bound_addrs: list[str] = []
+
+    def _log(self, msg: str) -> None:
+        if self.log_fn is not None:
+            try:
+                self.log_fn(msg)
+            except Exception:
+                pass
+
+    def _build_handler(self) -> type[socketserver.BaseRequestHandler]:
+        fwd = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                cli: socket.socket = self.request
+                upstream: socket.socket | None = None
+                try:
+                    cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                cli.settimeout(fwd.relay_timeout)
+                try:
+                    upstream = socket.create_connection((fwd.target_host, fwd.target_port), timeout=5.0)
+                    try:
+                        upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                    upstream.settimeout(fwd.relay_timeout)
+                except OSError as exc:
+                    fwd._log(f"[forwarder] connect to {fwd.target_host}:{fwd.target_port} failed: {exc}")
+                    return
+
+                try:
+                    t_up = threading.Thread(target=_relay_one_way, args=(cli, upstream), daemon=True)
+                    t_dn = threading.Thread(target=_relay_one_way, args=(upstream, cli), daemon=True)
+                    t_up.start()
+                    t_dn.start()
+                    t_up.join()
+                    t_dn.join()
+                finally:
+                    upstream.close()
+
+        return Handler
+
+    def start(self) -> int:
+        handler = self._build_handler()
+        v4_cls = _make_server_class(socket.AF_INET)
+        try:
+            srv_v4 = v4_cls((self.listen_v4, self.listen_port), handler)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                owner = describe_port_owner(self.listen_port)
+                hint = f" (occupied by: {owner})" if owner else ""
+                raise RuntimeError(
+                    f"Cannot bind {self.listen_v4}:{self.listen_port}: port already in use{hint}. "
+                    f"Check with: sudo lsof -nP -iTCP:{self.listen_port} -sTCP:LISTEN"
+                ) from exc
+            if exc.errno == errno.EACCES:
+                raise RuntimeError(
+                    f"Cannot bind {self.listen_v4}:{self.listen_port}: permission denied "
+                    "(administrator/root privileges are required for privileged port <1024)."
+                ) from exc
+            raise
+
+        actual_port = int(srv_v4.server_address[1])
+        self.listen_port = actual_port
+        self._servers.append(srv_v4)
+        self.bound_addrs.append(f"{self.listen_v4}:{actual_port}")
+
+        if self.listen_v6:
+            v6_cls = _make_server_class(socket.AF_INET6)
+            try:
+                srv_v6 = v6_cls((self.listen_v6, actual_port), handler)
+                self._servers.append(srv_v6)
+                self.bound_addrs.append(f"[{self.listen_v6}]:{actual_port}")
+            except OSError as exc:
+                self._log(f"[forwarder] IPv6 loopback [{self.listen_v6}]:{actual_port} skipped: {exc}")
+
+        for srv in self._servers:
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            self._threads.append(t)
+
+        self._log(
+            f"[forwarder] listening on {', '.join(self.bound_addrs)} -> {self.target_host}:{self.target_port}"
+        )
+        return actual_port
+
+    def stop(self) -> None:
+        servers = list(self._servers)
+        threads = list(self._threads)
+        self._servers.clear()
+        self._threads.clear()
+        for srv in servers:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        for t in threads:
+            t.join(timeout=2.0)
+
+
+def forwarder_status(
+    *,
+    pid_file: str | Path,
+    listen_port: int = 443,
+    target_port: int = 8443,
+) -> dict[str, Any]:
+    pf = Path(pid_file).expanduser()
+    rec = _read_pid_record(pf)
+    v4_open = probe_tcp_port("127.0.0.1", listen_port, timeout=0.5)
+    v6_open = probe_tcp_port("::1", listen_port, timeout=0.5)
+    if rec is None:
+        return {
+            "status": "stopped",
+            "running": False,
+            "pid": None,
+            "pid_file": str(pf),
+            "listen_port": listen_port,
+            "target_port": target_port,
+            "port_open_v4": v4_open,
+            "port_open_v6": v6_open,
+            "bound_addrs": [],
+            "stale_pid": False,
+        }
+    pid = int(rec["pid"])
+    alive = _pid_alive(pid)
+    verified = is_skydiving_forwarder_pid(pid) if alive else False
+    rec_listen = int(rec.get("listen_port", listen_port))
+    rec_target = int(rec.get("target_port", target_port))
+    return {
+        "status": "running" if verified else ("stale_pid" if not alive else "pid_mismatch"),
+        "running": verified,
+        "pid": pid,
+        "pid_file": str(pf),
+        "listen_port": rec_listen,
+        "target_port": rec_target,
+        "port_open_v4": v4_open,
+        "port_open_v6": v6_open,
+        "bound_addrs": list(rec.get("bound_addrs", [])),
+        "stale_pid": not alive,
+    }
+
+
+def stop_forwarder(
+    *,
+    pid_file: str | Path,
+    wait_seconds: float = 3.0,
+) -> dict[str, Any]:
+    pf = Path(pid_file).expanduser()
+    rec = _read_pid_record(pf)
+    if rec is None:
+        return {"status": "no_pid_file", "stopped": False, "pid_file": str(pf)}
+    pid = int(rec["pid"])
+    if not _pid_alive(pid):
+        pf.unlink(missing_ok=True)
+        return {"status": "stale_pid_cleaned", "stopped": True, "pid": pid, "pid_file": str(pf)}
+    if not is_skydiving_forwarder_pid(pid):
+        return {
+            "status": "refused_not_forwarder",
+            "stopped": False,
+            "pid": pid,
+            "pid_file": str(pf),
+            "error": f"PID {pid} is alive but does not look like a Skydiving forwarder process; refusing to kill.",
+        }
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pf.unlink(missing_ok=True)
+        return {"status": "stale_pid_cleaned", "stopped": True, "pid": pid, "pid_file": str(pf)}
+    except PermissionError as exc:
+        return {
+            "status": "permission_denied",
+            "stopped": False,
+            "pid": pid,
+            "pid_file": str(pf),
+            "error": f"Administrator/root privileges required to stop forwarder PID {pid}: {exc}",
+        }
+
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            break
+        time.sleep(0.1)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        time.sleep(0.15)
+
+    pf.unlink(missing_ok=True)
+    return {"status": "stopped", "stopped": True, "pid": pid, "pid_file": str(pf)}
+
+
+def run_forwarder_foreground(
+    *,
+    listen_port: int = 443,
+    target_port: int = 8443,
+    pid_file: str | Path,
+    ready_file: str | Path | None = None,
+    log_file: str | Path | None = None,
+    listen_v4: str = "127.0.0.1",
+    listen_v6: str | None = "::1",
+) -> int:
+    pf = Path(pid_file).expanduser()
+    rf = Path(ready_file).expanduser() if ready_file else None
+    lf = Path(log_file).expanduser() if log_file else None
+
+    def _log(msg: str) -> None:
+        line = f"[{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}] {msg}\n"
+        if lf is not None:
+            try:
+                lf.parent.mkdir(parents=True, exist_ok=True)
+                with lf.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+                return
+            except OSError:
+                pass
+        print(line, end="", flush=True)
+
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    prev_term = signal.signal(signal.SIGTERM, _handle_sig)
+    prev_int = signal.signal(signal.SIGINT, _handle_sig)
+
+    fwd = LoopbackTCPForwarder(
+        listen_port=listen_port,
+        target_host="127.0.0.1",
+        target_port=target_port,
+        listen_v4=listen_v4,
+        listen_v6=listen_v6,
+        log_fn=_log,
+    )
+    try:
+        actual_port = fwd.start()
+        rec = {
+            "pid": os.getpid(),
+            "listen_port": actual_port,
+            "target_port": target_port,
+            "bound_addrs": fwd.bound_addrs,
+            "started_at": int(time.time()),
+        }
+        _atomic_write_text(pf, json.dumps(rec, indent=2) + "\n", mode=0o644)
+        if rf is not None:
+            _atomic_write_text(rf, json.dumps({"ok": True, **rec}) + "\n", mode=0o644)
+        while not stop_event.is_set():
+            stop_event.wait(0.5)
+        _log("[forwarder] shutting down cleanly")
+        return 0
+    except Exception as exc:
+        _log(f"[forwarder] ERROR: {exc}")
+        if rf is not None:
+            try:
+                _atomic_write_text(rf, json.dumps({"ok": False, "error": str(exc)}) + "\n", mode=0o644)
+            except OSError:
+                pass
+        return 1
+    finally:
+        fwd.stop()
+        cur = _read_pid_record(pf)
+        if cur and int(cur.get("pid", -1)) == os.getpid():
+            pf.unlink(missing_ok=True)
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def start_forwarder_daemon(
+    *,
+    listen_port: int = 443,
+    target_port: int = 8443,
+    pid_file: str | Path,
+    log_file: str | Path | None = None,
+    restart: bool = False,
+    listen_v4: str = "127.0.0.1",
+    listen_v6: str | None = "::1",
+    startup_timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Start detached loopback TCP forwarder and wait for bind readiness (no blind sleep)."""
+    pf = Path(pid_file).expanduser()
+    lf = Path(log_file).expanduser() if log_file else None
+    cur = forwarder_status(pid_file=pf, listen_port=listen_port, target_port=target_port)
+    if cur["running"]:
+        if not restart and cur["listen_port"] == listen_port and cur["target_port"] == target_port:
+            return {**cur, "status": "already_running"}
+        stop_res = stop_forwarder(pid_file=pf)
+        if not stop_res.get("stopped"):
+            return {"status": "restart_failed", "error": stop_res.get("error", "failed stopping previous forwarder"), "stop": stop_res}
+    elif cur.get("stale_pid"):
+        pf.unlink(missing_ok=True)
+
+    pf.parent.mkdir(parents=True, exist_ok=True)
+    fd, ready_name = tempfile.mkstemp(prefix=".forwarder.ready.", dir=str(pf.parent))
+    os.close(fd)
+    ready_p = Path(ready_name)
+    ready_p.unlink(missing_ok=True)
+
+    cmd = [
+        sys.executable, "-m", "skydiving", "forwarder", "run",
+        "--listen-port", str(listen_port),
+        "--target-port", str(target_port),
+        "--pid-file", str(pf),
+        "--ready-file", str(ready_p),
+        "--listen-v4", listen_v4,
+    ]
+    if listen_v6:
+        cmd += ["--listen-v6", listen_v6]
+    else:
+        cmd += ["--no-ipv6"]
+    if lf is not None:
+        lf.parent.mkdir(parents=True, exist_ok=True)
+        cmd += ["--log-file", str(lf)]
+
+    env = dict(os.environ)
+    src_dir = str(Path(__file__).resolve().parents[1])
+    prev_pp = env.get("PYTHONPATH", "")
+    if src_dir not in prev_pp.split(os.pathsep):
+        env["PYTHONPATH"] = src_dir if not prev_pp else f"{src_dir}{os.pathsep}{prev_pp}"
+    env["PYTHONUNBUFFERED"] = "1"
+
+    log_fh = lf.open("a", encoding="utf-8") if lf is not None else subprocess.DEVNULL
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh if lf is not None else subprocess.DEVNULL,
+            stderr=log_fh if lf is not None else subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        if lf is not None and not isinstance(log_fh, int):
+            log_fh.close()
+
+    deadline = time.monotonic() + startup_timeout
+    try:
+        while time.monotonic() < deadline:
+            if ready_p.is_file():
+                try:
+                    info = json.loads(ready_p.read_text(encoding="utf-8"))
+                except Exception:
+                    info = None
+                if isinstance(info, dict):
+                    if info.get("ok"):
+                        actual_port = int(info.get("listen_port", listen_port))
+                        if listen_v4 and not probe_tcp_port(listen_v4, actual_port, timeout=1.0):
+                            return {
+                                "status": "probe_failed",
+                                "error": f"Forwarder reported ready on {listen_v4}:{actual_port} but TCP probe failed.",
+                                **info,
+                            }
+                        return {"status": "started", "running": True, "pid_file": str(pf), **info}
+                    return {"status": "start_failed", "running": False, "error": str(info.get("error", "forwarder failed to start"))}
+            rc = proc.poll()
+            if rc is not None:
+                return {
+                    "status": "start_failed",
+                    "running": False,
+                    "error": f"Forwarder exited prematurely with code {rc}. Check {lf or 'stderr'}.",
+                }
+            time.sleep(0.05)
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        return {
+            "status": "start_timeout",
+            "running": False,
+            "error": f"Forwarder did not report readiness within {startup_timeout:.1f}s.",
+        }
+    finally:
+        ready_p.unlink(missing_ok=True)

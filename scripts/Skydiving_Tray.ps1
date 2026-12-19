@@ -331,7 +331,7 @@ function Show-SettingsDialog {
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.3.0). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v0.3.1). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application
@@ -453,8 +453,9 @@ try {
         $miCa = $menu.Items.Add((T "生成本地 CA 证书" "Generate Local CA Cert"))
         $miCa.Add_Click({
             $env:SKYDIVING_ENV_FILE = $EnvPath
-            $res = Invoke-SkydivingPy -Code 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.lifecycle import ensure_local_ca; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); c=load_config(cp if cp.is_file() else None); print(json.dumps(ensure_local_ca(Path(c.routing.ca_cert_path).expanduser(), apply=True), indent=2))' -Payload @{ cp = $ConfigPath }
-            [System.Windows.Forms.MessageBox]::Show($res.out, "Skydiving Local CA", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            $res = Invoke-PyJson -code 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.lifecycle import ensure_local_ca; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); c=load_config(cp if cp.is_file() else None); print(json.dumps(ensure_local_ca(Path(c.routing.ca_cert_path).expanduser(), apply=True), indent=2))' -payload @{ cp = $ConfigPath }
+            $msg = if ($res.code -eq 0) { $res.out } else { $res.out + $res.err }
+            [System.Windows.Forms.MessageBox]::Show($msg, "Skydiving Local CA", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
         })
         $miDoc = $menu.Items.Add((T "环境体检" "Doctor"))
         $miDoc.Add_Click({

@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
+import secrets
 import shutil
 import ssl
 import subprocess
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .platform_ops import build_ca_trust_commands, normalize_platform
+
+APPLE_LEAF_MAX_DAYS = 398
 
 
 def _chmod_secret(path: Path) -> None:
@@ -18,8 +26,175 @@ def _chmod_secret(path: Path) -> None:
         pass
 
 
+def _chmod_public(path: Path) -> None:
+    try:
+        os.chmod(path, 0o644)
+    except OSError:
+        pass
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_openssl_date(raw: str) -> datetime | None:
+    text = " ".join((raw or "").strip().split())
+    if not text:
+        return None
+    for fmt in ("%b %d %H:%M:%S %Y %Z", "%b %d %H:%M:%S %Y"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _write_fullchain(leaf_p: Path, ca_p: Path, fullchain_p: Path) -> None:
+    leaf_txt = leaf_p.read_text(encoding="utf-8").strip()
+    ca_txt = ca_p.read_text(encoding="utf-8").strip()
+    fullchain_p.write_text(f"{leaf_txt}\n{ca_txt}\n", encoding="utf-8")
+    _chmod_public(fullchain_p)
+
+
+def inspect_cert(cert_path: Path, *, is_ca: bool = False, expected_host: str | None = None) -> dict[str, Any]:
+    """Inspect an X.509 certificate using openssl for Apple TLS compliance."""
+    p = Path(cert_path).expanduser()
+    if not p.is_file():
+        return {"exists": False, "path": str(p), "apple_tls_ok": False, "issues": ["certificate file missing"]}
+    openssl = shutil.which("openssl")
+    if not openssl:
+        return {"exists": True, "path": str(p), "apple_tls_ok": False, "issues": ["openssl unavailable"]}
+
+    res = subprocess.run([openssl, "x509", "-in", str(p), "-noout", "-text"], capture_output=True, text=True)
+    if res.returncode != 0:
+        return {
+            "exists": True,
+            "path": str(p),
+            "apple_tls_ok": False,
+            "issues": [f"failed parsing cert: {(res.stderr or res.stdout).strip()[:200]}"],
+        }
+    txt = res.stdout
+    ver_m = re.search(r"Version:\s*(\d+)", txt)
+    version = int(ver_m.group(1)) if ver_m else 0
+
+    sig_m = re.search(r"Signature Algorithm:\s*([^\n]+)", txt)
+    sig_alg = sig_m.group(1).strip() if sig_m else ""
+
+    iss_m = re.search(r"Issuer:\s*([^\n]+)", txt)
+    issuer = iss_m.group(1).strip() if iss_m else ""
+
+    sub_m = re.search(r"Subject:\s*([^\n]+)", txt)
+    subject = sub_m.group(1).strip() if sub_m else ""
+
+    nb_m = re.search(r"Not Before:\s*([^\n]+)", txt)
+    na_m = re.search(r"Not After\s*:\s*([^\n]+)", txt)
+    nb_dt = _parse_openssl_date(nb_m.group(1)) if nb_m else None
+    na_dt = _parse_openssl_date(na_m.group(1)) if na_m else None
+    now = datetime.now(timezone.utc)
+    expired = bool(na_dt is not None and na_dt <= now)
+    not_yet_valid = bool(nb_dt is not None and nb_dt > now)
+    validity_days = ((na_dt - nb_dt).total_seconds() / 86400.0) if (nb_dt and na_dt) else None
+
+    bc_m = re.search(r"X509v3 Basic Constraints:(?:\s*critical)?\s*\n\s*([^\n]+)", txt)
+    basic_constraints = bc_m.group(1).strip() if bc_m else ""
+    bc_is_ca = "CA:TRUE" in basic_constraints.upper()
+
+    ku_m = re.search(r"X509v3 Key Usage:(?:\s*critical)?\s*\n\s*([^\n]+)", txt)
+    key_usage = ku_m.group(1).strip() if ku_m else ""
+
+    eku_m = re.search(r"X509v3 Extended Key Usage:(?:\s*critical)?\s*\n\s*([^\n]+)", txt)
+    ext_key_usage = eku_m.group(1).strip() if eku_m else ""
+
+    san_m = re.search(r"X509v3 Subject Alternative Name:(?:\s*critical)?\s*\n\s*([^\n]+)", txt)
+    san_raw = san_m.group(1).strip() if san_m else ""
+    san_dns = [x.strip()[4:].lower() for x in san_raw.split(",") if x.strip().startswith("DNS:")]
+    san_ips = [x.strip()[11:].strip() for x in san_raw.split(",") if x.strip().startswith("IP Address:")]
+
+    has_ski = "X509v3 Subject Key Identifier:" in txt
+    has_aki = "X509v3 Authority Key Identifier:" in txt
+    is_self_signed = bool(issuer and subject and issuer == subject)
+
+    issues: list[str] = []
+    if version != 3:
+        issues.append(f"X.509 version must be 3 (got {version})")
+    sig_low = sig_alg.lower()
+    if not any(h in sig_low for h in ("sha256", "sha384", "sha512")):
+        issues.append(f"signature algorithm must be SHA-256 or stronger (got {sig_alg or 'unknown'})")
+    if expired:
+        issues.append("certificate is expired")
+    if not_yet_valid:
+        issues.append("certificate is not yet valid")
+
+    if is_ca:
+        if not bc_is_ca:
+            issues.append("CA certificate missing basicConstraints CA:TRUE")
+        if "certificate sign" not in key_usage.lower() and "keycertsign" not in key_usage.lower():
+            issues.append("CA certificate missing keyUsage keyCertSign")
+    else:
+        if bc_is_ca:
+            issues.append("leaf certificate must have CA:FALSE")
+        if is_self_signed:
+            issues.append("leaf certificate must not be self-signed")
+        if validity_days is not None and validity_days > APPLE_LEAF_MAX_DAYS:
+            issues.append(f"leaf validity {validity_days:.1f} days exceeds Apple {APPLE_LEAF_MAX_DAYS}-day limit")
+        eku_low = ext_key_usage.lower()
+        if "tls web server authentication" not in eku_low and "serverauth" not in eku_low:
+            issues.append("leaf certificate missing extendedKeyUsage serverAuth")
+        if not has_aki:
+            issues.append("leaf certificate missing authorityKeyIdentifier")
+        if not has_ski:
+            issues.append("leaf certificate missing subjectKeyIdentifier")
+        if expected_host:
+            eh = expected_host.strip().lower().rstrip(".")
+            if _is_ip_literal(eh):
+                if eh not in san_ips:
+                    issues.append(f"leaf SAN missing IP:{eh}")
+            else:
+                if eh not in san_dns:
+                    issues.append(f"leaf SAN missing DNS:{eh}")
+                if f"*.{eh}" not in san_dns:
+                    issues.append(f"leaf SAN missing DNS:*.{eh}")
+
+    return {
+        "exists": True,
+        "path": str(p),
+        "version": version,
+        "signature_algorithm": sig_alg,
+        "issuer": issuer,
+        "subject": subject,
+        "is_self_signed": is_self_signed,
+        "not_before": nb_dt.isoformat() if nb_dt else None,
+        "not_after": na_dt.isoformat() if na_dt else None,
+        "expired": expired,
+        "validity_days": round(validity_days, 1) if validity_days is not None else None,
+        "basic_constraints": basic_constraints,
+        "is_ca": bc_is_ca,
+        "key_usage": key_usage,
+        "extended_key_usage": ext_key_usage,
+        "san_dns": san_dns,
+        "san_ips": san_ips,
+        "has_ski": has_ski,
+        "has_aki": has_aki,
+        "apple_tls_ok": not issues,
+        "issues": issues,
+    }
+
+
+def inspect_ca_cert(ca_cert_path: Path) -> dict[str, Any]:
+    return inspect_cert(ca_cert_path, is_ca=True)
+
+
+def inspect_leaf_cert(leaf_cert_path: Path, expected_host: str | None = None) -> dict[str, Any]:
+    return inspect_cert(leaf_cert_path, is_ca=False, expected_host=expected_host)
+
+
 def ensure_local_ca(ca_cert_path: Path, *, apply: bool = True) -> dict[str, Any]:
-    """Ensure local Root CA cert + private key exist with proper CA:TRUE constraints."""
+    """Ensure local Root CA cert + private key exist with proper X.509 v3 CA:TRUE constraints."""
     cert_p = Path(ca_cert_path).expanduser()
     key_p = cert_p.with_suffix(".key")
     if cert_p.is_file() and key_p.is_file():
@@ -43,6 +218,7 @@ def ensure_local_ca(ca_cert_path: Path, *, apply: bool = True) -> dict[str, Any]
         "prompt = no\n"
         "[dn]\n"
         "CN = Skydiving Local Root CA\n"
+        "O = Skydiving Local\n"
         "[v3_ca]\n"
         "basicConstraints = critical,CA:TRUE\n"
         "keyUsage = critical,keyCertSign,cRLSign\n"
@@ -54,7 +230,7 @@ def ensure_local_ca(ca_cert_path: Path, *, apply: bool = True) -> dict[str, Any]
         cfg_file = Path(cf.name)
     try:
         cmd = [
-            openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "825",
+            openssl, "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "825",
             "-keyout", str(key_p), "-out", str(cert_p), "-config", str(cfg_file),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
@@ -69,6 +245,7 @@ def ensure_local_ca(ca_cert_path: Path, *, apply: bool = True) -> dict[str, Any]
             "error": (res.stderr or res.stdout).strip()[:400],
         }
     _chmod_secret(key_p)
+    _chmod_public(cert_p)
     return {"status": "generated", "path": str(cert_p), "key_path": str(key_p), "generated": True}
 
 
@@ -79,7 +256,7 @@ def ensure_host_leaf_cert(
     cert_dir: Path | None = None,
     apply: bool = True,
 ) -> dict[str, Any]:
-    """Ensure a per-host leaf TLS cert signed by the local Root CA exists."""
+    """Ensure a per-host Apple-TLS-compliant leaf cert (<=398d, SHA-256, SAN, EKU, AKI/SKI) exists."""
     clean_host = host.strip().lower().rstrip(".")
     if not clean_host or "/" in clean_host or "\\" in clean_host or " " in clean_host:
         raise ValueError(f"invalid TLS hostname: {host!r}")
@@ -89,16 +266,26 @@ def ensure_host_leaf_cert(
     out_dir = Path(cert_dir).expanduser() if cert_dir is not None else ca_p.parent
     leaf_p = out_dir / f"{clean_host}.pem"
     leaf_key_p = out_dir / f"{clean_host}-key.pem"
+    fullchain_p = out_dir / f"{clean_host}-fullchain.pem"
 
     if leaf_p.is_file() and leaf_key_p.is_file() and ca_p.is_file():
         if verify_cert_chain(leaf_p, ca_p):
-            return {
-                "status": "exists",
-                "host": clean_host,
-                "cert_path": str(leaf_p),
-                "key_path": str(leaf_key_p),
-                "generated": False,
-            }
+            leaf_info = inspect_leaf_cert(leaf_p, expected_host=clean_host)
+            if leaf_info.get("apple_tls_ok"):
+                if not fullchain_p.is_file():
+                    try:
+                        _write_fullchain(leaf_p, ca_p, fullchain_p)
+                    except OSError:
+                        pass
+                return {
+                    "status": "exists",
+                    "host": clean_host,
+                    "cert_path": str(leaf_p),
+                    "key_path": str(leaf_key_p),
+                    "fullchain_path": str(fullchain_p) if fullchain_p.is_file() else str(leaf_p),
+                    "generated": False,
+                    "info": leaf_info,
+                }
 
     if not apply:
         return {
@@ -106,6 +293,7 @@ def ensure_host_leaf_cert(
             "host": clean_host,
             "cert_path": str(leaf_p),
             "key_path": str(leaf_key_p),
+            "fullchain_path": str(fullchain_p),
             "generated": False,
         }
 
@@ -118,20 +306,24 @@ def ensure_host_leaf_cert(
         return {"status": "openssl_unavailable", "host": clean_host, "generated": False}
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    san_line = f"IP:{clean_host.strip('[]')}" if _is_ip_literal(clean_host) else f"DNS:{clean_host},DNS:*.{clean_host}"
+    serial_hex = f"0x{(secrets.randbits(127) | 1):x}"
     with tempfile.TemporaryDirectory(prefix="skydiving_leaf_") as td:
         td_p = Path(td)
         csr_p = td_p / "leaf.csr"
         ext_p = td_p / "leaf.ext"
         ext_p.write_text(
-            "basicConstraints = CA:FALSE\n"
+            "basicConstraints = critical,CA:FALSE\n"
             "keyUsage = critical,digitalSignature,keyEncipherment\n"
             "extendedKeyUsage = serverAuth\n"
-            f"subjectAltName = DNS:{clean_host},DNS:*.{clean_host}\n",
+            "subjectKeyIdentifier = hash\n"
+            "authorityKeyIdentifier = keyid,issuer\n"
+            f"subjectAltName = {san_line}\n",
             encoding="utf-8",
         )
         r_csr = subprocess.run(
             [
-                openssl, "req", "-newkey", "rsa:2048", "-nodes",
+                openssl, "req", "-newkey", "rsa:2048", "-sha256", "-nodes",
                 "-keyout", str(leaf_key_p), "-out", str(csr_p),
                 "-subj", f"/CN={clean_host}",
             ],
@@ -146,8 +338,8 @@ def ensure_host_leaf_cert(
             }
         r_sign = subprocess.run(
             [
-                openssl, "x509", "-req", "-in", str(csr_p),
-                "-CA", str(ca_p), "-CAkey", str(ca_key_p), "-CAcreateserial",
+                openssl, "x509", "-req", "-sha256", "-in", str(csr_p),
+                "-CA", str(ca_p), "-CAkey", str(ca_key_p), "-set_serial", serial_hex,
                 "-out", str(leaf_p), "-days", "365", "-extfile", str(ext_p),
             ],
             capture_output=True, text=True,
@@ -160,12 +352,17 @@ def ensure_host_leaf_cert(
                 "error": (r_sign.stderr or r_sign.stdout).strip()[:400],
             }
     _chmod_secret(leaf_key_p)
+    _chmod_public(leaf_p)
+    _write_fullchain(leaf_p, ca_p, fullchain_p)
+    leaf_info = inspect_leaf_cert(leaf_p, expected_host=clean_host)
     return {
         "status": "generated",
         "host": clean_host,
         "cert_path": str(leaf_p),
         "key_path": str(leaf_key_p),
+        "fullchain_path": str(fullchain_p),
         "generated": True,
+        "info": leaf_info,
     }
 
 
@@ -181,11 +378,103 @@ def verify_cert_chain(leaf_cert_path: Path, ca_cert_path: Path) -> bool:
     return res.returncode == 0
 
 
+def verify_cert_system_trust(
+    cert_path: Path,
+    *,
+    host: str | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Check whether the OS trust store trusts cert_path (and optional SSL policy for host)."""
+    plat = normalize_platform(platform_name)
+    cp = Path(cert_path).expanduser()
+    if not cp.is_file():
+        return {"checked": False, "trusted": False, "platform": plat, "reason": "cert_missing", "path": str(cp)}
+
+    if plat == "darwin":
+        sec = shutil.which("security") or "/usr/bin/security"
+        if not Path(sec).exists():
+            return {"checked": False, "trusted": None, "platform": plat, "reason": "security_cli_missing", "path": str(cp)}
+        # IMPORTANT: Do NOT pass -r <ca>; that bypasses the OS keychain trust store!
+        cmd = [sec, "verify-cert", "-c", str(cp.resolve())]
+        if host:
+            cmd += ["-p", "ssl", "-s", host.strip().lower().rstrip(".")]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+            detail = (res.stdout + "\n" + res.stderr).strip()[:400]
+            return {
+                "checked": True,
+                "trusted": res.returncode == 0,
+                "platform": plat,
+                "path": str(cp),
+                "host": host or "",
+                "detail": detail,
+                "command": cmd,
+            }
+        except Exception as exc:
+            return {"checked": False, "trusted": None, "platform": plat, "reason": str(exc), "path": str(cp)}
+
+    return {
+        "checked": False,
+        "trusted": None,
+        "platform": plat,
+        "reason": "unsupported_platform",
+        "path": str(cp),
+    }
+
+
+def install_ca_system_trust(
+    ca_cert_path: Path,
+    *,
+    scope: str = "machine",
+    platform_name: str | None = None,
+    verify_leaf_path: Path | None = None,
+    verify_host: str | None = None,
+) -> dict[str, Any]:
+    """Import local Root CA into OS trust store (macOS Keychain / Windows Cert Store)."""
+    plat = normalize_platform(platform_name)
+    abs_ca = Path(ca_cert_path).expanduser().resolve()
+    if not abs_ca.is_file():
+        return {"status": "ca_missing", "trusted": False, "path": str(abs_ca)}
+
+    if plat == "darwin":
+        kc = "/Library/Keychains/System.keychain" if scope == "machine" else str((Path.home() / "Library/Keychains/login.keychain-db"))
+        cmd = ["security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", kc, str(abs_ca)]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0)
+        except Exception as exc:
+            return {"status": "install_error", "trusted": False, "error": str(exc), "command": cmd}
+        if res.returncode != 0:
+            return {
+                "status": "install_failed",
+                "trusted": False,
+                "error": (res.stderr or res.stdout).strip()[:400],
+                "command": cmd,
+            }
+        verify_target = verify_leaf_path if (verify_leaf_path and Path(verify_leaf_path).is_file()) else abs_ca
+        ver = verify_cert_system_trust(
+            Path(verify_target),
+            host=verify_host if verify_target == verify_leaf_path else None,
+            platform_name=plat,
+        )
+        return {
+            "status": "trusted" if ver.get("trusted") else "installed_verify_failed",
+            "trusted": bool(ver.get("trusted")),
+            "keychain": kc,
+            "path": str(abs_ca),
+            "verification": ver,
+        }
+
+    plan = build_ca_trust_commands(str(abs_ca), platform_name=plat, scope=scope)
+    return {"status": "unsupported_platform", "trusted": None, "trust_commands": plan}
+
+
 def create_ssl_context_for_host(host: str, ca_cert_path: Path) -> ssl.SSLContext:
-    """Build a server SSLContext with a CA-signed leaf cert for the requested host."""
+    """Build a server SSLContext with a CA-signed Apple-compliant leaf cert + full chain."""
     leaf_res = ensure_host_leaf_cert(host, ca_cert_path, apply=True)
     if leaf_res.get("status") not in ("exists", "generated"):
         raise RuntimeError(f"Failed preparing TLS leaf cert for {host}: {leaf_res}")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(certfile=leaf_res["cert_path"], keyfile=leaf_res["key_path"])
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    certfile = leaf_res.get("fullchain_path") or leaf_res["cert_path"]
+    ctx.load_cert_chain(certfile=certfile, keyfile=leaf_res["key_path"])
     return ctx

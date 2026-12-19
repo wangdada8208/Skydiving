@@ -27,7 +27,7 @@ from .config import (
     slot_api_key_env,
     slot_base_url,
 )
-from .doctor import run_doctor
+from .doctor import run_doctor, run_skydive_e2e_check
 from .providers import (
     DEFAULT_CONNECTION_POOL,
     ProviderAdapterError,
@@ -482,6 +482,18 @@ def create_server(
                     reload_config()
                     live_env = effective_env()
                     self._send_json(200, run_doctor(config, env=live_env, config_path=cfg_file if config_path else None))
+                elif path == "/skydiving/ui/api/e2e-check":
+                    reload_config()
+                    live_env = effective_env()
+                    fwd_port = int(body.get("forward_port", 443) or 443)
+                    target_host = str(body.get("target_host") or "").strip() or None
+                    self._send_json(200, run_skydive_e2e_check(
+                        config,
+                        target_host=target_host,
+                        forward_port=fwd_port,
+                        env=live_env,
+                        config_path=cfg_file if config_path else None,
+                    ))
                 elif path == "/skydiving/ui/api/rollback":
                     self._send_json(200, route_mgr.rollback(dry_run=False))
                 elif path == "/skydiving/ui/api/update":

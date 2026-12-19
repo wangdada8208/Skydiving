@@ -1,0 +1,225 @@
+name: Release Multi-OS Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    name: Test (Ubuntu Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        env:
+          PYTHONPATH: src
+        run: python3 -m unittest discover -s tests -v
+
+  build-macos:
+    name: Build macOS (Skydiving.app + DMG)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests on macOS
+        env:
+          PYTHONPATH: src
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build Skydiving.app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="dist/Skydiving.app"
+          MACOS_DIR="$APP/Contents/MacOS"
+          RES_APP="$APP/Contents/Resources/app"
+          mkdir -p "$MACOS_DIR" "$RES_APP"
+
+          # Bundle runtime source, configs, scripts, and docs
+          cp -R src config scripts README.md LICENSE "$RES_APP/"
+          chmod +x "$RES_APP/scripts/"*.command "$RES_APP/scripts/"*.sh || true
+
+          # Compile native macOS menu bar binary
+          swiftc -O scripts/skydiving_menubar.swift -o "$MACOS_DIR/skydiving-menubar"
+          chmod +x "$MACOS_DIR/skydiving-menubar"
+
+          # Launcher script inside the app bundle
+          cat <<'LAUNCHER' > "$MACOS_DIR/SkydivingLauncher"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          CONTENTS_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+          APP_ROOT="$CONTENTS_DIR/Resources/app"
+          MENUBAR_BIN="$CONTENTS_DIR/MacOS/skydiving-menubar"
+          if [[ -x "$MENUBAR_BIN" ]]; then
+            exec "$MENUBAR_BIN" "$APP_ROOT"
+          fi
+          export PYTHONPATH="$APP_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+          exec python3 -m skydiving ui
+          LAUNCHER
+          chmod +x "$MACOS_DIR/SkydivingLauncher"
+
+          # Determine bundle version from git tag (fallback 0.1.0)
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" != refs/tags/v* || -z "$VER" ]]; then
+            VER="0.1.0"
+          fi
+
+          cat <<PLIST > "$APP/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Skydiving</string>
+            <key>CFBundleDisplayName</key>
+            <string>Skydiving</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.skydiving.desktop</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>SkydivingLauncher</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>LSUIElement</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+
+          plutil -lint "$APP/Contents/Info.plist"
+          test -x "$MACOS_DIR/skydiving-menubar"
+          test -x "$MACOS_DIR/SkydivingLauncher"
+
+      - name: Package Skydiving-macOS.zip and unsigned DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          ditto -c -k --sequesterRsrc --keepParent dist/Skydiving.app dist/Skydiving-macOS.zip
+          mkdir -p dist/dmg_root
+          cp -R dist/Skydiving.app dist/dmg_root/
+          ln -s /Applications dist/dmg_root/Applications
+          hdiutil create -volname "Skydiving" -srcfolder dist/dmg_root -ov -format UDZO dist/Skydiving-macOS.dmg
+          ls -lh dist/Skydiving-macOS.zip dist/Skydiving-macOS.dmg
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-packages
+          path: |
+            dist/Skydiving-macOS.zip
+            dist/Skydiving-macOS.dmg
+
+  build-windows:
+    name: Build Windows (Skydiving-Windows.zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate PowerShell script syntax
+        shell: pwsh
+        run: |
+          $errorsFound = $false
+          Get-ChildItem -Path "scripts" -Filter "*.ps1" | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              Write-Host "Syntax errors in $($_.Name):"
+              $errors | ForEach-Object { Write-Host "  Line $($_.Extent.StartLineNumber): $($_.Message)" }
+              $errorsFound = $true
+            } else {
+              Write-Host "OK: $($_.Name)"
+            }
+          }
+          if ($errorsFound) { exit 1 }
+
+      - name: Run unit tests on Windows
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python -m unittest discover -s tests -v
+
+      - name: Package Skydiving-Windows.zip
+        shell: pwsh
+        run: |
+          $pkg = "dist/Skydiving-Windows"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item -Recurse -Force "src", "config", "scripts" -Destination $pkg
+          Copy-Item -Force "README.md", "LICENSE" -Destination $pkg
+
+          # Root-level convenience launchers pointing into scripts\
+          @"
+          @echo off
+          call "%~dp0scripts\Start_Tray.cmd"
+          "@ | Set-Content -Path "$pkg/Start_Tray.cmd" -Encoding ASCII
+
+          @"
+          @echo off
+          call "%~dp0scripts\Start_Skydiving.cmd"
+          "@ | Set-Content -Path "$pkg/Start_Skydiving.cmd" -Encoding ASCII
+
+          @"
+          @echo off
+          call "%~dp0scripts\Stop_Skydiving.cmd"
+          "@ | Set-Content -Path "$pkg/Stop_Skydiving.cmd" -Encoding ASCII
+
+          Compress-Archive -Path "$pkg/*" -DestinationPath "dist/Skydiving-Windows.zip" -Force
+          Get-Item "dist/Skydiving-Windows.zip" | Select-Object Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-package
+          path: dist/Skydiving-Windows.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [test-linux, build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

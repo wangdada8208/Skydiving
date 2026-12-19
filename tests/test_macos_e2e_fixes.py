@@ -342,15 +342,17 @@ class TestDNSBypassAndPassthrough(unittest.TestCase):
             )
             self.assertEqual(ips, ["104.18.32.47"])
 
-            # Only Fake-IP available -> falls back to Fake-IP so Clash/Surge TUN keeps working
+            # Only Fake-IP available -> strictly rejected and never cached in _DNS_CACHE
             fallback_ips = resolve_real_ips(
                 "chatgpt.com",
                 dns_servers=[("127.0.0.1", port_fake)],
                 allow_doh=False,
                 allow_system_fallback=False,
-                use_cache=False,
+                use_cache=True,
             )
-            self.assertEqual(fallback_ips, ["198.18.55.204"])
+            self.assertEqual(fallback_ips, [])
+            from skydiving.dns_bypass import _DNS_CACHE
+            self.assertNotIn("chatgpt.com", _DNS_CACHE)
         finally:
             ev1.set()
             ev2.set()
@@ -358,6 +360,196 @@ class TestDNSBypassAndPassthrough(unittest.TestCase):
             sock_real.close()
             t1.join(timeout=2.0)
             t2.join(timeout=2.0)
+
+    def test_strict_public_ip_validation_and_nameserver_filtering(self) -> None:
+        from skydiving.dns_bypass import DEFAULT_PUBLIC_DNS, is_public_ip, read_nameservers
+
+        for bad in (
+            "198.18.0.2",
+            "198.19.255.254",
+            "169.254.1.1",
+            "100.64.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "240.0.0.1",
+            "::1",
+            "fe80::1",
+            "not-an-ip",
+        ):
+            self.assertFalse(is_public_ip(bad), f"expected non-public: {bad}")
+
+        for good in ("104.18.32.47", "1.1.1.1", "8.8.8.8", "2606:4700::1"):
+            self.assertTrue(is_public_ip(good), f"expected public: {good}")
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_resolv = Path(td) / "resolv.conf"
+            fake_resolv.write_text(
+                "nameserver 198.18.0.2\n"
+                "nameserver 127.0.0.1\n"
+                "nameserver 192.168.1.1\n"
+                "nameserver 9.9.9.9\n",
+                encoding="utf-8",
+            )
+            with patch("skydiving.dns_bypass.Path", return_value=fake_resolv):
+                servers = read_nameservers(platform_name="linux")
+            self.assertEqual(servers[: len(DEFAULT_PUBLIC_DNS)], list(DEFAULT_PUBLIC_DNS))
+            self.assertIn("9.9.9.9", servers)
+            self.assertNotIn("198.18.0.2", servers)
+            self.assertNotIn("127.0.0.1", servers)
+            self.assertNotIn("192.168.1.1", servers)
+
+    def test_resolve_real_ips_prefers_doh_over_udp_and_tunnels_doh_via_proxies(self) -> None:
+        from skydiving.dns_bypass import _DNS_CACHE, _query_doh_json
+
+        call_order: list[str] = []
+
+        def _fake_doh(hostname: str, *, timeout: float = 3.0, proxy=None):
+            call_order.append("doh")
+            return ["104.18.32.47"], 120
+
+        def _fake_udp(*args, **kwargs):
+            call_order.append("udp")
+            return ["198.18.0.2"], 60
+
+        with patch("skydiving.dns_bypass._query_doh_json", side_effect=_fake_doh), patch(
+            "skydiving.dns_bypass._query_udp_dns_port", side_effect=_fake_udp
+        ):
+            ips = resolve_real_ips(
+                "chatgpt.com",
+                dns_servers=[("127.0.0.1", 5353)],
+                allow_doh=True,
+                allow_system_fallback=False,
+                use_cache=True,
+            )
+        self.assertEqual(ips, ["104.18.32.47"])
+        self.assertEqual(call_order, ["doh"])
+        self.assertEqual(_DNS_CACHE["chatgpt.com"][1], ["104.18.32.47"])
+
+        # Verify _query_doh_json uses HTTP CONNECT and SOCKS5 tunnel helpers when proxy is passed
+        tunnel_calls: list[tuple[str, str, int, str, int]] = []
+
+        def _mock_http_connect(phost, pport, dhost, dport, *, host_hdr, timeout):
+            tunnel_calls.append(("http", phost, pport, dhost, dport))
+            raise OSError("stop-after-verify")
+
+        def _mock_socks5(phost, pport, dhost, dport, *, timeout):
+            tunnel_calls.append(("socks5", phost, pport, dhost, dport))
+            raise OSError("stop-after-verify")
+
+        with patch("skydiving.dns_bypass._open_http_connect_tunnel", side_effect=_mock_http_connect), patch(
+            "skydiving.dns_bypass._open_socks5_tunnel", side_effect=_mock_socks5
+        ), patch("skydiving.dns_bypass.socket.create_connection", side_effect=OSError("no-direct")):
+            _query_doh_json("chatgpt.com", timeout=1.0, proxy=("http", "127.0.0.1", 7890))
+            _query_doh_json("chatgpt.com", timeout=1.0, proxy=("socks5", "127.0.0.1", 7891))
+
+        self.assertTrue(any(c[0] == "http" and c[1] == "127.0.0.1" and c[2] == 7890 for c in tunnel_calls), tunnel_calls)
+        self.assertTrue(any(c[0] == "socks5" and c[1] == "127.0.0.1" and c[2] == 7891 for c in tunnel_calls), tunnel_calls)
+
+    def test_detect_https_proxy_windows_parsing_and_self_proxy_guard(self) -> None:
+        from skydiving.dns_bypass import _parse_windows_proxy_server
+
+        # Self-proxy guard skips Skydiving's own 127.0.0.1:1086 and split_tls_port (8443 / custom)
+        self.assertIsNone(detect_https_proxy("chatgpt.com", env={"ALL_PROXY": "socks5://127.0.0.1:1086"}, platform_name="linux"))
+        self.assertIsNone(detect_https_proxy("chatgpt.com", env={"HTTPS_PROXY": "http://127.0.0.1:8443"}, platform_name="linux"))
+        self.assertIsNone(
+            detect_https_proxy("chatgpt.com", env={"HTTPS_PROXY": "http://127.0.0.1:9443"}, platform_name="linux", ignore_ports=(1086, 9443))
+        )
+        # External local proxy (e.g. Clash 7890) is still accepted
+        self.assertEqual(
+            detect_https_proxy("chatgpt.com", env={"HTTPS_PROXY": "http://127.0.0.1:7890"}, platform_name="linux"),
+            ("http", "127.0.0.1", 7890),
+        )
+
+        # Windows ProxyServer parsing (single, per-protocol, override bypass, and self-proxy guard)
+        self.assertEqual(_parse_windows_proxy_server("127.0.0.1:7890", "", "chatgpt.com"), ("http", "127.0.0.1", 7890))
+        self.assertEqual(
+            _parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892", "", "chatgpt.com"),
+            ("http", "127.0.0.1", 7891),
+        )
+        self.assertEqual(
+            _parse_windows_proxy_server("socks=127.0.0.1:7892", "", "chatgpt.com"),
+            ("socks5", "127.0.0.1", 7892),
+        )
+        self.assertIsNone(_parse_windows_proxy_server("127.0.0.1:7890", "*.chatgpt.com;localhost", "api.chatgpt.com"))
+        self.assertIsNone(_parse_windows_proxy_server("socks=127.0.0.1:1086", "", "chatgpt.com"))
+
+        with patch("skydiving.dns_bypass._detect_windows_system_proxy", return_value=("http", "127.0.0.1", 7890)):
+            self.assertEqual(
+                detect_https_proxy("chatgpt.com", env={}, platform_name="win32"),
+                ("http", "127.0.0.1", 7890),
+            )
+
+    def test_open_upstream_never_sends_fake_ip_in_connect_and_evicts_cache_on_tls_error(self) -> None:
+        from skydiving.dns_bypass import _DNS_CACHE
+
+        connect_lines: list[str] = []
+        proxy_ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        proxy_ls.bind(("127.0.0.1", 0))
+        proxy_ls.listen(2)
+        proxy_port = int(proxy_ls.getsockname()[1])
+
+        def _fake_proxy() -> None:
+            c, _ = proxy_ls.accept()
+            with c:
+                req = c.recv(4096).decode("iso-8859-1", errors="replace")
+                connect_lines.append(req.split("\r\n", 1)[0])
+                c.sendall(b"HTTP/1.1 502 StopTest\r\nContent-Length: 0\r\n\r\n")
+
+        t = threading.Thread(target=_fake_proxy, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(OSError):
+                open_upstream_tls_socket(
+                    "chatgpt.com",
+                    443,
+                    proxy=("http", "127.0.0.1", proxy_port),
+                    dns_resolver=lambda _h: "198.18.0.2",
+                    allow_doh=False,
+                    timeout=2.0,
+                )
+            # Fake-IP 198.18.0.2 must NEVER be sent in CONNECT; falls back to hostname
+            self.assertEqual(connect_lines, ["CONNECT chatgpt.com:443 HTTP/1.1"])
+        finally:
+            proxy_ls.close()
+            t.join(timeout=2.0)
+
+        # Verify cached IP is evicted on TLS handshake failure
+        import time as _time
+        _DNS_CACHE["evict.example"] = (_time.monotonic() + 120.0, ["104.18.32.47"])
+        # Connect to a local non-TLS TCP server that immediately closes -> TLS handshake fails
+        bad_ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        bad_ls.bind(("127.0.0.1", 0))
+        bad_ls.listen(2)
+        bad_port = int(bad_ls.getsockname()[1])
+
+        def _bad_tls_srv() -> None:
+            c, _ = bad_ls.accept()
+            c.sendall(b"NOT_TLS_DATA")
+            c.close()
+
+        t_bad = threading.Thread(target=_bad_tls_srv, daemon=True)
+        t_bad.start()
+        real_conn = socket.create_connection
+        try:
+            with patch(
+                "skydiving.dns_bypass.socket.create_connection",
+                side_effect=lambda addr, timeout=None: real_conn(("127.0.0.1", bad_port), timeout=timeout),
+            ):
+                with self.assertRaises(ssl.SSLError):
+                    open_upstream_tls_socket(
+                        "evict.example",
+                        443,
+                        allow_doh=False,
+                        env={},
+                        timeout=2.0,
+                    )
+            self.assertNotIn("evict.example", _DNS_CACHE)
+        finally:
+            bad_ls.close()
+            t_bad.join(timeout=2.0)
 
     def test_passthrough_bypasses_hosts_loop_and_preserves_headers(self) -> None:
         with tempfile.TemporaryDirectory() as td:

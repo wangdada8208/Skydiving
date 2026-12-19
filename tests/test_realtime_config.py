@@ -296,6 +296,181 @@ class TestRealtimeConfig(unittest.TestCase):
             srv_sock.close()
             cli_sock.close()
 
+    def test_realtime_dialect_resolution_allowlist_openai_beta_and_method_preservation(self) -> None:
+        import io
+        import urllib.error
+        from skydiving.config import resolve_realtime_dialect
+        from skydiving.providers import resolve_realtime_endpoint
+        from skydiving.split_proxy import _handle_skydive_request_full
+
+        # 1. Dialect resolution from preset, URL, and explicit override
+        self.assertEqual(resolve_realtime_dialect("https://api.openai.com/v1/realtime"), "openai_webrtc")
+        self.assertEqual(resolve_realtime_dialect("https://relay.example.com/v1/realtime"), "openai_webrtc")
+        self.assertEqual(resolve_realtime_dialect("https://llm-abc.cn-beijing.maas.aliyuncs.com/api/v1/webrtc/realtime"), "bailian_webrtc")
+        self.assertEqual(resolve_realtime_dialect("http://127.0.0.1:19999"), "passthrough")
+        self.assertEqual(resolve_realtime_dialect("https://api.openai.com/v1/realtime", dialect="passthrough"), "passthrough")
+        self.assertEqual(resolve_realtime_dialect("http://127.0.0.1:19999", dialect="openai_webrtc"), "openai_webrtc")
+
+        # 2. Query allowlist for OpenAI Realtime vs Bailian vs passthrough
+        self.assertEqual(
+            resolve_realtime_endpoint(
+                "https://api.openai.com/v1/realtime",
+                "/realtime/sd",
+                "voice=default&extra=1",
+                default_model="gpt-realtime",
+                dialect="openai_webrtc",
+            ),
+            "https://api.openai.com/v1/realtime?model=gpt-realtime",
+        )
+        self.assertEqual(
+            resolve_realtime_endpoint(
+                "https://llm-abc.cn-beijing.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime",
+                "/realtime/sd",
+                "voice=alloy&extra=1&client_id=abc",
+                dialect="bailian_webrtc",
+            ),
+            "https://llm-abc.cn-beijing.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime&voice=alloy",
+        )
+        self.assertEqual(
+            resolve_realtime_endpoint(
+                "http://127.0.0.1:19999",
+                "/realtime/sd",
+                "voice=default&extra=1",
+                dialect="passthrough",
+            ),
+            "http://127.0.0.1:19999/realtime/sd?voice=default&extra=1",
+        )
+
+        # 3. POST /realtime/sd?voice=default&extra=1 with JSON offer to OpenAI Realtime preset
+        #    -> raw SDP, Content-Type: application/sdp, OpenAI-Beta: realtime=v1, only ?model=...
+        cfg = SkydivingConfig()
+        cfg.realtime.preset = "openai_realtime"
+        cfg.realtime.upstream_url = "https://api.openai.com/v1/realtime"
+        cfg.realtime.model = "gpt-realtime"
+        seen: list[tuple[str, bytes, dict[str, str]]] = []
+
+        def fake_opener(ep: str, body: bytes, hdrs: dict[str, str]):
+            seen.append((ep, body, dict(hdrs)))
+            return 201, "application/sdp", b"v=0\r\ns=ans\r\n"
+
+        offer_json = json.dumps({"sdp": "v=0\ns=offer\n", "type": "offer"}).encode("utf-8")
+        st, _, resp_body, ct, _ = _handle_skydive_request_full(
+            cfg,
+            "POST",
+            "/realtime/sd?voice=default&extra=1",
+            {"content-type": "application/json"},
+            offer_json,
+            env={"SKYDIVING_REALTIME_API_KEY": "sk-rt-live-key"},
+            realtime_opener=fake_opener,
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(ct, "application/json")
+        self.assertEqual(seen[0][0], "https://api.openai.com/v1/realtime?model=gpt-realtime")
+        self.assertEqual(seen[0][1], b"v=0\r\ns=offer\r\n")
+        self.assertEqual(seen[0][2]["Content-Type"], "application/sdp")
+        self.assertEqual(seen[0][2]["OpenAI-Beta"], "realtime=v1")
+        self.assertEqual(json.loads(resp_body.decode("utf-8"))["sdp"], "v=0\r\ns=ans\r\n")
+
+        # 4. Raw SDP client receives raw SDP unchanged (not wrapped in JSON)
+        st_raw, _, resp_raw, ct_raw, _ = _handle_skydive_request_full(
+            cfg,
+            "POST",
+            "/realtime/sd?extra=1",
+            {"content-type": "application/sdp"},
+            b"v=0\ns=raw\n",
+            env={"SKYDIVING_REALTIME_API_KEY": "sk-rt-live-key"},
+            realtime_opener=fake_opener,
+        )
+        self.assertEqual(st_raw, 201)
+        self.assertEqual(ct_raw, "application/sdp")
+        self.assertEqual(resp_raw, b"v=0\r\ns=ans\r\n")
+
+        # 5. Non-POST method (OPTIONS / DELETE) preserves method and omits request body
+        captured_reqs: list[object] = []
+
+        class _FakeResp:
+            status = 204
+            reason = "No Content"
+            headers = {"Content-Type": "text/plain"}
+
+            def read(self) -> bytes:
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=20):
+            captured_reqs.append(req)
+            return _FakeResp()
+
+        with patch("skydiving.split_proxy.urllib.request.urlopen", side_effect=_fake_urlopen):
+            st_opt, _, _, _, _ = _handle_skydive_request_full(
+                cfg,
+                "OPTIONS",
+                "/realtime/sd",
+                {},
+                b"should-be-omitted",
+                env={"SKYDIVING_REALTIME_API_KEY": "sk-rt-live-key"},
+            )
+            st_del, _, _, _, _ = _handle_skydive_request_full(
+                cfg,
+                "DELETE",
+                "/realtime/sd",
+                {},
+                b"",
+                env={"SKYDIVING_REALTIME_API_KEY": "sk-rt-live-key"},
+            )
+        self.assertEqual(st_opt, 204)
+        self.assertEqual(st_del, 204)
+        self.assertEqual(captured_reqs[0].get_method(), "OPTIONS")  # type: ignore[attr-defined]
+        self.assertIsNone(captured_reqs[0].data)  # type: ignore[attr-defined]
+        self.assertEqual(captured_reqs[1].get_method(), "DELETE")  # type: ignore[attr-defined]
+        self.assertIsNone(captured_reqs[1].data)  # type: ignore[attr-defined]
+
+        # 6. Upstream HTTPError 400 logs redacted diagnostics without leaking API key
+        logs: list[str] = []
+
+        def _raise_400(req, timeout=20):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {"Content-Type": "application/json"},
+                io.BytesIO(b'{"error":"bad offer with sk-secret-token-xyz"}'),
+            )
+
+        with patch("skydiving.split_proxy.urllib.request.urlopen", side_effect=_raise_400):
+            st_err, _, err_body, _, _ = _handle_skydive_request_full(
+                cfg,
+                "POST",
+                "/realtime/sd",
+                {"content-type": "application/json"},
+                offer_json,
+                env={"SKYDIVING_REALTIME_API_KEY": "sk-secret-token-xyz"},
+                log_fn=logs.append,
+            )
+        self.assertEqual(st_err, 400)
+        self.assertNotIn(b"sk-secret-token-xyz", err_body)
+        self.assertTrue(any("REALTIME POST /realtime/sd -> 400" in ln for ln in logs), logs)
+        self.assertTrue(any("https://api.openai.com/v1/realtime?model=gpt-realtime" in ln for ln in logs), logs)
+        self.assertTrue(any("fwd_ct=application/sdp" in ln for ln in logs), logs)
+        self.assertFalse(any("sk-secret-token-xyz" in ln for ln in logs), logs)
+
+    def test_realtime_dialect_toml_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cp = Path(td) / "skydiving.toml"
+            cp.write_text(
+                '[realtime]\nvoice_mode = "auto"\ndialect = "openai_webrtc"\nupstream_url = "http://127.0.0.1:19999"\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cp, env={})
+            self.assertEqual(cfg.realtime.dialect, "openai_webrtc")
+            cfg_env = load_config(cp, env={"SKYDIVING_REALTIME_DIALECT": "passthrough"})
+            self.assertEqual(cfg_env.realtime.dialect, "passthrough")
+
 
 if __name__ == "__main__":
     unittest.main()

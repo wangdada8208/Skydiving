@@ -24,6 +24,7 @@ from .config import (
     ModelSlotConfig,
     ProviderConfig,
     SkydivingConfig,
+    resolve_realtime_dialect,
     slot_api_key_env,
 )
 from .redaction import redact_text
@@ -154,19 +155,29 @@ def normalize_base_url(raw_url: str, kind: str) -> str:
     return urlunsplit((scheme, sp.netloc, path, "", ""))
 
 
+_REALTIME_QUERY_ALLOWLIST: dict[str, frozenset[str]] = {
+    "openai_webrtc": frozenset({"model"}),
+    "bailian_webrtc": frozenset({"model", "voice"}),
+}
+
+
 def resolve_realtime_endpoint(
     upstream_url: str,
     req_path: str = "/realtime/sd",
     req_query: str = "",
     *,
     default_model: str = "",
+    dialect: str = "",
+    preset: str = "",
 ) -> str:
-    """Resolve final Realtime endpoint URL without corrupting explicit paths or ?model=... queries."""
+    """Resolve final Realtime endpoint URL with dialect-aware query allowlisting."""
     raw = (upstream_url or "").strip()
     if not raw:
         return ""
     sp = urlsplit(raw)
     path = sp.path
+    eff_dialect = resolve_realtime_dialect(raw, preset=preset, dialect=dialect)
+
     # Bare origin (e.g. http://127.0.0.1:19999 or https://rt.example.com/) -> append incoming Skydive path
     if path in ("", "/") and not sp.query:
         clean_path = req_path if req_path.startswith("/") else f"/{req_path}"
@@ -180,10 +191,14 @@ def resolve_realtime_endpoint(
         merged_pairs.append(("model", clean_model))
         existing_keys.add("model")
     if req_query:
+        allowlist = _REALTIME_QUERY_ALLOWLIST.get(eff_dialect)
         for k, v in parse_qsl(req_query, keep_blank_values=True):
-            if k.lower() not in existing_keys:
+            kl = k.lower()
+            if allowlist is not None and kl not in allowlist:
+                continue
+            if kl not in existing_keys:
                 merged_pairs.append((k, v))
-                existing_keys.add(k.lower())
+                existing_keys.add(kl)
     final_query = urlencode(merged_pairs, safe="-_.")
     return urlunsplit((sp.scheme, sp.netloc, path.rstrip("/") or "/", final_query, ""))
 

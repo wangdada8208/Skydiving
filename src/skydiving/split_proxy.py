@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import ipaddress
 import json
@@ -14,12 +15,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .certs import create_ssl_context_for_host
 from .config import SkydivingConfig, slot_api_key_env
-from .dns_bypass import PassthroughLoopError, open_upstream_tls_socket, resolve_real_ip
+from .dns_bypass import PassthroughLoopError, is_fake_ip, open_upstream_tls_socket, resolve_real_ip
 from .forwarder import _relay_one_way
 from .providers import resolve_realtime_endpoint
 from .redaction import redact_text
@@ -67,6 +71,33 @@ def _is_ip_literal(value: str) -> bool:
         return False
 
 
+def _is_chunked_complete(data: bytes) -> bool:
+    """Return True if a chunked HTTP transfer-encoding buffer contains the terminating 0-size chunk."""
+    pos = 0
+    n = len(data)
+    while pos < n:
+        crlf = data.find(b"\r\n", pos)
+        if crlf == -1:
+            return False
+        size_token = data[pos:crlf].split(b";", 1)[0].strip()
+        if not size_token:
+            return False
+        try:
+            chunk_len = int(size_token, 16)
+        except ValueError:
+            return True
+        pos = crlf + 2
+        if chunk_len == 0:
+            # Either immediate empty trailer ("\r\n") or trailer lines ending with "\r\n\r\n"
+            if data[pos : pos + 2] == b"\r\n":
+                return True
+            return data.find(b"\r\n\r\n", pos) != -1
+        if pos + chunk_len + 2 > n:
+            return False
+        pos += chunk_len + 2
+    return False
+
+
 def _decode_chunked_body(data: bytes) -> bytes:
     out = bytearray()
     pos = 0
@@ -90,7 +121,7 @@ def _decode_chunked_body(data: bytes) -> bytes:
 
 
 def _read_http_request(conn: socket.socket) -> tuple[str, str, str, dict[str, str], bytes] | None:
-    """Read a single HTTP/1.x request from a TLS/TCP socket (supports Content-Length & chunked)."""
+    """Read a single HTTP/1.x request from a TLS/TCP socket (supports Content-Length, chunked & 100-continue)."""
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
         chunk = conn.recv(65536)
@@ -109,10 +140,15 @@ def _read_http_request(conn: socket.socket) -> tuple[str, str, str, dict[str, st
         if ":" in ln:
             k, v = ln.split(":", 1)
             headers[k.strip().lower()] = v.strip()
+    if "100-continue" in headers.get("expect", "").lower() and not rest:
+        try:
+            conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+        except OSError:
+            pass
     te = headers.get("transfer-encoding", "").lower()
     if "chunked" in te:
         body_buf = bytearray(rest)
-        while b"\r\n0\r\n\r\n" not in body_buf and not body_buf.startswith(b"0\r\n\r\n"):
+        while not _is_chunked_complete(bytes(body_buf)):
             chunk = conn.recv(65536)
             if not chunk:
                 break
@@ -176,6 +212,165 @@ def _json_response(status: int, reason: str, payload: dict[str, Any]) -> tuple[i
     return status, reason, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json"
 
 
+def _decompress_request_body(body: bytes, content_encoding: str) -> tuple[bytes, bool]:
+    """Decompress gzip/deflate request bodies when Content-Encoding is present."""
+    enc = (content_encoding or "").strip().lower()
+    if not body or not enc or enc == "identity":
+        return body, False
+    try:
+        if "gzip" in enc:
+            return gzip.decompress(body), True
+        if "deflate" in enc:
+            try:
+                return zlib.decompress(body), True
+            except zlib.error:
+                return zlib.decompress(body, -zlib.MAX_WBITS), True
+    except Exception:
+        return body, False
+    return body, False
+
+
+def _looks_like_sdp(data: bytes) -> bool:
+    return data.lstrip().startswith(b"v=0")
+
+
+def _normalize_sdp_text(sdp: str) -> str:
+    """Enforce RFC 4566 CRLF line endings for SDP payloads."""
+    cleaned = sdp.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    return cleaned.replace("\n", "\r\n") + "\r\n"
+
+
+def _extract_sdp_from_json(body: bytes) -> str | None:
+    try:
+        obj = json.loads(body.decode("utf-8", errors="strict"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    candidates: list[Any] = [obj.get("sdp"), obj.get("offer")]
+    for nested_key in ("offer", "sessionDescription", "session_description", "data"):
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            candidates.append(nested.get("sdp"))
+    for cand in candidates:
+        if isinstance(cand, str) and cand.lstrip().startswith("v=0"):
+            return cand
+    return None
+
+
+def _extract_sdp_from_multipart(body: bytes, content_type: str) -> str | None:
+    if not body or "multipart/" not in (content_type or "").lower():
+        return None
+    try:
+        msg = BytesParser(policy=email_default_policy).parsebytes(
+            f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("iso-8859-1", errors="replace") + body
+        )
+    except Exception:
+        return None
+    if not msg.is_multipart():
+        return None
+    fallback_sdp: str | None = None
+    for part in msg.iter_parts():
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+        text = payload.decode("utf-8", errors="replace")
+        if not text.lstrip().startswith("v=0"):
+            continue
+        name = (part.get_param("name", header="content-disposition") or "").strip().lower()
+        part_ct = (part.get_content_type() or "").lower()
+        if name in ("sdp", "offer") or part_ct == "application/sdp":
+            return text
+        if fallback_sdp is None:
+            fallback_sdp = text
+    return fallback_sdp
+
+
+def _realtime_upstream_mode(endpoint: str) -> str:
+    """Classify realtime upstream path: 'raw_sdp', 'realtime_calls', or 'passthrough'."""
+    ep_path = urllib.parse.urlsplit(endpoint).path.rstrip("/").lower()
+    if ep_path.endswith("/realtime/calls"):
+        return "realtime_calls"
+    if ep_path.endswith("/realtime") or ep_path.endswith("/webrtc/realtime"):
+        return "raw_sdp"
+    return "passthrough"
+
+
+def _prepare_realtime_offer(
+    endpoint: str,
+    headers: dict[str, str],
+    body: bytes,
+) -> tuple[bytes, dict[str, str], bool, str]:
+    """Prepare WebRTC offer body & headers for the target realtime upstream.
+
+    Returns (fwd_body, fwd_headers, wrap_answer_as_json, translation_mode).
+    """
+    decoded_body, was_decompressed = _decompress_request_body(body, headers.get("content-encoding", ""))
+    in_ct = headers.get("content-type", "")
+    in_ct_base = in_ct.split(";", 1)[0].strip().lower()
+    mode = _realtime_upstream_mode(endpoint)
+
+    fwd_headers: dict[str, str] = {}
+    for hdr_key, out_name in (("user-agent", "User-Agent"), ("accept", "Accept"), ("openai-beta", "OpenAI-Beta")):
+        if hdr_key in headers:
+            fwd_headers[out_name] = headers[hdr_key]
+
+    def _ensure_sdp_accept() -> None:
+        acc = fwd_headers.get("Accept", "").lower()
+        if not acc or ("application/sdp" not in acc and "*/*" not in acc):
+            fwd_headers["Accept"] = "application/sdp, application/json"
+
+    if _looks_like_sdp(decoded_body):
+        sdp_bytes = _normalize_sdp_text(decoded_body.decode("utf-8", errors="replace")).encode("utf-8")
+        fwd_headers["Content-Type"] = "application/sdp"
+        _ensure_sdp_accept()
+        return sdp_bytes, fwd_headers, False, "raw_sdp_normalized"
+
+    if mode in ("raw_sdp", "realtime_calls") and (in_ct_base == "application/json" or decoded_body.lstrip().startswith(b"{")):
+        sdp = _extract_sdp_from_json(decoded_body)
+        if sdp is not None:
+            fwd_headers["Content-Type"] = "application/sdp"
+            _ensure_sdp_accept()
+            return _normalize_sdp_text(sdp).encode("utf-8"), fwd_headers, True, "json_to_sdp"
+
+    if mode == "raw_sdp" and in_ct_base == "multipart/form-data":
+        sdp = _extract_sdp_from_multipart(decoded_body, in_ct)
+        if sdp is not None:
+            fwd_headers["Content-Type"] = "application/sdp"
+            _ensure_sdp_accept()
+            return _normalize_sdp_text(sdp).encode("utf-8"), fwd_headers, False, "multipart_to_sdp"
+
+    fwd_headers["Content-Type"] = in_ct or "application/json"
+    return decoded_body, fwd_headers, False, ("decompressed" if was_decompressed else "passthrough")
+
+
+def _log_realtime_error(
+    log_fn: Callable[[str], None] | None,
+    *,
+    method: str,
+    path: str,
+    status: int,
+    endpoint: str,
+    in_ct: str,
+    in_bytes: int,
+    fwd_ct: str,
+    fwd_bytes: int,
+    translation: str,
+    detail: str,
+    secrets: tuple[str, ...],
+) -> None:
+    if log_fn is None or status < 400:
+        return
+    snippet = " ".join((detail or "").split())[:300]
+    _emit_log(
+        log_fn,
+        f"[Split-TLS] REALTIME {method} {path} -> {status} upstream={endpoint} "
+        f"in_ct={in_ct or 'none'} in_bytes={in_bytes} fwd_ct={fwd_ct or 'none'} "
+        f"fwd_bytes={fwd_bytes} mode={translation} detail={snippet}",
+        secrets=secrets,
+    )
+
+
 def _handle_skydive_request_full(
     config: SkydivingConfig,
     method: str,
@@ -185,6 +380,7 @@ def _handle_skydive_request_full(
     *,
     env: Mapping[str, str] | None = None,
     realtime_opener: Callable[[str, bytes, dict[str, str]], tuple[int, str, bytes]] | None = None,
+    log_fn: Callable[[str], None] | None = None,
 ) -> tuple[int, str, bytes, str, list[tuple[str, str]]]:
     """Handle intercepted Skydive HTTP & WebRTC signaling routes with preserved response headers."""
     split = urllib.parse.urlsplit(target)
@@ -280,11 +476,14 @@ def _handle_skydive_request_full(
             })
             return st, rsn, data, ct, []
 
-        endpoint = resolve_realtime_endpoint(rt_url, path, split.query)
-        fwd_headers = {"Content-Type": headers.get("content-type", "application/json")}
-        for hdr_key, out_name in (("user-agent", "User-Agent"), ("accept", "Accept"), ("openai-beta", "OpenAI-Beta")):
-            if hdr_key in headers:
-                fwd_headers[out_name] = headers[hdr_key]
+        endpoint = resolve_realtime_endpoint(
+            rt_url, path, split.query, default_model=config.realtime.model
+        )
+        fwd_body, fwd_headers, wrap_answer_as_json, translation = _prepare_realtime_offer(
+            endpoint, headers, body
+        )
+        in_ct = headers.get("content-type", "")
+        fwd_ct = fwd_headers.get("Content-Type", "")
         rt_token = config.realtime.resolve_api_key(primary_key_env=primary_env, env=env)
         if rt_token:
             ep_host = (urllib.parse.urlsplit(endpoint).hostname or "").lower()
@@ -296,10 +495,10 @@ def _handle_skydive_request_full(
         try:
             extra_hdrs: list[tuple[str, str]] = []
             if realtime_opener is not None:
-                st, ct, resp_body = realtime_opener(endpoint, body, fwd_headers)
+                st, ct, resp_body = realtime_opener(endpoint, fwd_body, fwd_headers)
                 reason = "OK" if 200 <= st < 300 else "Upstream Error"
             else:
-                req = urllib.request.Request(endpoint, data=body, headers=fwd_headers, method="POST")
+                req = urllib.request.Request(endpoint, data=fwd_body, headers=fwd_headers, method="POST")
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     st = int(resp.status)
                     reason = str(resp.reason or ("OK" if 200 <= st < 300 else "Upstream Error"))
@@ -307,13 +506,61 @@ def _handle_skydive_request_full(
                     if loc := resp.headers.get("Location"):
                         extra_hdrs.append(("Location", loc))
                     resp_body = resp.read()
+            if 200 <= st < 300 and wrap_answer_as_json and (_looks_like_sdp(resp_body) or "application/sdp" in (ct or "").lower()):
+                sdp_answer = resp_body.decode("utf-8", errors="replace")
+                resp_body = json.dumps({"sdp": sdp_answer, "type": "answer"}, ensure_ascii=False).encode("utf-8")
+                ct = "application/json"
+            if st >= 400:
+                _log_realtime_error(
+                    log_fn,
+                    method=method,
+                    path=path,
+                    status=st,
+                    endpoint=endpoint,
+                    in_ct=in_ct,
+                    in_bytes=len(body),
+                    fwd_ct=fwd_ct,
+                    fwd_bytes=len(fwd_body),
+                    translation=translation,
+                    detail=resp_body.decode("utf-8", errors="replace"),
+                    secrets=secrets,
+                )
             return st, reason, resp_body, ct, extra_hdrs
         except urllib.error.HTTPError as exc:
             err_body = exc.read() if exc.fp else str(exc).encode("utf-8")
             err_text = redact_text(err_body.decode("utf-8", errors="replace"), extra_secrets=secrets)
-            return exc.code, str(exc.reason or "Upstream Error"), err_text.encode("utf-8"), exc.headers.get("Content-Type", "application/json"), []
+            err_ct = exc.headers.get("Content-Type", "application/json") if exc.headers else "application/json"
+            _log_realtime_error(
+                log_fn,
+                method=method,
+                path=path,
+                status=exc.code,
+                endpoint=endpoint,
+                in_ct=in_ct,
+                in_bytes=len(body),
+                fwd_ct=fwd_ct,
+                fwd_bytes=len(fwd_body),
+                translation=translation,
+                detail=err_text,
+                secrets=secrets,
+            )
+            return exc.code, str(exc.reason or "Upstream Error"), err_text.encode("utf-8"), err_ct, []
         except Exception as exc:
             safe_exc = redact_text(str(exc), extra_secrets=secrets)
+            _log_realtime_error(
+                log_fn,
+                method=method,
+                path=path,
+                status=502,
+                endpoint=endpoint,
+                in_ct=in_ct,
+                in_bytes=len(body),
+                fwd_ct=fwd_ct,
+                fwd_bytes=len(fwd_body),
+                translation=translation,
+                detail=safe_exc,
+                secrets=secrets,
+            )
             st, rsn, data, ct = _json_response(502, "Bad Gateway", {
                 "error": {
                     "code": "realtime_upstream_unreachable",
@@ -580,7 +827,8 @@ class SplitTLSServer:
             try:
                 ip = resolve_real_ip(th, timeout=2.5)
                 if ip:
-                    _emit_log(self.log_fn, f"[Split-TLS] pre-resolved real IP for {th}: {ip}")
+                    note = " (proxy fake-ip)" if is_fake_ip(ip) else ""
+                    _emit_log(self.log_fn, f"[Split-TLS] pre-resolved real IP for {th}: {ip}{note}")
                 else:
                     _emit_log(self.log_fn, f"[Split-TLS] warning: could not pre-resolve non-loopback IP for {th}")
             except Exception as exc:
@@ -635,6 +883,7 @@ class SplitTLSServer:
                                 bridge.config, method, target, headers, body,
                                 env=live_env,
                                 realtime_opener=bridge.realtime_opener,
+                                log_fn=bridge.log_fn,
                             )
                             _send_http_response(
                                 tls_conn, st, reason, resp_body, ct,

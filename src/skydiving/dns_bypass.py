@@ -28,6 +28,16 @@ _DOH_ENDPOINTS: tuple[tuple[str, str], ...] = (
 
 _CACHE_LOCK = threading.Lock()
 _DNS_CACHE: dict[str, tuple[float, list[str]]] = {}
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def is_fake_ip(value: str) -> bool:
+    """Return True if value is in the RFC 2544 / proxy Fake-IP range (198.18.0.0/15)."""
+    try:
+        ip = ipaddress.ip_address((value or "").strip())
+    except ValueError:
+        return False
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET
 
 
 def is_non_loopback_ip(value: str) -> bool:
@@ -319,11 +329,25 @@ def resolve_real_ips(
     else:
         targets = [(ns, 53) for ns in read_nameservers(platform_name)]
 
+    fake_fallback: tuple[list[str], int] | None = None
+
+    def _pick_or_defer(ips: list[str], ttl: int) -> list[str] | None:
+        nonlocal fake_fallback
+        if not ips:
+            return None
+        real = [ip for ip in ips if not is_fake_ip(ip)]
+        if real:
+            return _store(real, ttl)
+        if fake_fallback is None:
+            fake_fallback = (list(ips), ttl)
+        return None
+
     for srv, port in targets:
         try:
             ips, ttl = _query_udp_dns_port(clean, srv, port, qtype=1, timeout=timeout)
-            if ips:
-                return _store(ips, ttl)
+            chosen = _pick_or_defer(ips, ttl)
+            if chosen:
+                return chosen
         except OSError:
             continue
         except ValueError:
@@ -332,8 +356,9 @@ def resolve_real_ips(
     if allow_doh:
         try:
             ips, ttl = _query_doh_json(clean, timeout=min(3.0, max(1.0, timeout)))
-            if ips:
-                return _store(ips, ttl)
+            chosen = _pick_or_defer(ips, ttl)
+            if chosen:
+                return chosen
         except Exception:
             pass
 
@@ -345,10 +370,14 @@ def resolve_real_ips(
                 addr = str(info[4][0])
                 if is_non_loopback_ip(addr) and addr not in ips:
                     ips.append(addr)
-            if ips:
-                return _store(ips, 60)
+            chosen = _pick_or_defer(ips, 60)
+            if chosen:
+                return chosen
         except OSError:
             pass
+
+    if fake_fallback is not None:
+        return _store(fake_fallback[0], fake_fallback[1])
 
     return []
 

@@ -1,8 +1,7 @@
 """Pluggable multi-provider request builders & adapters.
 
-Supports Gemini Interactions API (`gemini-4-neon`, `gemini-helium`),
-OpenAI-compatible Chat Completions (OpenAI, DeepSeek, Qwen/DashScope, Kimi/Moonshot),
-and local Ollama endpoints.
+Supports OpenAI-compatible Chat Completions (custom, OpenAI, DeepSeek, Qwen/DashScope, Kimi/Moonshot),
+Gemini Interactions API, and local Ollama endpoints.
 """
 
 from __future__ import annotations

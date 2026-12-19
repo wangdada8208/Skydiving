@@ -14,23 +14,31 @@ class TestRouterAndProviders(unittest.TestCase):
         self.cfg = SkydivingConfig()
         self.router = DualModelRouter(self.cfg)
 
-    def test_primary_and_secondary_default_routing(self) -> None:
+    def test_single_model_default_routes_all_to_primary(self) -> None:
         plan = self.router.route(TaskKind.PLANNING)
         self.assertEqual(plan.role, "primary")
-        self.assertEqual(plan.model, "gemini-4-neon")
-        self.assertEqual(plan.thinking_level, "high")
+        self.assertEqual(plan.provider, "custom")
+        self.assertEqual(plan.model, "your-primary-model")
+        self.assertIsNone(plan.thinking_level)
 
         edit = self.router.route(TaskKind.CODE_EDIT)
-        self.assertEqual(edit.role, "secondary")
-        self.assertEqual(edit.model, "gemini-helium")
-        self.assertEqual(edit.thinking_level, "xhigh")
+        self.assertEqual(edit.role, "primary")
+        self.assertEqual(edit.provider, "custom")
+        self.assertEqual(edit.model, "your-primary-model")
 
-    def test_escalation_on_error_and_low_confidence(self) -> None:
-        err_dec = self.router.route("tool_call", previous_error="HTTP 502")
+    def test_optional_dual_model_routing_and_escalation(self) -> None:
+        self.cfg.dual_model.enabled = True
+        router = DualModelRouter(self.cfg)
+
+        edit = router.route(TaskKind.CODE_EDIT)
+        self.assertEqual(edit.role, "secondary")
+        self.assertEqual(edit.model, "your-secondary-model")
+
+        err_dec = router.route("tool_call", previous_error="HTTP 502")
         self.assertEqual(err_dec.role, "primary")
         self.assertTrue(err_dec.escalated)
 
-        conf_dec = self.router.route("action_execution", confidence=0.40)
+        conf_dec = router.route("action_execution", confidence=0.40)
         self.assertEqual(conf_dec.role, "primary")
         self.assertTrue(conf_dec.escalated)
 
@@ -42,6 +50,9 @@ class TestRouterAndProviders(unittest.TestCase):
     def test_gemini_request_strips_sampling_and_rejects_thinking_budget(self) -> None:
         prov = self.cfg.providers["gemini"]
         slot = self.cfg.dual_model.primary
+        slot.provider = "gemini"
+        slot.model = "gemini-4-neon"
+        slot.thinking_level = "high"
         req = build_provider_request(
             prov,
             slot,
@@ -61,12 +72,6 @@ class TestRouterAndProviders(unittest.TestCase):
 
     def test_openai_compatible_and_ollama_builders(self) -> None:
         oa_req = build_provider_request(
-            self.cfg.providers["openai"],
-            self.cfg.dual_model.secondary,
-            "Edit text",
-            model_override=None,
-            api_key="dummy-oa",
-        ) if False else build_provider_request(
             self.cfg.providers["openai"],
             self.cfg.dual_model.secondary,
             "Edit text",

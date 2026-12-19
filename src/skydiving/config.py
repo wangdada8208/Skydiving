@@ -1,8 +1,9 @@
-"""Typed configuration loading and validation for Skydiving.
+"""Typed, provider-agnostic configuration loading and validation for Skydiving.
 
-Default architecture uses Primary + Secondary dual-model routing:
-- Primary (主模型): `gemini-4-neon` with `thinking_level="high"`
-- Secondary (副模型): `gemini-helium` with `thinking_level="xhigh"`
+Skydiving leaves the official unmodified Skydive.app shell intact and lets users
+plug in any custom backend model/provider via TOML config or SKYDIVING_* env vars.
+Dual-model routing (primary + optional secondary) is disabled by default and can
+be enabled explicitly in configuration.
 """
 
 from __future__ import annotations
@@ -16,9 +17,8 @@ from urllib.parse import urlparse
 
 ALL_THINKING_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
 
-# Verified against official Google AI Studio & Google Cloud documentation:
-# - gemini-4-neon rejects "minimal" and legacy "thinking_budget" (HTTP 400).
-# - gemini-helium supports all five levels including "minimal".
+# Optional compatibility rules applied ONLY when a user explicitly configures
+# a matching Gemini model ID.
 MODEL_THINKING_RULES: dict[str, tuple[str, ...]] = {
     "gemini-4-neon": ("low", "medium", "high", "xhigh"),
     "gemini-4-neon-cyber-permissive": ("low", "medium", "high", "xhigh"),
@@ -28,13 +28,13 @@ MODEL_THINKING_RULES: dict[str, tuple[str, ...]] = {
     "gemini-helium": ("minimal", "low", "medium", "high", "xhigh"),
 }
 
-DEFAULT_PRIMARY_MODEL = "gemini-4-neon"
-DEFAULT_PRIMARY_THINKING_LEVEL = "high"
-DEFAULT_SECONDARY_MODEL = "gemini-helium"
-DEFAULT_SECONDARY_THINKING_LEVEL = "xhigh"
+DEFAULT_PROVIDER = "custom"
+DEFAULT_PRIMARY_MODEL = "your-primary-model"
+DEFAULT_SECONDARY_MODEL = "your-secondary-model"
+DEFAULT_THINKING_LEVEL: str | None = None
 
 UNIFIED_1M_CONTEXT_TOKENS = 1_048_576
-DEFAULT_SYNC_MAX_OUTPUT_TOKENS = 65_536
+DEFAULT_MAX_OUTPUT_TOKENS = 16_384
 
 
 class ConfigError(ValueError):
@@ -44,7 +44,7 @@ class ConfigError(ValueError):
 @dataclass(slots=True)
 class ProviderConfig:
     name: str
-    kind: str  # "gemini_interactions" | "openai_compatible" | "ollama"
+    kind: str  # "openai_compatible" | "gemini_interactions" | "ollama"
     base_url: str
     api_key_env: str = ""
     default_model: str = ""
@@ -65,10 +65,10 @@ class ProviderConfig:
 @dataclass(slots=True)
 class ModelSlotConfig:
     role: str  # "primary" | "secondary"
-    provider: str = "gemini"
+    provider: str = DEFAULT_PROVIDER
     model: str = DEFAULT_PRIMARY_MODEL
-    thinking_level: str | None = DEFAULT_PRIMARY_THINKING_LEVEL
-    max_output_tokens: int = DEFAULT_SYNC_MAX_OUTPUT_TOKENS
+    thinking_level: str | None = DEFAULT_THINKING_LEVEL
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     timeout_seconds: int = 300
     base_url_override: str = ""
     api_key_env_override: str = ""
@@ -76,27 +76,27 @@ class ModelSlotConfig:
 
 @dataclass(slots=True)
 class DualModelConfig:
-    enabled: bool = True
+    enabled: bool = False
     escalate_on_error: bool = True
     escalate_on_low_confidence: float = 0.65
     max_secondary_retries: int = 1
     primary: ModelSlotConfig = field(
         default_factory=lambda: ModelSlotConfig(
             role="primary",
-            provider="gemini",
+            provider=DEFAULT_PROVIDER,
             model=DEFAULT_PRIMARY_MODEL,
-            thinking_level=DEFAULT_PRIMARY_THINKING_LEVEL,
-            max_output_tokens=DEFAULT_SYNC_MAX_OUTPUT_TOKENS,
+            thinking_level=DEFAULT_THINKING_LEVEL,
+            max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
             timeout_seconds=300,
         )
     )
     secondary: ModelSlotConfig = field(
         default_factory=lambda: ModelSlotConfig(
             role="secondary",
-            provider="gemini",
+            provider=DEFAULT_PROVIDER,
             model=DEFAULT_SECONDARY_MODEL,
-            thinking_level=DEFAULT_SECONDARY_THINKING_LEVEL,
-            max_output_tokens=DEFAULT_SYNC_MAX_OUTPUT_TOKENS,
+            thinking_level=DEFAULT_THINKING_LEVEL,
+            max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
             timeout_seconds=120,
         )
     )
@@ -134,48 +134,55 @@ class TraceConfig:
 
 def default_providers() -> dict[str, ProviderConfig]:
     return {
-        "gemini": ProviderConfig(
-            name="gemini",
-            kind="gemini_interactions",
-            base_url="https://generativelanguage.googleapis.com/v1beta",
-            api_key_env="GEMINI_API_KEY",
+        "custom": ProviderConfig(
+            name="custom",
+            kind="openai_compatible",
+            base_url="https://api.example.com/v1",
+            api_key_env="SKYDIVING_API_KEY",
             default_model=DEFAULT_PRIMARY_MODEL,
-            supports_thought_signatures=True,
         ),
         "openai": ProviderConfig(
             name="openai",
             kind="openai_compatible",
             base_url="https://api.openai.com/v1",
             api_key_env="OPENAI_API_KEY",
-            default_model="gpt-4.1",
+            default_model="",
+        ),
+        "gemini": ProviderConfig(
+            name="gemini",
+            kind="gemini_interactions",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key_env="GEMINI_API_KEY",
+            default_model="",
+            supports_thought_signatures=True,
         ),
         "deepseek": ProviderConfig(
             name="deepseek",
             kind="openai_compatible",
             base_url="https://api.deepseek.com/v1",
             api_key_env="DEEPSEEK_API_KEY",
-            default_model="deepseek-chat",
+            default_model="",
         ),
         "qwen": ProviderConfig(
             name="qwen",
             kind="openai_compatible",
             base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
             api_key_env="DASHSCOPE_API_KEY",
-            default_model="qwen-max",
+            default_model="",
         ),
         "kimi": ProviderConfig(
             name="kimi",
             kind="openai_compatible",
             base_url="https://api.moonshot.cn/v1",
             api_key_env="MOONSHOT_API_KEY",
-            default_model="kimi-k2",
+            default_model="",
         ),
         "ollama": ProviderConfig(
             name="ollama",
             kind="ollama",
             base_url="http://127.0.0.1:11434",
             api_key_env="",
-            default_model="qwen2.5vl:7b",
+            default_model="",
         ),
     }
 
@@ -205,10 +212,10 @@ class SkydivingConfig:
             raise ConfigError("providers registry cannot be empty")
         for pname, pcfg in self.providers.items():
             if pcfg.kind not in ("gemini_interactions", "openai_compatible", "ollama"):
-                raise ConfigError(f"provider '{pname}' has unsupported kind '{pcfg.kind}'")
+                raise ConfigError(f"provider {pname} has unsupported kind {pcfg.kind}")
             parsed = urlparse(pcfg.base_url)
             if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                raise ConfigError(f"provider '{pname}' has invalid base_url: {pcfg.base_url}")
+                raise ConfigError(f"provider {pname} has invalid base_url: {pcfg.base_url}")
 
         if not (0.0 <= self.dual_model.escalate_on_low_confidence <= 1.0):
             raise ConfigError(
@@ -217,7 +224,12 @@ class SkydivingConfig:
         if self.dual_model.max_secondary_retries < 0:
             raise ConfigError("dual_model.max_secondary_retries must be >= 0")
 
-        for slot in (self.dual_model.primary, self.dual_model.secondary):
+        slots = (
+            (self.dual_model.primary, self.dual_model.secondary)
+            if self.dual_model.enabled
+            else (self.dual_model.primary,)
+        )
+        for slot in slots:
             self._validate_slot(slot, warnings)
 
         if self.trace.max_sessions < 1:
@@ -228,7 +240,7 @@ class SkydivingConfig:
     def _validate_slot(self, slot: ModelSlotConfig, warnings: list[str]) -> None:
         if slot.provider not in self.providers:
             raise ConfigError(
-                f"dual_model.{slot.role}.provider '{slot.provider}' is not registered in providers"
+                f"dual_model.{slot.role}.provider {slot.provider} is not registered in providers"
             )
         if not slot.model.strip():
             raise ConfigError(f"dual_model.{slot.role}.model must not be empty")
@@ -249,12 +261,12 @@ class SkydivingConfig:
             level = slot.thinking_level.strip().lower()
             if level not in ALL_THINKING_LEVELS:
                 raise ConfigError(
-                    f"dual_model.{slot.role}.thinking_level '{slot.thinking_level}' must be one of {ALL_THINKING_LEVELS}"
+                    f"dual_model.{slot.role}.thinking_level {slot.thinking_level} must be one of {ALL_THINKING_LEVELS}"
                 )
             allowed = MODEL_THINKING_RULES.get(slot.model)
             if allowed and level not in allowed:
                 raise ConfigError(
-                    f"model '{slot.model}' (role={slot.role}) does not support thinking_level='{level}'; "
+                    f"model {slot.model} (role={slot.role}) does not support thinking_level={level}; "
                     f"supported levels: {allowed}"
                 )
             if slot.thinking_level != level:

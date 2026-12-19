@@ -18,7 +18,7 @@ class TestTraceServerDoctor(unittest.TestCase):
     def test_trace_redaction_and_retention(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rec = TrajectoryRecorder(tmp, max_sessions=2, redact=True)
-            rec.start_session("s1", {"model": "gemini-4-neon"})
+            rec.start_session("s1", {"model": "your-primary-model"})
             rec.record_event("s1", {"api_key": "sk-1234567890abcdef", "msg": "ok"})
             rec.start_session("s2")
             rec.start_session("s3")
@@ -38,8 +38,9 @@ class TestTraceServerDoctor(unittest.TestCase):
             cfg.routing.hosts_file = str(Path(tmp) / "hosts")
 
             doc = run_doctor(cfg)
-            self.assertEqual(doc["dual_model"]["primary"]["model"], "gemini-4-neon")
-            self.assertEqual(doc["dual_model"]["secondary"]["model"], "gemini-helium")
+            self.assertEqual(doc["dual_model"]["primary"]["provider"], "custom")
+            self.assertEqual(doc["dual_model"]["primary"]["model"], "your-primary-model")
+            self.assertFalse(doc["dual_model"]["enabled"])
 
             # Use ephemeral port for binding in CI/test runs
             cfg.server.port = 0
@@ -51,7 +52,7 @@ class TestTraceServerDoctor(unittest.TestCase):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(health["status"], "ok")
-                    self.assertEqual(health["primary_model"], "gemini-4-neon")
+                    self.assertEqual(health["primary_model"], "your-primary-model")
 
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/skydiving/v1/route-task",
@@ -61,9 +62,10 @@ class TestTraceServerDoctor(unittest.TestCase):
                 )
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     decision = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(decision["role"], "secondary")
-                    self.assertEqual(decision["model"], "gemini-helium")
-                    self.assertEqual(decision["thinking_level"], "xhigh")
+                    self.assertEqual(decision["role"], "primary")
+                    self.assertEqual(decision["provider"], "custom")
+                    self.assertEqual(decision["model"], "your-primary-model")
+                    self.assertIsNone(decision["thinking_level"])
             finally:
                 srv.shutdown()
                 srv.server_close()

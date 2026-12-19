@@ -1,6 +1,6 @@
-# Skydiving Default Configuration
-# Core principle: Official unmodified Skydive.app shell, zero binary patching.
-# Default mode: Primary + Secondary dual-model routing.
+# Skydiving Example Configuration
+# Core principle: Official unmodified Skydive.app shell + clean bridge/proxy layer.
+# Plug in ANY custom model or provider by setting base_url, api_key_env, and model.
 
 [server]
 host = "127.0.0.1"
@@ -13,25 +13,28 @@ request_timeout_seconds = 120
 json_logs = false
 
 [dual_model]
-enabled = true
+# Set enabled = true if you want optional Primary + Secondary task routing.
+enabled = false
 escalate_on_error = true
 escalate_on_low_confidence = 0.65
 max_secondary_retries = 1
 
-# Primary model (主模型): planning, complex reasoning, UI/screen strategy, error recovery
+# Primary model (default backend used for all tasks when dual_model.enabled = false)
 [dual_model.primary]
-provider = "gemini"
-model = "gemini-4-neon"
-thinking_level = "high"          # valid for gemini-4-neon: low | medium | high | xhigh (NO minimal!)
-max_output_tokens = 65536
+provider = "custom"
+model = "your-primary-model"
+# thinking_level = ""            # optional: provider-specific reasoning/thinking level
+max_output_tokens = 16384
 timeout_seconds = 300
+# base_url_override = ""         # optional: override provider base_url
+# api_key_env_override = ""      # optional: override API key env var name
 
-# Secondary model (副模型): fast action execution, code/text edits, routine tool calls, parallel subtasks
+# Optional Secondary model (used for fast/routine tasks when dual_model.enabled = true)
 [dual_model.secondary]
-provider = "gemini"
-model = "gemini-helium"
-thinking_level = "xhigh"         # valid for gemini-helium: minimal | low | medium | high | xhigh
-max_output_tokens = 65536
+provider = "custom"
+model = "your-secondary-model"
+# thinking_level = ""            # optional: provider-specific reasoning/thinking level
+max_output_tokens = 16384
 timeout_seconds = 120
 
 [routing]
@@ -48,39 +51,46 @@ dir = "./logs/traces"
 max_sessions = 50
 redact_secrets = true
 
-# Provider registry (swap or override primary/secondary providers cleanly without code changes)
-[providers.gemini]
-kind = "gemini_interactions"
-base_url = "https://generativelanguage.googleapis.com/v1beta"
-api_key_env = "GEMINI_API_KEY"
-supports_thought_signatures = true
+# Provider registry (plug in any OpenAI-compatible, Gemini, or local Ollama endpoint)
+[providers.custom]
+kind = "openai_compatible"
+base_url = "https://api.example.com/v1"
+api_key_env = "SKYDIVING_API_KEY"
+default_model = "your-primary-model"
 
 [providers.openai]
 kind = "openai_compatible"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
-default_model = "gpt-4.1"
+default_model = ""
+
+[providers.gemini]
+kind = "gemini_interactions"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+default_model = ""
+supports_thought_signatures = true
 
 [providers.deepseek]
 kind = "openai_compatible"
 base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"
-default_model = "deepseek-chat"
+default_model = ""
 
 [providers.qwen]
 kind = "openai_compatible"
 base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 api_key_env = "DASHSCOPE_API_KEY"
-default_model = "qwen-max"
+default_model = ""
 
 [providers.kimi]
 kind = "openai_compatible"
 base_url = "https://api.moonshot.cn/v1"
 api_key_env = "MOONSHOT_API_KEY"
-default_model = "kimi-k2"
+default_model = ""
 
 [providers.ollama]
 kind = "ollama"
 base_url = "http://127.0.0.1:11434"
 api_key_env = ""
-default_model = "qwen2.5vl:7b"
+default_model = ""

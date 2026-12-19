@@ -1,10 +1,9 @@
-"""Primary + Secondary Dual-Model Router for Skydiving.
+"""Provider-agnostic router with optional Primary + Secondary dual-model routing.
 
-Default assignment:
-- Primary (主模型): Gemini 4 Neon (`thinking_level="high"`)
-  Handles high-level planning, complex reasoning, UI/screen strategy, and error recovery.
-- Secondary (副模型): Gemini Helium (`thinking_level="xhigh"`)
-  Handles fast action execution, code/text edits, routine tool calls, and parallel subtasks.
+When `dual_model.enabled` is false (default), all tasks route to the configured
+`primary` slot so users can plug in any single custom model/provider cleanly.
+When `dual_model.enabled` is true, routine/fast tasks route to `secondary` and
+complex tasks (or errors/low-confidence/retries) escalate to `primary`.
 """
 
 from __future__ import annotations
@@ -57,7 +56,7 @@ class RouteDecision:
     thinking_level: str | None
     reason: str
     escalated: bool = False
-    max_output_tokens: int = 65536
+    max_output_tokens: int = 16384
     timeout_seconds: int = 120
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -77,7 +76,7 @@ class RouteDecision:
 
 
 class DualModelRouter:
-    """Routes tasks cleanly between Primary and Secondary model slots with escalation."""
+    """Routes tasks to the configured primary slot or optionally splits with secondary."""
 
     def __init__(self, config: SkydivingConfig) -> None:
         self.config = config
@@ -113,7 +112,7 @@ class DualModelRouter:
             return self._build(
                 slot,
                 kind_str,
-                reason=f"explicit force_role='{force_role}'",
+                reason=f"explicit force_role={force_role}",
                 escalated=False,
                 provider_override=provider_override,
                 model_override=model_override,
@@ -163,7 +162,7 @@ class DualModelRouter:
             return self._build(
                 dm.secondary,
                 kind_str,
-                reason=f"routine/fast task '{kind_str}' assigned to secondary",
+                reason=f"routine/fast task {kind_str} assigned to secondary",
                 escalated=False,
                 provider_override=provider_override,
                 model_override=model_override,
@@ -174,18 +173,17 @@ class DualModelRouter:
             return self._build(
                 dm.primary,
                 kind_str,
-                reason=f"complex/strategic task '{kind_str}' assigned to primary",
+                reason=f"complex/strategic task {kind_str} assigned to primary",
                 escalated=False,
                 provider_override=provider_override,
                 model_override=model_override,
                 thinking_level_override=thinking_level_override,
             )
 
-        # Safe default for unknown task kinds: Primary handles ambiguity
         return self._build(
             dm.primary,
             kind_str,
-            reason=f"unknown task_kind '{kind_str}'; defaulting to primary",
+            reason=f"unknown task_kind {kind_str}; defaulting to primary",
             escalated=False,
             provider_override=provider_override,
             model_override=model_override,
@@ -206,7 +204,7 @@ class DualModelRouter:
     ) -> RouteDecision:
         provider = provider_override or slot.provider
         if provider not in self.config.providers:
-            raise ValueError(f"unknown provider override: '{provider}'")
+            raise ValueError(f"unknown provider override: {provider}")
         return RouteDecision(
             role=slot.role,
             task_kind=kind_str,

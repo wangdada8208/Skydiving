@@ -31,6 +31,7 @@ from .forwarder import (
 from .lifecycle import (
     ServerStack,
     _pid_file,
+    _remove_pid_file,
     _write_pid_record,
     ensure_config_file,
     ensure_local_ca,
@@ -308,20 +309,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         stack = ServerStack(cfg, config_path=resolved_cfg, shutdown_token=shutdown_token, allow_degraded=True)
         stack.start()
         pf = _pid_file(cfg.routing.state_dir)
-        _write_pid_record(
+        pid_rec = _write_pid_record(
             pf,
             pid=os.getpid(),
             control_host=cfg.server.host,
             control_port=stack.control_port,
             shutdown_token=shutdown_token,
         )
+        active_pf = Path(pid_rec.get("pid_file") or pf)
         try:
             stack.serve_forever()
         except KeyboardInterrupt:
             print("Skydiving shutting down cleanly...", flush=True)
         finally:
             stack.stop()
-            pf.unlink(missing_ok=True)
+            _remove_pid_file(active_pf)
     else:
         return 1
     return 0

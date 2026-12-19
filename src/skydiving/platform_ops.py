@@ -89,6 +89,119 @@ def clear_readonly_if_needed(path: Path) -> bool:
     return False
 
 
+def _is_posix() -> bool:
+    return os.name == "posix"
+
+
+def resolve_invoking_user_ids(env: Mapping[str, str] | None = None) -> tuple[int, int] | None:
+    """Return (uid, gid) of the non-root invoking user when running elevated on POSIX, else None."""
+    if not _is_posix():
+        return None
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None:
+        return None
+    try:
+        if geteuid() != 0:
+            return None
+    except OSError:
+        return None
+
+    source = os.environ if env is None else env
+    raw_uid = (source.get("SUDO_UID") or "").strip()
+    raw_gid = (source.get("SUDO_GID") or "").strip()
+    if raw_uid.isdigit():
+        uid = int(raw_uid)
+        if uid > 0:
+            if raw_gid.isdigit():
+                return (uid, int(raw_gid))
+            try:
+                import pwd
+
+                pw = pwd.getpwuid(uid)
+                return (int(pw.pw_uid), int(pw.pw_gid))
+            except (ImportError, KeyError, OSError):
+                pass
+
+    for key in ("SUDO_USER", "SKYDIVING_REAL_USER"):
+        username = (source.get(key) or "").strip()
+        if not username or username == "root":
+            continue
+        try:
+            import pwd
+
+            pw = pwd.getpwnam(username)
+            if pw.pw_uid > 0:
+                return (int(pw.pw_uid), int(pw.pw_gid))
+        except (ImportError, KeyError, OSError):
+            continue
+    return None
+
+
+def restore_user_ownership(
+    path: str | Path,
+    *,
+    recursive: bool = False,
+    stop_at: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Best-effort chown back to invoking non-root user when running elevated on POSIX.
+
+    Safe no-op on Windows, when not running as root, or when no invoking non-root user is known.
+    Never follows symlinks.
+    """
+    if not _is_posix() or not hasattr(os, "chown"):
+        return False
+    ids = resolve_invoking_user_ids(env)
+    if ids is None:
+        return False
+    uid, gid = ids
+    target = Path(path).expanduser()
+    if not target.exists() or target.is_symlink():
+        return False
+
+    changed = False
+
+    def _chown_one(p: Path) -> None:
+        nonlocal changed
+        try:
+            if p.is_symlink():
+                return
+            os.chown(p, uid, gid)
+            changed = True
+        except OSError:
+            pass
+
+    if stop_at is not None:
+        stop_resolved = Path(stop_at).expanduser().resolve(strict=False)
+        cur = target.parent
+        visited: set[Path] = set()
+        while cur not in visited and cur != cur.parent:
+            visited.add(cur)
+            cur_resolved = cur.resolve(strict=False)
+            try:
+                cur_resolved.relative_to(stop_resolved)
+            except ValueError:
+                break
+            try:
+                if cur.exists() and not cur.is_symlink() and cur.stat().st_uid == 0:
+                    _chown_one(cur)
+            except OSError:
+                pass
+            if cur_resolved == stop_resolved:
+                break
+            cur = cur.parent
+
+    _chown_one(target)
+    if recursive and target.is_dir():
+        for root_dir, dirnames, filenames in os.walk(target, followlinks=False):
+            root_path = Path(root_dir)
+            for name in dirnames:
+                _chown_one(root_path / name)
+            for name in filenames:
+                _chown_one(root_path / name)
+    return changed
+
+
 def detect_skydive_install(platform_name: str | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     plat, actual = normalize_platform(platform_name), normalize_platform(sys.platform)
     src = os.environ if env is None else env

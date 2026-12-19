@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import getpass
+import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -31,6 +34,7 @@ from .platform_ops import (
     default_ca_cert_path,
     default_hosts_file,
     normalize_platform,
+    restore_user_ownership,
 )
 from .routes import TransactionalRouteManager
 from .server import LowLatencyHTTPServer, create_server
@@ -230,24 +234,47 @@ def _pid_file(state_dir: str | Path) -> Path:
     return Path(state_dir).expanduser() / "skydiving.pid"
 
 
-def _write_pid_record(
-    pf: Path,
-    *,
-    pid: int,
-    control_host: str,
-    control_port: int,
-    shutdown_token: str | None = None,
-) -> dict[str, Any]:
-    record: dict[str, Any] = {
-        "pid": int(pid),
-        "marker": "skydiving-lifecycle",
-        "control_host": control_host,
-        "control_port": int(control_port),
-        "started_at": int(time.time()),
-    }
-    if shutdown_token:
-        record["shutdown_token"] = shutdown_token
+def _fallback_state_dir(primary_state_dir: str | Path) -> Path:
+    """Return a deterministic, per-user, user-writable runtime state directory under tempdir."""
+    if os.name == "posix" and hasattr(os, "getuid"):
+        user_tag = f"uid-{os.getuid()}"
+    else:
+        try:
+            raw_user = getpass.getuser() or "user"
+        except Exception:
+            raw_user = "user"
+        user_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_user).strip("_") or "user"
+    resolved_primary = str(Path(primary_state_dir).expanduser().resolve(strict=False))
+    dir_hash = hashlib.sha256(resolved_primary.encode("utf-8")).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / f"skydiving-state-{user_tag}" / dir_hash
+
+
+def _fallback_pid_file(state_dir: str | Path) -> Path:
+    return _fallback_state_dir(state_dir) / "skydiving.pid"
+
+
+def _candidate_pid_files(state_dir: str | Path) -> list[Path]:
+    primary = _pid_file(state_dir)
+    fallback = _fallback_pid_file(state_dir)
+    if str(primary) == str(fallback):
+        return [primary]
+    return [primary, fallback]
+
+
+def _remove_pid_file(pf: Path) -> None:
+    try:
+        pf.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _write_pid_record_atomic(pf: Path, record: dict[str, Any], *, dir_mode: int | None = None) -> None:
     pf.parent.mkdir(parents=True, exist_ok=True)
+    if dir_mode is not None and os.name == "posix":
+        try:
+            os.chmod(pf.parent, dir_mode)
+        except OSError:
+            pass
     fd, tmp_name = tempfile.mkstemp(prefix=f".{pf.name}.skydiving.", dir=str(pf.parent))
     tmp = Path(tmp_name)
     try:
@@ -261,9 +288,51 @@ def _write_pid_record(
             pass
         os.replace(tmp, pf)
     except Exception:
-        tmp.unlink(missing_ok=True)
+        _remove_pid_file(tmp)
         raise
-    return record
+    restore_user_ownership(pf, stop_at=pf.parent)
+
+
+def _write_pid_record(
+    pf: Path,
+    *,
+    pid: int,
+    control_host: str,
+    control_port: int,
+    shutdown_token: str | None = None,
+    fallback_on_permission_error: bool = True,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "pid": int(pid),
+        "marker": "skydiving-lifecycle",
+        "control_host": control_host,
+        "control_port": int(control_port),
+        "started_at": int(time.time()),
+    }
+    if shutdown_token:
+        record["shutdown_token"] = shutdown_token
+    try:
+        _write_pid_record_atomic(pf, record)
+        return {**record, "pid_file": str(pf), "fallback_used": False}
+    except PermissionError as exc:
+        if not fallback_on_permission_error:
+            raise
+        fallback_pf = _fallback_pid_file(pf.parent)
+        if os.name == "posix":
+            try:
+                fallback_pf.parent.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(fallback_pf.parent.parent, 0o700)
+            except OSError:
+                pass
+        _write_pid_record_atomic(fallback_pf, record, dir_mode=0o700)
+        print(
+            f"WARNING: Primary state directory '{pf.parent}' is not writable ({exc}); "
+            f"using fallback PID file '{fallback_pf}'. "
+            f"If '{pf.parent}' is owned by root, repair its ownership or run 'Stop & Rollback'.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return {**record, "pid_file": str(fallback_pf), "fallback_used": True}
 
 
 def _read_pid_record(pf: Path) -> dict[str, Any] | None:
@@ -279,6 +348,32 @@ def _read_pid_record(pf: Path) -> dict[str, Any] | None:
         return {"pid": int(raw)}
     except Exception:
         return None
+
+
+def read_lifecycle_pid_record(state_dir: str | Path) -> tuple[Path | None, dict[str, Any] | None]:
+    """Locate the active lifecycle PID record across primary and fallback state directories."""
+    candidates = _candidate_pid_files(state_dir)
+    first_valid: tuple[Path, dict[str, Any]] | None = None
+    first_existing: Path | None = None
+    for cand in candidates:
+        try:
+            exists = cand.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            continue
+        if first_existing is None:
+            first_existing = cand
+        rec = _read_pid_record(cand)
+        if rec is None:
+            continue
+        if first_valid is None:
+            first_valid = (cand, rec)
+        if _pid_alive(int(rec["pid"])):
+            return cand, rec
+    if first_valid is not None:
+        return first_valid
+    return first_existing, None
 
 
 def is_skydiving_lifecycle_pid(pid: int) -> bool:
@@ -321,25 +416,25 @@ def _stop_tracked_pid(
     platform_name: str | None = None,
     wait_seconds: float = 3.0,
 ) -> dict[str, Any]:
-    pf = _pid_file(state_dir)
-    if not pf.is_file():
+    pf, rec = read_lifecycle_pid_record(state_dir)
+    if pf is None:
         return {"status": "no_pid_file", "stopped": False}
-    rec = _read_pid_record(pf)
     if rec is None:
         if apply:
-            pf.unlink(missing_ok=True)
-        return {"status": "invalid_pid_file", "stopped": False}
+            _remove_pid_file(pf)
+        return {"status": "invalid_pid_file", "stopped": False, "pid_file": str(pf)}
     pid = int(rec["pid"])
     if not apply:
-        return {"status": "dry_run", "pid": pid, "stopped": False}
+        return {"status": "dry_run", "pid": pid, "stopped": False, "pid_file": str(pf)}
     if not _pid_alive(pid):
-        pf.unlink(missing_ok=True)
-        return {"status": "stale_pid", "pid": pid, "stopped": False}
+        _remove_pid_file(pf)
+        return {"status": "stale_pid", "pid": pid, "stopped": False, "pid_file": str(pf)}
     if not is_skydiving_lifecycle_pid(pid):
         return {
             "status": "refused_pid_mismatch",
             "pid": pid,
             "stopped": False,
+            "pid_file": str(pf),
             "error": f"PID {pid} is alive but does not look like a Skydiving process; refusing to signal.",
         }
 
@@ -353,8 +448,8 @@ def _stop_tracked_pid(
             deadline = time.monotonic() + wait_seconds
             while time.monotonic() < deadline:
                 if not _pid_alive(pid):
-                    pf.unlink(missing_ok=True)
-                    return {"status": "stopped", "pid": pid, "stopped": True, "method": "graceful_shutdown"}
+                    _remove_pid_file(pf)
+                    return {"status": "stopped", "pid": pid, "stopped": True, "method": "graceful_shutdown", "pid_file": str(pf)}
                 time.sleep(0.05)
 
     stopped = False
@@ -370,16 +465,16 @@ def _stop_tracked_pid(
             )
             stopped = res.returncode == 0 or not _pid_alive(pid)
         except Exception as exc:
-            return {"status": "signal_error", "pid": pid, "stopped": False, "error": str(exc)}
+            return {"status": "signal_error", "pid": pid, "stopped": False, "pid_file": str(pf), "error": str(exc)}
     else:
         try:
             os.kill(pid, signal.SIGTERM)
             stopped = True
         except ProcessLookupError:
-            pf.unlink(missing_ok=True)
-            return {"status": "stale_pid", "pid": pid, "stopped": False}
+            _remove_pid_file(pf)
+            return {"status": "stale_pid", "pid": pid, "stopped": False, "pid_file": str(pf)}
         except OSError as exc:
-            return {"status": "signal_error", "pid": pid, "stopped": False, "error": str(exc)}
+            return {"status": "signal_error", "pid": pid, "stopped": False, "pid_file": str(pf), "error": str(exc)}
 
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
@@ -387,8 +482,8 @@ def _stop_tracked_pid(
                 break
             time.sleep(0.05)
 
-    pf.unlink(missing_ok=True)
-    return {"status": "stopped" if stopped else "stale_pid", "pid": pid, "stopped": stopped, "method": method}
+    _remove_pid_file(pf)
+    return {"status": "stopped" if stopped else "stale_pid", "pid": pid, "stopped": stopped, "method": method, "pid_file": str(pf)}
 
 
 def _run_route_commands(
@@ -450,7 +545,10 @@ def run_up(
     mgr = _make_manager(config, plat)
 
     recovery = mgr.recover()
-    ca_cert = ensure_local_ca(Path(ca_str).expanduser(), apply=apply)
+    ca_path_obj = Path(ca_str).expanduser()
+    ca_cert = ensure_local_ca(ca_path_obj, apply=apply)
+    if apply:
+        restore_user_ownership(ca_path_obj.parent, recursive=True)
     ca_trust = build_ca_trust_commands(ca_str, platform_name=plat, scope=ca_scope)
 
     primary = config.dual_model.primary
@@ -485,12 +583,13 @@ def run_up(
 
     if serve_fn is not None:
         summary["routes"] = mgr.apply(dry_run=False)
-        _write_pid_record(
+        pid_rec = _write_pid_record(
             pf,
             pid=os.getpid(),
             control_host=config.server.host,
             control_port=config.server.port,
         )
+        active_pf = Path(pid_rec.get("pid_file") or pf)
         try:
             summary["served"] = True
             serve_fn(config)
@@ -499,7 +598,7 @@ def run_up(
         finally:
             summary["rollback"] = mgr.rollback(dry_run=False)
             summary["auto_rolled_back"] = True
-            pf.unlink(missing_ok=True)
+            _remove_pid_file(active_pf)
         return summary
 
     shutdown_token = secrets.token_hex(16)
@@ -508,6 +607,7 @@ def run_up(
     forwarder_started = False
     hosts_applied = False
     rollback_commands: list[list[str]] = []
+    active_pf = pf
 
     try:
         # 1. Start full proxy stack (Control + Split-TLS + SOCKS5) and verify TCP readiness BEFORE touching hosts
@@ -543,13 +643,15 @@ def run_up(
                 raise RuntimeError(f"Route apply command failed: {failed.get('command')} ({failed.get('error', failed.get('status'))})")
 
         # 5. Record structured PID file for verified stop / Windows graceful shutdown
-        _write_pid_record(
+        pid_rec = _write_pid_record(
             pf,
             pid=os.getpid(),
             control_host=config.server.host,
             control_port=stack.control_port,
             shutdown_token=shutdown_token,
         )
+        active_pf = Path(pid_rec.get("pid_file") or pf)
+        restore_user_ownership(config.routing.state_dir, recursive=True)
     except Exception as exc:
         summary["status"] = "startup_failed"
         summary["error"] = str(exc)
@@ -563,7 +665,7 @@ def run_up(
         if forwarder_started:
             summary["forwarder_stop"] = stop_forwarder(pid_file=fwd_pid_file)
         stack.stop()
-        pf.unlink(missing_ok=True)
+        _remove_pid_file(active_pf)
         return summary
 
     try:
@@ -580,7 +682,8 @@ def run_up(
             _, rb_cmd_res = _run_route_commands(rollback_commands, stop_on_error=False)
             summary["rollback_command_results"] = rb_cmd_res
         summary["auto_rolled_back"] = True
-        pf.unlink(missing_ok=True)
+        _remove_pid_file(active_pf)
+        restore_user_ownership(config.routing.state_dir, recursive=True)
     return summary
 
 

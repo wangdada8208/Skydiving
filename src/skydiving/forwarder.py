@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .platform_ops import restore_user_ownership
+
 _RELAY_CHUNK = 65536
 _RELAY_TIMEOUT = 300.0
 
@@ -572,6 +574,9 @@ def run_forwarder_foreground(
             "started_at": int(time.time()),
         }
         _atomic_write_text(pf, json.dumps(rec, indent=2) + "\n", mode=0o644)
+        restore_user_ownership(pf, stop_at=pf.parent)
+        if lf is not None:
+            restore_user_ownership(lf, stop_at=lf.parent)
         if rf is not None:
             _atomic_write_text(rf, json.dumps({"ok": True, **rec}) + "\n", mode=0o644)
         while not stop_event.is_set():
@@ -620,6 +625,7 @@ def start_forwarder_daemon(
         pf.unlink(missing_ok=True)
 
     pf.parent.mkdir(parents=True, exist_ok=True)
+    restore_user_ownership(pf.parent)
     fd, ready_name = tempfile.mkstemp(prefix=".forwarder.ready.", dir=str(pf.parent))
     os.close(fd)
     ready_p = Path(ready_name)
@@ -639,6 +645,7 @@ def start_forwarder_daemon(
         cmd += ["--no-ipv6"]
     if lf is not None:
         lf.parent.mkdir(parents=True, exist_ok=True)
+        restore_user_ownership(lf.parent)
         cmd += ["--log-file", str(lf)]
 
     env = dict(os.environ)
@@ -649,6 +656,8 @@ def start_forwarder_daemon(
     env["PYTHONUNBUFFERED"] = "1"
 
     log_fh = lf.open("a", encoding="utf-8") if lf is not None else subprocess.DEVNULL
+    if lf is not None:
+        restore_user_ownership(lf, stop_at=lf.parent)
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": log_fh if lf is not None else subprocess.DEVNULL,

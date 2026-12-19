@@ -43,5 +43,11 @@ fi
 
 mkdir -p "$ROOT_DIR/state" "$ROOT_DIR/logs/traces"
 chmod 700 "$ROOT_DIR/state" "$ROOT_DIR/logs/traces"
+if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+  SUDO_GROUP="$(id -gn "${SUDO_USER}" 2>/dev/null || true)"
+  if [[ -n "$SUDO_GROUP" ]]; then
+    chown -R "${SUDO_USER}:${SUDO_GROUP}" "$ROOT_DIR/state" "$ROOT_DIR/logs" || true
+  fi
+fi
 echo "==> Initialized $ROOT_DIR/state and $ROOT_DIR/logs/traces"
 echo "==> Note: macOS /etc/hosts, pfctl anchor, and Keychain CA trust are NOT modified by this script."

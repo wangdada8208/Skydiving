@@ -114,9 +114,18 @@ class TestControlPanelUI(unittest.TestCase):
         sdir = Path(__file__).resolve().parents[1] / "scripts"
         ps1 = (sdir / "Skydiving_Tray.ps1").read_text(encoding="utf-8")
         swift = (sdir / "skydiving_menubar.swift").read_text(encoding="utf-8")
-        for label in ("Open Control Panel", "Start Skydiving", "Stop & Rollback", "Run Doctor"):
+        # Browser control panel must be removed from native menu bar / tray
+        self.assertNotIn("http://127.0.0.1:8765/ui", ps1)
+        self.assertNotIn("http://127.0.0.1:8765/ui", swift)
+        # Native Settings window + bilingual labels + language switcher
+        for label in ("Settings & API Key", "设置与密钥", "Stop & Rollback", "停止并回滚", "Check for Updates", "检查更新", "Language"):
             self.assertIn(label, ps1)
             self.assertIn(label, swift)
+        self.assertIn("NSWindow", swift)
+        self.assertIn("NSSecureTextField", swift)
+        self.assertIn("isReleasedWhenClosed = false", swift)
+        self.assertIn("System.Windows.Forms.Form", ps1)
+        self.assertIn("UseSystemPasswordChar", ps1)
         self.assertEqual(ps1.count("{"), ps1.count("}"))
         self.assertEqual(swift.count("{"), swift.count("}"))
         self.assertTrue((sdir / "Start_Tray.cmd").is_file())

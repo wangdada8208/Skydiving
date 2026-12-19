@@ -4,66 +4,306 @@ Add-Type -AssemblyName System.Drawing
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = (Resolve-Path (Join-Path $ScriptDir "..")).Path
-$LogDir = Join-Path $env:LOCALAPPDATA "Skydiving\logs"
-New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$DataDir = Join-Path $env:LOCALAPPDATA "Skydiving"
+$CfgDir = Join-Path $DataDir "config"
+$LogDir = Join-Path $DataDir "logs"
+New-Item -ItemType Directory -Force -Path $CfgDir, $LogDir | Out-Null
 $LogFile = Join-Path $LogDir "tray.log"
+$PrefsFile = Join-Path $DataDir "prefs.json"
+$ConfigPath = Join-Path $CfgDir "skydiving.toml"
+$EnvPath = Join-Path $DataDir ".env"
+
+$Providers = @(
+    @{ name = "custom"; base_url = "https://api.example.com/v1" },
+    @{ name = "openai"; base_url = "https://api.openai.com/v1" },
+    @{ name = "gemini"; base_url = "https://generativelanguage.googleapis.com/v1beta" },
+    @{ name = "deepseek"; base_url = "https://api.deepseek.com/v1" },
+    @{ name = "qwen"; base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+    @{ name = "kimi"; base_url = "https://api.moonshot.cn/v1" },
+    @{ name = "ollama"; base_url = "http://127.0.0.1:11434" }
+)
 
 function Write-TrayLog([string]$msg) {
     $ts = (Get-Date).ToUniversalTime().ToString("s") + "Z"
     Add-Content -Path $LogFile -Value "[$ts] $msg" -Encoding UTF8
 }
 
+function Get-Language {
+    if (Test-Path $PrefsFile) {
+        try {
+            $obj = Get-Content $PrefsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($obj.language -eq "zh" -or $obj.language -eq "en") { return $obj.language }
+        } catch {}
+    }
+    if ((Get-UICulture).TwoLetterISOLanguageName -eq "zh") { return "zh" }
+    return "en"
+}
+
+function Set-Language([string]$lang) {
+    @{ language = $lang } | ConvertTo-Json | Set-Content -Path $PrefsFile -Encoding UTF8
+}
+
+$script:Lang = Get-Language
+function T([string]$zh, [string]$en) {
+    if ($script:Lang -eq "zh") { return $zh }
+    return $en
+}
+
+function Invoke-PyJson([string]$code, [hashtable]$payload) {
+    $tmpPy = [System.IO.Path]::ChangeExtension([System.IO.Path]::GetTempFileName(), ".py")
+    try {
+        [System.IO.File]::WriteAllText($tmpPy, $code, [System.Text.Encoding]::UTF8)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = "python"
+        $psi.Arguments = "`"$tmpPy`""
+        $psi.WorkingDirectory = $RootDir
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.EnvironmentVariables["PYTHONPATH"] = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $json = $payload | ConvertTo-Json -Compress
+        $proc.StandardInput.Write($json)
+        $proc.StandardInput.Close()
+        $out = $proc.StandardOutput.ReadToEnd()
+        $err = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        return @{ code = $proc.ExitCode; out = $out; err = $err }
+    } finally {
+        if (Test-Path $tmpPy) { Remove-Item -Force $tmpPy -ErrorAction SilentlyContinue }
+    }
+}
+
+function Show-SettingsDialog {
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = T "Skydiving 设置与密钥" "Skydiving Settings & API Key"
+    $form.Size = New-Object System.Drawing.Size(540, 480)
+    $form.StartPosition = "CenterScreen"
+    $form.FormBorderStyle = "FixedDialog"
+    $form.MaximizeBox = $false
+
+    $lblProv = New-Object System.Windows.Forms.Label
+    $lblProv.Text = T "提供商:" "Provider:"
+    $lblProv.Location = New-Object System.Drawing.Point(20, 22)
+    $lblProv.Size = New-Object System.Drawing.Size(120, 22)
+
+    $cmbProv = New-Object System.Windows.Forms.ComboBox
+    $cmbProv.DropDownStyle = "DropDownList"
+    $cmbProv.Location = New-Object System.Drawing.Point(145, 20)
+    $cmbProv.Size = New-Object System.Drawing.Size(355, 24)
+    foreach ($p in $Providers) { [void]$cmbProv.Items.Add($p.name) }
+
+    $lblUrl = New-Object System.Windows.Forms.Label
+    $lblUrl.Text = "Base URL:"
+    $lblUrl.Location = New-Object System.Drawing.Point(20, 58)
+    $lblUrl.Size = New-Object System.Drawing.Size(120, 22)
+
+    $txtUrl = New-Object System.Windows.Forms.TextBox
+    $txtUrl.Location = New-Object System.Drawing.Point(145, 56)
+    $txtUrl.Size = New-Object System.Drawing.Size(355, 24)
+
+    $lblPri = New-Object System.Windows.Forms.Label
+    $lblPri.Text = T "主模型:" "Primary Model:"
+    $lblPri.Location = New-Object System.Drawing.Point(20, 94)
+    $lblPri.Size = New-Object System.Drawing.Size(120, 22)
+
+    $txtPri = New-Object System.Windows.Forms.TextBox
+    $txtPri.Location = New-Object System.Drawing.Point(145, 92)
+    $txtPri.Size = New-Object System.Drawing.Size(355, 24)
+
+    $lblKey = New-Object System.Windows.Forms.Label
+    $lblKey.Text = "API Key:"
+    $lblKey.Location = New-Object System.Drawing.Point(20, 130)
+    $lblKey.Size = New-Object System.Drawing.Size(120, 22)
+
+    $txtKey = New-Object System.Windows.Forms.TextBox
+    $txtKey.UseSystemPasswordChar = $true
+    $txtKey.Location = New-Object System.Drawing.Point(145, 128)
+    $txtKey.Size = New-Object System.Drawing.Size(355, 24)
+
+    $lblHint = New-Object System.Windows.Forms.Label
+    $lblHint.Location = New-Object System.Drawing.Point(145, 155)
+    $lblHint.Size = New-Object System.Drawing.Size(355, 18)
+    $lblHint.ForeColor = [System.Drawing.Color]::Gray
+
+    $chkDual = New-Object System.Windows.Forms.CheckBox
+    $chkDual.Text = T "启用可选双模型路由（Secondary）" "Enable optional dual-model routing (Secondary)"
+    $chkDual.Location = New-Object System.Drawing.Point(145, 178)
+    $chkDual.Size = New-Object System.Drawing.Size(355, 24)
+
+    $lblSec = New-Object System.Windows.Forms.Label
+    $lblSec.Text = T "副模型:" "Secondary Model:"
+    $lblSec.Location = New-Object System.Drawing.Point(20, 212)
+    $lblSec.Size = New-Object System.Drawing.Size(120, 22)
+
+    $txtSec = New-Object System.Windows.Forms.TextBox
+    $txtSec.Location = New-Object System.Drawing.Point(145, 210)
+    $txtSec.Size = New-Object System.Drawing.Size(355, 24)
+
+    $btnSave = New-Object System.Windows.Forms.Button
+    $btnSave.Text = T "保存设置" "Save Settings"
+    $btnSave.Location = New-Object System.Drawing.Point(145, 248)
+    $btnSave.Size = New-Object System.Drawing.Size(110, 30)
+
+    $btnDoc = New-Object System.Windows.Forms.Button
+    $btnDoc.Text = T "环境体检" "Run Doctor"
+    $btnDoc.Location = New-Object System.Drawing.Point(265, 248)
+    $btnDoc.Size = New-Object System.Drawing.Size(110, 30)
+
+    $btnRb = New-Object System.Windows.Forms.Button
+    $btnRb.Text = T "回滚 Hosts" "Rollback Hosts"
+    $btnRb.Location = New-Object System.Drawing.Point(385, 248)
+    $btnRb.Size = New-Object System.Drawing.Size(115, 30)
+
+    $txtOut = New-Object System.Windows.Forms.TextBox
+    $txtOut.Multiline = $true
+    $txtOut.ReadOnly = $true
+    $txtOut.ScrollBars = "Vertical"
+    $txtOut.Location = New-Object System.Drawing.Point(20, 292)
+    $txtOut.Size = New-Object System.Drawing.Size(480, 130)
+    $txtOut.Font = New-Object System.Drawing.Font("Consolas", 9)
+
+    $cmbProv.Add_SelectedIndexChanged({
+        $sel = $cmbProv.SelectedItem
+        foreach ($p in $Providers) {
+            if ($p.name -eq $sel) { $txtUrl.Text = $p.base_url }
+        }
+    })
+    $chkDual.Add_CheckedChanged({ $txtSec.Enabled = $chkDual.Checked })
+
+    $loadState = {
+        $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.ui import build_ui_state; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); ep=Path(r["ep"]); c=load_config(cp if cp.is_file() else None); print(json.dumps(build_ui_state(c,env_path=ep,trace_stats={},pool_stats={},route_status={})))'
+        $res = Invoke-PyJson $py @{ cp = $ConfigPath; ep = $EnvPath }
+        if ($res.code -eq 0 -and $res.out) {
+            $st = $res.out | ConvertFrom-Json
+            $cmbProv.SelectedItem = $st.provider
+            $txtUrl.Text = $st.base_url
+            $txtPri.Text = $st.primary_model
+            $chkDual.Checked = [bool]$st.dual_model_enabled
+            $txtSec.Text = $st.secondary_model
+            $txtSec.Enabled = $chkDual.Checked
+            if (-not $st.api_key_env) {
+                $lblHint.Text = T "当前提供商无需 API Key" "No API key required"
+            } elseif ($st.api_key_set) {
+                $lblHint.Text = (T "已配置: " "Configured: ") + "$($st.api_key_env) ($($st.api_key_hint))"
+            } else {
+                $lblHint.Text = (T "未配置: " "Not set: ") + "$($st.api_key_env)"
+            }
+        }
+    }
+
+    $btnSave.Add_Click({
+        $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.ui import apply_ui_config_update, build_ui_state; r=json.loads(sys.stdin.read()); cp=Path(r.pop("cp")); ep=Path(r.pop("ep")); c=load_config(cp if cp.is_file() else None); apply_ui_config_update(c,r,config_path=cp,env_path=ep); s=build_ui_state(c,env_path=ep,trace_stats={},pool_stats={},route_status={}); print(json.dumps({"status":"saved","api_key_set":s["api_key_set"],"api_key_hint":s["api_key_hint"]}))'
+        $res = Invoke-PyJson $py @{
+            cp = $ConfigPath
+            ep = $EnvPath
+            provider = [string]$cmbProv.SelectedItem
+            base_url = $txtUrl.Text.Trim()
+            primary_model = $txtPri.Text.Trim()
+            api_key = $txtKey.Text.Trim()
+            dual_model_enabled = $chkDual.Checked
+            secondary_model = $txtSec.Text.Trim()
+        }
+        $txtKey.Text = ""
+        if ($res.code -eq 0) {
+            & $loadState
+            $txtOut.Text = (T "已保存配置并写入本地 .env（密钥已脱敏）。`r`n" "Saved settings to local .env (masked).`r`n") + $res.out
+        } else {
+            $txtOut.Text = (T "保存失败：`r`n" "Save failed:`r`n") + $res.out + $res.err
+        }
+    })
+
+    $btnDoc.Add_Click({
+        $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.doctor import run_doctor; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); c=load_config(cp if cp.is_file() else None); print(json.dumps(run_doctor(c),indent=2))'
+        $res = Invoke-PyJson $py @{ cp = $ConfigPath }
+        $txtOut.Text = $res.out + $res.err
+    })
+
+    $btnRb.Add_Click({
+        $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.routes import TransactionalRouteManager; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); c=load_config(cp if cp.is_file() else None); m=TransactionalRouteManager(state_dir=c.routing.state_dir,hosts_file=c.routing.hosts_file,pf_anchor=c.routing.pf_anchor,pf_anchor_file=c.routing.pf_anchor_file,target_hosts=c.server.target_hosts,split_tls_port=c.server.split_tls_port,socks5_port=c.server.socks5_port,ca_cert_path=c.routing.ca_cert_path); print(json.dumps(m.rollback(dry_run=False),indent=2))'
+        $res = Invoke-PyJson $py @{ cp = $ConfigPath }
+        $txtOut.Text = $res.out + $res.err
+    })
+
+    $form.Controls.AddRange(@($lblProv, $cmbProv, $lblUrl, $txtUrl, $lblPri, $txtPri, $lblKey, $txtKey, $lblHint, $chkDual, $lblSec, $txtSec, $btnSave, $btnDoc, $btnRb, $txtOut))
+    & $loadState
+    [void]$form.ShowDialog()
+}
+
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    $UiUrl = "http://127.0.0.1:8765/ui"
-    Write-TrayLog "Starting Skydiving tray. RootDir=$RootDir"
+    Write-TrayLog "Starting Skydiving tray (v0.1.3). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application
-    $notify.Text = "Skydiving Control Panel"
+    $notify.Text = "Skydiving"
     $notify.Visible = $true
 
-    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    function Build-TrayMenu {
+        $menu = New-Object System.Windows.Forms.ContextMenuStrip
 
-    $miOpen = $menu.Items.Add("Open Control Panel (设置面板)")
-    $miOpen.Add_Click({ Start-Process $UiUrl })
+        $miStatus = $menu.Items.Add((T "状态：已就绪" "Status: Ready"))
+        $miStatus.Enabled = $false
+        $menu.Items.Add("-") | Out-Null
 
-    $miStart = $menu.Items.Add("Start Skydiving")
-    $miStart.Add_Click({
-        Start-Process -FilePath "python" -ArgumentList "-m", "skydiving", "ui" -WorkingDirectory $RootDir
-    })
+        $miSettings = $menu.Items.Add((T "设置与密钥…" "Settings & API Key…"))
+        $miSettings.Add_Click({ Show-SettingsDialog })
 
-    $miStop = $menu.Items.Add("Stop & Rollback")
-    $miStop.Add_Click({
-        Start-Process -FilePath "python" -ArgumentList "-m", "skydiving", "down", "--apply" -WorkingDirectory $RootDir
-    })
+        $miStart = $menu.Items.Add((T "启动" "Start"))
+        $miStart.Add_Click({
+            Start-Process -FilePath "python" -ArgumentList "-m", "skydiving", "--config", $ConfigPath, "up", "--apply" -WorkingDirectory $RootDir
+        })
 
-    $miDoc = $menu.Items.Add("Run Doctor")
-    $miDoc.Add_Click({
-        Start-Process -FilePath "powershell" -ArgumentList "-NoExit", "-File", (Join-Path $ScriptDir "doctor_windows.ps1")
-    })
+        $miStop = $menu.Items.Add((T "停止并回滚" "Stop & Rollback"))
+        $miStop.Add_Click({
+            Start-Process -FilePath "python" -ArgumentList "-m", "skydiving", "--config", $ConfigPath, "down", "--apply" -WorkingDirectory $RootDir
+        })
 
-    $miUpdate = $menu.Items.Add("Check for Updates / 一键更新")
-    $miUpdate.Add_Click({
-        Start-Process -FilePath "powershell" -ArgumentList "-NoExit", "-Command", "python -m skydiving update --apply" -WorkingDirectory $RootDir
-    })
+        $miUpdate = $menu.Items.Add((T "检查更新" "Check for Updates"))
+        $miUpdate.Add_Click({
+            Start-Process -FilePath "powershell" -ArgumentList "-NoExit", "-Command", "python -m skydiving update --apply" -WorkingDirectory $RootDir
+        })
 
-    $menu.Items.Add("-") | Out-Null
-    $miExit = $menu.Items.Add("Exit")
-    $miExit.Add_Click({
-        $notify.Visible = $false
-        $notify.Dispose()
-        [System.Windows.Forms.Application]::Exit()
-    })
+        $miDoc = $menu.Items.Add((T "环境体检" "Doctor"))
+        $miDoc.Add_Click({
+            Start-Process -FilePath "powershell" -ArgumentList "-NoExit", "-File", (Join-Path $ScriptDir "doctor_windows.ps1")
+        })
 
-    $notify.ContextMenuStrip = $menu
-    $notify.Add_DoubleClick({ Start-Process $UiUrl })
-    $notify.ShowBalloonTip(3000, "Skydiving", "系统托盘已启动，右键图标打开控制面板。", [System.Windows.Forms.ToolTipIcon]::Info)
+        $miLang = New-Object System.Windows.Forms.ToolStripMenuItem((T "语言 / Language" "Language / 语言"))
+        $miZh = New-Object System.Windows.Forms.ToolStripMenuItem("中文")
+        $miZh.Checked = ($script:Lang -eq "zh")
+        $miZh.Add_Click({ $script:Lang = "zh"; Set-Language "zh"; Build-TrayMenu })
+        $miEn = New-Object System.Windows.Forms.ToolStripMenuItem("English")
+        $miEn.Checked = ($script:Lang -eq "en")
+        $miEn.Add_Click({ $script:Lang = "en"; Set-Language "en"; Build-TrayMenu })
+        [void]$miLang.DropDownItems.Add($miZh)
+        [void]$miLang.DropDownItems.Add($miEn)
+        [void]$menu.Items.Add($miLang)
+
+        $miLog = $menu.Items.Add((T "查看日志" "Open Log"))
+        $miLog.Add_Click({ Start-Process $LogFile })
+
+        $menu.Items.Add("-") | Out-Null
+        $miExit = $menu.Items.Add((T "退出" "Quit"))
+        $miExit.Add_Click({
+            $notify.Visible = $false
+            $notify.Dispose()
+            [System.Windows.Forms.Application]::Exit()
+        })
+
+        $notify.ContextMenuStrip = $menu
+    }
+
+    Build-TrayMenu
+    $notify.Add_DoubleClick({ Show-SettingsDialog })
+    $notify.ShowBalloonTip(3000, "Skydiving", (T "系统托盘已启动，右键图标打开设置与控制菜单。" "Tray started. Right-click icon for Settings & controls."), [System.Windows.Forms.ToolTipIcon]::Info)
     Write-TrayLog "Tray icon initialized."
     [System.Windows.Forms.Application]::Run()
 } catch {
     $err = $_.Exception.Message
     Write-TrayLog "ERROR: $err"
-    [System.Windows.Forms.MessageBox]::Show("Skydiving Tray 启动失败: $err`n日志: $LogFile", "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    [System.Windows.Forms.MessageBox]::Show("Skydiving Tray error: $err`nLog: $LogFile", "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
     exit 1
 }

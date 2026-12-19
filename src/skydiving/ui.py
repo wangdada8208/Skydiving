@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .config import SkydivingConfig
+from .config import SkydivingConfig, parse_realtime_url
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -143,6 +143,7 @@ def write_toml_config(path: Path, cfg: SkydivingConfig) -> None:
         f"voice_mode = {_q(cfg.realtime.voice_mode)}",
         f"upstream_url = {_q(cfg.realtime.upstream_url)}",
         f"api_key_env = {_q(cfg.realtime.api_key_env)}",
+        f"model = {_q(cfg.realtime.model)}",
     ]
     for pname, p in cfg.providers.items():
         lines += [
@@ -195,6 +196,8 @@ def build_ui_state(
         "secondary_model": cfg.dual_model.secondary.model,
         "voice_mode": cfg.realtime.voice_mode,
         "realtime_upstream_url": cfg.realtime.upstream_url,
+        "realtime_model": cfg.realtime.model or parse_realtime_url(cfg.realtime.upstream_url)["model"],
+        "realtime_parsed": parse_realtime_url(cfg.realtime.upstream_url),
         "realtime_api_key_env": rt_env_name,
         "realtime_api_key_set": bool(rt_raw_key),
         "realtime_api_key_hint": mask_secret(rt_raw_key),
@@ -241,6 +244,8 @@ def apply_ui_config_update(
             cfg.realtime.voice_mode = vm
     if "realtime_upstream_url" in body:
         cfg.realtime.upstream_url = str(body["realtime_upstream_url"]).strip()
+    if "realtime_model" in body:
+        cfg.realtime.model = str(body["realtime_model"]).strip()
     if "realtime_api_key_env" in body:
         rke = str(body["realtime_api_key_env"]).strip()
         if rke:

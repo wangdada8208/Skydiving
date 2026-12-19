@@ -88,6 +88,32 @@ class TestRealtimeConfig(unittest.TestCase):
         self.assertEqual(st2, 200)
         self.assertEqual(seen_hdrs.get("Authorization"), "Bearer rt-bearer-token")
 
+    def test_build_and_parse_realtime_url_presets(self) -> None:
+        from skydiving.config import build_realtime_url, parse_realtime_url
+
+        # Beijing workspace ID
+        u_cn_id = build_realtime_url("bailian_cn", "llm-abc123", "qwen3.8-omni-flash-realtime")
+        self.assertEqual(u_cn_id, "https://llm-abc123.cn-beijing.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime")
+        self.assertEqual(parse_realtime_url(u_cn_id), {
+            "preset": "bailian_cn",
+            "host": "llm-abc123.cn-beijing.maas.aliyuncs.com",
+            "model": "qwen3.8-omni-flash-realtime",
+        })
+
+        # Singapore full host
+        u_sg_host = build_realtime_url("bailian_intl", "https://llm-xyz.ap-southeast-1.maas.aliyuncs.com/", "qwen3.5-omni-plus-realtime")
+        self.assertEqual(u_sg_host, "https://llm-xyz.ap-southeast-1.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.5-omni-plus-realtime")
+        self.assertEqual(parse_realtime_url(u_sg_host), {
+            "preset": "bailian_intl",
+            "host": "llm-xyz.ap-southeast-1.maas.aliyuncs.com",
+            "model": "qwen3.5-omni-plus-realtime",
+        })
+
+        # Custom passthrough
+        u_custom = build_realtime_url("custom", "ignored", "ignored", custom_url="https://my-agent.example/realtime/sd")
+        self.assertEqual(u_custom, "https://my-agent.example/realtime/sd")
+        self.assertEqual(parse_realtime_url(u_custom)["preset"], "custom")
+
 
 if __name__ == "__main__":
     unittest.main()

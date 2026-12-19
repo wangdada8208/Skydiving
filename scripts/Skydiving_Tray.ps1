@@ -79,7 +79,7 @@ function Invoke-PyJson([string]$code, [hashtable]$payload) {
 function Show-SettingsDialog {
     $form = New-Object System.Windows.Forms.Form
     $form.Text = T "Skydiving 设置与密钥" "Skydiving Settings & API Key"
-    $form.Size = New-Object System.Drawing.Size(540, 580)
+    $form.Size = New-Object System.Drawing.Size(540, 690)
     $form.StartPosition = "CenterScreen"
     $form.FormBorderStyle = "FixedDialog"
     $form.MaximizeBox = $false
@@ -153,45 +153,97 @@ function Show-SettingsDialog {
     $cmbVoiceMode.Location = New-Object System.Drawing.Point(145, 244)
     $cmbVoiceMode.Size = New-Object System.Drawing.Size(355, 24)
 
+    $lblVoicePreset = New-Object System.Windows.Forms.Label
+    $lblVoicePreset.Text = T "语音服务:" "Voice Preset:"
+    $lblVoicePreset.Location = New-Object System.Drawing.Point(20, 280)
+    $lblVoicePreset.Size = New-Object System.Drawing.Size(120, 22)
+
+    $cmbVoicePreset = New-Object System.Windows.Forms.ComboBox
+    $cmbVoicePreset.DropDownStyle = "DropDownList"
+    @((T "自定义 WebRTC URL" "Custom WebRTC URL"), (T "阿里云百炼（北京）" "Alibaba Cloud Bailian (Beijing)"), (T "阿里云百炼（新加坡）" "Alibaba Cloud Bailian (Singapore)")) | ForEach-Object { [void]$cmbVoicePreset.Items.Add($_) }
+    $cmbVoicePreset.SelectedIndex = 0
+    $cmbVoicePreset.Location = New-Object System.Drawing.Point(145, 278)
+    $cmbVoicePreset.Size = New-Object System.Drawing.Size(355, 24)
+
+    $lblRtHost = New-Object System.Windows.Forms.Label
+    $lblRtHost.Text = T "业务空间/Host:" "Workspace / Host:"
+    $lblRtHost.Location = New-Object System.Drawing.Point(20, 314)
+    $lblRtHost.Size = New-Object System.Drawing.Size(120, 22)
+
+    $txtRtHost = New-Object System.Windows.Forms.TextBox
+    $txtRtHost.Location = New-Object System.Drawing.Point(145, 312)
+    $txtRtHost.Size = New-Object System.Drawing.Size(355, 24)
+
+    $lblVoiceModel = New-Object System.Windows.Forms.Label
+    $lblVoiceModel.Text = T "语音模型:" "Voice Model:"
+    $lblVoiceModel.Location = New-Object System.Drawing.Point(20, 348)
+    $lblVoiceModel.Size = New-Object System.Drawing.Size(120, 22)
+
+    $cmbVoiceModel = New-Object System.Windows.Forms.ComboBox
+    $cmbVoiceModel.DropDownStyle = "DropDown"
+    @("qwen3.8-omni-flash-realtime", "qwen3.5-omni-plus-realtime", "qwen-omni-turbo-realtime") | ForEach-Object { [void]$cmbVoiceModel.Items.Add($_) }
+    $cmbVoiceModel.Location = New-Object System.Drawing.Point(145, 346)
+    $cmbVoiceModel.Size = New-Object System.Drawing.Size(355, 24)
+
     $lblRtUrl = New-Object System.Windows.Forms.Label
     $lblRtUrl.Text = T "实时语音 URL:" "Realtime URL:"
-    $lblRtUrl.Location = New-Object System.Drawing.Point(20, 280)
+    $lblRtUrl.Location = New-Object System.Drawing.Point(20, 382)
     $lblRtUrl.Size = New-Object System.Drawing.Size(120, 22)
 
     $txtRtUrl = New-Object System.Windows.Forms.TextBox
-    $txtRtUrl.Location = New-Object System.Drawing.Point(145, 278)
+    $txtRtUrl.Location = New-Object System.Drawing.Point(145, 380)
     $txtRtUrl.Size = New-Object System.Drawing.Size(355, 24)
 
     $lblRtKey = New-Object System.Windows.Forms.Label
     $lblRtKey.Text = T "实时语音密钥:" "Realtime Key:"
-    $lblRtKey.Location = New-Object System.Drawing.Point(20, 314)
+    $lblRtKey.Location = New-Object System.Drawing.Point(20, 416)
     $lblRtKey.Size = New-Object System.Drawing.Size(120, 22)
 
     $txtRtKey = New-Object System.Windows.Forms.TextBox
     $txtRtKey.UseSystemPasswordChar = $true
-    $txtRtKey.Location = New-Object System.Drawing.Point(145, 312)
+    $txtRtKey.Location = New-Object System.Drawing.Point(145, 414)
     $txtRtKey.Size = New-Object System.Drawing.Size(355, 24)
+
+    $updateRtPreview = {
+        $idx = $cmbVoicePreset.SelectedIndex
+        if ($idx -eq 0) {
+            $txtRtHost.Enabled = $false; $cmbVoiceModel.Enabled = $false; $txtRtUrl.ReadOnly = $false
+            return
+        }
+        $txtRtHost.Enabled = $true; $cmbVoiceModel.Enabled = $true; $txtRtUrl.ReadOnly = $true
+        $region = if ($idx -eq 1) { "cn-beijing" } else { "ap-southeast-1" }
+        $raw = $txtRtHost.Text.Trim() -replace '^(https?|wss?)://', ''
+        $raw = ($raw -split '/|\?')[0].TrimEnd('.')
+        if (-not $raw) { $txtRtUrl.Text = ""; return }
+        $h = if ($raw.ToLower().Contains(".maas.aliyuncs.com")) { $raw } else { "$raw.$region.maas.aliyuncs.com" }
+        $m = $cmbVoiceModel.Text.Trim()
+        $txtRtUrl.Text = if ($m) { "https://$h/api/v1/webrtc/realtime?model=$([uri]::EscapeDataString($m))" } else { "https://$h/api/v1/webrtc/realtime" }
+    }
+    $cmbVoicePreset.Add_SelectedIndexChanged($updateRtPreview)
+    $txtRtHost.Add_TextChanged($updateRtPreview)
+    $cmbVoiceModel.Add_TextChanged($updateRtPreview)
+    $cmbVoiceModel.Add_SelectedIndexChanged($updateRtPreview)
 
     $btnSave = New-Object System.Windows.Forms.Button
     $btnSave.Text = T "保存设置" "Save Settings"
-    $btnSave.Location = New-Object System.Drawing.Point(145, 350)
+    $btnSave.Location = New-Object System.Drawing.Point(145, 456)
     $btnSave.Size = New-Object System.Drawing.Size(110, 30)
 
     $btnDoc = New-Object System.Windows.Forms.Button
     $btnDoc.Text = T "环境体检" "Run Doctor"
-    $btnDoc.Location = New-Object System.Drawing.Point(265, 350)
+    $btnDoc.Location = New-Object System.Drawing.Point(265, 456)
     $btnDoc.Size = New-Object System.Drawing.Size(110, 30)
 
     $btnRb = New-Object System.Windows.Forms.Button
     $btnRb.Text = T "回滚 Hosts" "Rollback Hosts"
-    $btnRb.Location = New-Object System.Drawing.Point(385, 350)
+    $btnRb.Location = New-Object System.Drawing.Point(385, 456)
     $btnRb.Size = New-Object System.Drawing.Size(115, 30)
 
     $txtOut = New-Object System.Windows.Forms.TextBox
     $txtOut.Multiline = $true
     $txtOut.ReadOnly = $true
     $txtOut.ScrollBars = "Vertical"
-    $txtOut.Location = New-Object System.Drawing.Point(20, 392)
+    $txtOut.Location = New-Object System.Drawing.Point(20, 498)
     $txtOut.Size = New-Object System.Drawing.Size(480, 130)
     $txtOut.Font = New-Object System.Drawing.Font("Consolas", 9)
 
@@ -216,6 +268,13 @@ function Show-SettingsDialog {
             $txtSec.Enabled = $chkDual.Checked
             if ($st.voice_mode) { $cmbVoiceMode.SelectedItem = [string]$st.voice_mode }
             $txtRtUrl.Text = [string]$st.realtime_upstream_url
+            if ($st.realtime_parsed) {
+                $p = [string]$st.realtime_parsed.preset
+                $cmbVoicePreset.SelectedIndex = if ($p -eq "bailian_cn") { 1 } elseif ($p -eq "bailian_intl") { 2 } else { 0 }
+                $txtRtHost.Text = [string]$st.realtime_parsed.host
+            }
+            if ($st.realtime_model) { $cmbVoiceModel.Text = [string]$st.realtime_model }
+            & $updateRtPreview
             if (-not $st.api_key_env) {
                 $lblHint.Text = T "当前提供商无需 API Key" "No API key required"
             } elseif ($st.api_key_set) {
@@ -239,6 +298,7 @@ function Show-SettingsDialog {
             secondary_model = $txtSec.Text.Trim()
             voice_mode = [string]$cmbVoiceMode.SelectedItem
             realtime_upstream_url = $txtRtUrl.Text.Trim()
+            realtime_model = $cmbVoiceModel.Text.Trim()
             realtime_api_key = $txtRtKey.Text.Trim()
         }
         $txtKey.Text = ""
@@ -263,14 +323,14 @@ function Show-SettingsDialog {
         $txtOut.Text = $res.out + $res.err
     })
 
-    $form.Controls.AddRange(@($lblProv, $cmbProv, $lblUrl, $txtUrl, $lblPri, $txtPri, $lblKey, $txtKey, $lblHint, $chkDual, $lblSec, $txtSec, $lblVoiceMode, $cmbVoiceMode, $lblRtUrl, $txtRtUrl, $lblRtKey, $txtRtKey, $btnSave, $btnDoc, $btnRb, $txtOut))
+    $form.Controls.AddRange(@($lblProv, $cmbProv, $lblUrl, $txtUrl, $lblPri, $txtPri, $lblKey, $txtKey, $lblHint, $chkDual, $lblSec, $txtSec, $lblVoiceMode, $cmbVoiceMode, $lblVoicePreset, $cmbVoicePreset, $lblRtHost, $txtRtHost, $lblVoiceModel, $cmbVoiceModel, $lblRtUrl, $txtRtUrl, $lblRtKey, $txtRtKey, $btnSave, $btnDoc, $btnRb, $txtOut))
     & $loadState
     [void]$form.ShowDialog()
 }
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.2.1). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v0.2.2). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application

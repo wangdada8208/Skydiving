@@ -121,11 +121,67 @@ class TraceConfig:
     redact_secrets: bool = True
 
 
+REALTIME_VOICE_MODEL_PRESETS = (
+    "qwen3.8-omni-flash-realtime",
+    "qwen3.5-omni-plus-realtime",
+    "qwen-omni-turbo-realtime",
+)
+
+
+def build_realtime_url(
+    preset: str,
+    host_or_workspace: str,
+    model: str,
+    custom_url: str = "",
+) -> str:
+    """Build a WebRTC realtime upstream URL from preset + workspace/host + model."""
+    from urllib.parse import quote
+
+    p = (preset or "custom").strip().lower()
+    if p == "custom":
+        return (custom_url or "").strip()
+    region = {"bailian_cn": "cn-beijing", "bailian_intl": "ap-southeast-1"}.get(p)
+    if not region:
+        return (custom_url or "").strip()
+    raw = (host_or_workspace or "").strip()
+    for prefix in ("https://", "http://", "wss://", "ws://"):
+        if raw.lower().startswith(prefix):
+            raw = raw[len(prefix):]
+    raw = raw.split("/", 1)[0].split("?", 1)[0].strip().rstrip(".")
+    if not raw:
+        return ""
+    host = raw if ".maas.aliyuncs.com" in raw.lower() else f"{raw}.{region}.maas.aliyuncs.com"
+    m = (model or "").strip()
+    if m:
+        return f"https://{host}/api/v1/webrtc/realtime?model={quote(m, safe='-_.')}"
+    return f"https://{host}/api/v1/webrtc/realtime"
+
+
+def parse_realtime_url(upstream_url: str) -> dict[str, str]:
+    """Reverse-parse an existing Bailian WebRTC realtime URL into preset/host/model."""
+    from urllib.parse import parse_qs, urlsplit
+
+    raw = (upstream_url or "").strip()
+    if not raw:
+        return {"preset": "custom", "host": "", "model": ""}
+    sp = urlsplit(raw)
+    host = (sp.hostname or "").strip().lower()
+    qs = parse_qs(sp.query)
+    model = (qs.get("model", [""])[0] or "").strip()
+    if sp.path.rstrip("/") == "/api/v1/webrtc/realtime":
+        if host.endswith(".cn-beijing.maas.aliyuncs.com"):
+            return {"preset": "bailian_cn", "host": host, "model": model}
+        if host.endswith(".ap-southeast-1.maas.aliyuncs.com"):
+            return {"preset": "bailian_intl", "host": host, "model": model}
+    return {"preset": "custom", "host": "", "model": model}
+
+
 @dataclass(slots=True)
 class RealtimeConfig:
     upstream_url: str = ""
     voice_mode: str = "auto"  # off | auto | webrtc_upstream
     api_key_env: str = "SKYDIVING_REALTIME_API_KEY"
+    model: str = ""
 
     def resolve_api_key(self, primary_key_env: str = "", env: Mapping[str, str] | None = None) -> str:
         source = os.environ if env is None else env
@@ -234,6 +290,7 @@ class SkydivingConfig:
                 "upstream_url": self.realtime.upstream_url,
                 "voice_mode": self.realtime.voice_mode,
                 "api_key_env": self.realtime.api_key_env,
+                "model": self.realtime.model,
             },
             "providers": {
                 n: {
@@ -413,7 +470,7 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
     if tr := raw.get("trace"):
         _copy_fields(cfg.trace, tr, {"enabled": bool, "dir": str, "max_sessions": int, "redact_secrets": bool})
     if rt := raw.get("realtime"):
-        _copy_fields(cfg.realtime, rt, {"upstream_url": str, "voice_mode": str, "api_key_env": str})
+        _copy_fields(cfg.realtime, rt, {"upstream_url": str, "voice_mode": str, "api_key_env": str, "model": str})
     for name, praw in (raw.get("providers") or {}).items():
         ex = cfg.providers.get(name)
         cfg.providers[name] = ProviderConfig(
@@ -431,6 +488,8 @@ def _apply_env(cfg: SkydivingConfig, env: dict[str, str]) -> None:
         cfg.realtime.upstream_url = v.strip()
     if v := env.get("SKYDIVING_VOICE_MODE"):
         cfg.realtime.voice_mode = v.strip()
+    if v := env.get("SKYDIVING_REALTIME_MODEL"):
+        cfg.realtime.model = v.strip()
     mapping: tuple[tuple[str, Any, str, Any], ...] = (
         ("SKYDIVING_HOST", cfg.server, "host", str.strip),
         ("SKYDIVING_PORT", cfg.server, "port", int),

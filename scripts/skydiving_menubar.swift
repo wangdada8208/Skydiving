@@ -123,7 +123,7 @@ private func resolveUserConfigPaths(appRoot: String) -> (configPath: String, env
     )
 }
 
-final class SettingsWindowController: NSObject, NSWindowDelegate {
+final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NSComboBoxDelegate {
     let window: NSWindow
     private let appRoot: String
     private var lang: String
@@ -136,6 +136,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let lblKeyHint = NSTextField(labelWithString: "")
     private let lblSecondary = NSTextField(labelWithString: "")
     private let lblVoiceMode = NSTextField(labelWithString: "")
+    private let lblVoicePreset = NSTextField(labelWithString: "")
+    private let lblRealtimeHost = NSTextField(labelWithString: "")
+    private let lblVoiceModel = NSTextField(labelWithString: "")
     private let lblRealtimeURL = NSTextField(labelWithString: "")
     private let lblRealtimeKey = NSTextField(labelWithString: "")
     private let lblRealtimeKeyHint = NSTextField(labelWithString: "")
@@ -147,6 +150,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let chkDual = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let txtSecondary = NSTextField()
     private let popVoiceMode = NSPopUpButton()
+    private let popVoicePreset = NSPopUpButton()
+    private let txtRealtimeHost = NSTextField()
+    private let cmbVoiceModel = NSComboBox()
     private let txtRealtimeURL = NSTextField()
     private let txtRealtimeKey = NSSecureTextField()
 
@@ -160,7 +166,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.lang = lang
         self.onStatusChange = onStatusChange
 
-        let rect = NSRect(x: 0, y: 0, width: 540, height: 610)
+        let rect = NSRect(x: 0, y: 0, width: 540, height: 720)
         self.window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -191,11 +197,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         chkDual.target = self
         chkDual.action = #selector(dualToggled)
 
-        for tf in [txtBaseURL, txtPrimary, txtApiKey, txtSecondary, txtRealtimeURL, txtRealtimeKey] {
+        for tf in [txtBaseURL, txtPrimary, txtApiKey, txtSecondary, txtRealtimeHost, txtRealtimeURL, txtRealtimeKey] {
             tf.isEditable = true
             tf.isSelectable = true
         }
         popVoiceMode.addItems(withTitles: ["auto", "webrtc_upstream", "off"])
+        popVoicePreset.target = self
+        popVoicePreset.action = #selector(voicePresetChanged)
+        txtRealtimeHost.target = self
+        txtRealtimeHost.action = #selector(updateRealtimeURLPreview)
+        txtRealtimeHost.delegate = self
+        cmbVoiceModel.isEditable = true
+        cmbVoiceModel.isSelectable = true
+        cmbVoiceModel.usesDataSource = false
+        cmbVoiceModel.addItems(withObjectValues: [
+            "qwen3.8-omni-flash-realtime",
+            "qwen3.5-omni-plus-realtime",
+            "qwen-omni-turbo-realtime",
+        ])
+        cmbVoiceModel.delegate = self
+        cmbVoiceModel.target = self
+        cmbVoiceModel.action = #selector(updateRealtimeURLPreview)
         txtRealtimeURL.placeholderString = "https://your-realtime-server.example/realtime/sd"
         lblRealtimeKeyHint.textColor = .secondaryLabelColor
         lblRealtimeKeyHint.font = NSFont.systemFont(ofSize: 11)
@@ -221,7 +243,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let leftX: CGFloat = 24
         let fieldX: CGFloat = 156
         let fieldW: CGFloat = 356
-        var y: CGFloat = 560
+        var y: CGFloat = 670
 
         func placeRow(_ label: NSTextField, _ control: NSView, height: CGFloat = 24) {
             label.frame = NSRect(x: leftX, y: y + 2, width: 124, height: 20)
@@ -248,6 +270,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         placeRow(lblSecondary, txtSecondary)
 
         placeRow(lblVoiceMode, popVoiceMode)
+        placeRow(lblVoicePreset, popVoicePreset)
+        placeRow(lblRealtimeHost, txtRealtimeHost)
+        placeRow(lblVoiceModel, cmbVoiceModel)
         placeRow(lblRealtimeURL, txtRealtimeURL)
         placeRow(lblRealtimeKey, txtRealtimeKey)
         lblRealtimeKeyHint.frame = NSRect(x: fieldX, y: y + 16, width: fieldW, height: 18)
@@ -283,6 +308,21 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         chkDual.title = t("启用可选双模型路由（Secondary）", "Enable optional dual-model routing (Secondary)")
         lblSecondary.stringValue = t("副模型:", "Secondary Model:")
         lblVoiceMode.stringValue = t("语音模式:", "Voice Mode:")
+        lblVoicePreset.stringValue = t("语音服务:", "Voice Preset:")
+        let prevIdx = popVoicePreset.indexOfSelectedItem
+        popVoicePreset.removeAllItems()
+        popVoicePreset.addItems(withTitles: [
+            t("自定义 WebRTC URL", "Custom WebRTC URL"),
+            t("阿里云百炼（北京）", "Alibaba Cloud Bailian (Beijing)"),
+            t("阿里云百炼（新加坡）", "Alibaba Cloud Bailian (Singapore)"),
+        ])
+        if prevIdx >= 0 && prevIdx < popVoicePreset.numberOfItems {
+            popVoicePreset.selectItem(at: prevIdx)
+        }
+        lblRealtimeHost.stringValue = t("业务空间/Host:", "Workspace / Host:")
+        txtRealtimeHost.placeholderString = t("llm-xxx 或完整 *.maas.aliyuncs.com 域名", "llm-xxx or full *.maas.aliyuncs.com host")
+        lblVoiceModel.stringValue = t("语音模型:", "Voice Model:")
+        cmbVoiceModel.placeholderString = t("选择或输入模型 ID", "Pick or type model ID")
         lblRealtimeURL.stringValue = t("实时语音 URL:", "Realtime URL:")
         lblRealtimeKey.stringValue = t("实时语音密钥:", "Realtime Key:")
         txtRealtimeKey.placeholderString = t("可选；留空保持不变或复用主密钥", "Optional; blank keeps current or reuses primary")
@@ -384,6 +424,23 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             popVoiceMode.selectItem(withTitle: vm)
         }
         txtRealtimeURL.stringValue = (st["realtime_upstream_url"] as? String) ?? ""
+        let parsed = st["realtime_parsed"] as? [String: Any]
+        let pKey = (parsed?["preset"] as? String) ?? "custom"
+        let pHost = (parsed?["host"] as? String) ?? ""
+        let pModel = (st["realtime_model"] as? String) ?? ((parsed?["model"] as? String) ?? "")
+        if pKey == "bailian_cn" {
+            popVoicePreset.selectItem(at: 1)
+        } else if pKey == "bailian_intl" {
+            popVoicePreset.selectItem(at: 2)
+        } else {
+            popVoicePreset.selectItem(at: 0)
+        }
+        txtRealtimeHost.stringValue = pHost
+        cmbVoiceModel.stringValue = pModel
+        let isCustom = (pKey == "custom")
+        txtRealtimeHost.isEnabled = !isCustom
+        cmbVoiceModel.isEnabled = !isCustom
+        txtRealtimeURL.isEditable = isCustom
         let rtEnv = (st["realtime_api_key_env"] as? String) ?? "SKYDIVING_REALTIME_API_KEY"
         let rtSet = (st["realtime_api_key_set"] as? Bool) ?? false
         let rtHint = (st["realtime_api_key_hint"] as? String) ?? ""
@@ -405,6 +462,69 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         txtSecondary.isEnabled = (chkDual.state == .on)
     }
 
+    private func selectedVoicePresetKey() -> String {
+        switch popVoicePreset.indexOfSelectedItem {
+        case 1: return "bailian_cn"
+        case 2: return "bailian_intl"
+        default: return "custom"
+        }
+    }
+
+    private func buildBailianURL(preset: String, hostOrID: String, model: String) -> String {
+        let region = (preset == "bailian_cn") ? "cn-beijing" : "ap-southeast-1"
+        var raw = hostOrID.trimmingCharacters(in: .whitespacesAndNewlines)
+        for pfx in ["https://", "http://", "wss://", "ws://"] {
+            if raw.lowercased().hasPrefix(pfx) {
+                raw = String(raw.dropFirst(pfx.count))
+            }
+        }
+        if let slash = raw.firstIndex(of: "/") { raw = String(raw[..<slash]) }
+        if let q = raw.firstIndex(of: "?") { raw = String(raw[..<q]) }
+        while raw.hasSuffix(".") { raw.removeLast() }
+        if raw.isEmpty { return "" }
+        let host = raw.lowercased().contains(".maas.aliyuncs.com") ? raw : "\(raw).\(region).maas.aliyuncs.com"
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if m.isEmpty {
+            return "https://\(host)/api/v1/webrtc/realtime"
+        }
+        let enc = m.addingPercentEncoding(withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? m
+        return "https://\(host)/api/v1/webrtc/realtime?model=\(enc)"
+    }
+
+    @objc private func voicePresetChanged() {
+        let key = selectedVoicePresetKey()
+        let isCustom = (key == "custom")
+        txtRealtimeHost.isEnabled = !isCustom
+        cmbVoiceModel.isEnabled = !isCustom
+        txtRealtimeURL.isEditable = isCustom
+        if !isCustom && cmbVoiceModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            cmbVoiceModel.stringValue = "qwen3.8-omni-flash-realtime"
+        }
+        updateRealtimeURLPreview()
+    }
+
+    @objc private func updateRealtimeURLPreview() {
+        let key = selectedVoicePresetKey()
+        if key == "custom" { return }
+        txtRealtimeURL.stringValue = buildBailianURL(
+            preset: key,
+            hostOrID: txtRealtimeHost.stringValue,
+            model: cmbVoiceModel.stringValue
+        )
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if let tf = obj.object as? NSControl, (tf === txtRealtimeHost || tf === cmbVoiceModel) {
+            updateRealtimeURLPreview()
+        }
+    }
+
+    func comboBoxSelectionDidChange(_ notification: Notification) {
+        if let cb = notification.object as? NSComboBox, cb === cmbVoiceModel {
+            DispatchQueue.main.async { self.updateRealtimeURLPreview() }
+        }
+    }
+
     @objc private func saveClicked() {
         let paths = resolveUserConfigPaths(appRoot: appRoot)
         let payload: [String: Any] = [
@@ -418,6 +538,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             "secondary_model": txtSecondary.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
             "voice_mode": popVoiceMode.titleOfSelectedItem ?? "auto",
             "realtime_upstream_url": txtRealtimeURL.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            "realtime_model": cmbVoiceModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
             "realtime_api_key": txtRealtimeKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
         let pyScript = """
@@ -512,7 +633,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.2.1). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.2.2). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -973,7 +1094,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.2.1"
+        return "0.2.2"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

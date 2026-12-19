@@ -330,15 +330,27 @@ class TestWindowsPlatform(unittest.TestCase):
             # Now generate cleanly and verify create_ssl_context_for_host negotiates http/1.1 ALPN
             srv_ctx = create_ssl_context_for_host("chatgpt.com", ca_p)
             ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ls.settimeout(5.0)
             ls.bind(("127.0.0.1", 0))
             ls.listen(1)
             port = int(ls.getsockname()[1])
             negotiated: list[str | None] = []
+            server_errors: list[BaseException] = []
 
             def _accept() -> None:
-                c, _ = ls.accept()
-                with srv_ctx.wrap_socket(c, server_side=True) as ts:
-                    negotiated.append(ts.selected_alpn_protocol())
+                try:
+                    c, _ = ls.accept()
+                    with c:
+                        c.settimeout(5.0)
+                        with srv_ctx.wrap_socket(c, server_side=True) as ts:
+                            negotiated.append(ts.selected_alpn_protocol())
+                            # Complete a bidirectional exchange so TLS 1.3 post-handshake
+                            # NewSessionTicket records are flushed and drained before close
+                            # (prevents WinError 10053 TCP RST abort on Windows loopback).
+                            if ts.recv(16):
+                                ts.sendall(b"pong")
+                except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                    server_errors.append(exc)
 
             t = threading.Thread(target=_accept, daemon=True)
             t.start()
@@ -348,9 +360,12 @@ class TestWindowsPlatform(unittest.TestCase):
                 with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw:
                     with cli_ctx.wrap_socket(raw, server_hostname="chatgpt.com") as ts:
                         self.assertEqual(ts.selected_alpn_protocol(), "http/1.1")
+                        ts.sendall(b"ping")
+                        self.assertEqual(ts.recv(16), b"pong")
             finally:
                 ls.close()
-                t.join(timeout=2.0)
+                t.join(timeout=5.0)
+            self.assertEqual(server_errors, [])
             self.assertEqual(negotiated, ["http/1.1"])
 
     def test_doctor_and_e2e_check_verify_ca_trust_on_windows_and_linux(self) -> None:

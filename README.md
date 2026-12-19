@@ -5,6 +5,17 @@
 > 核心原则：**零二进制补丁（Zero Binary Patching）**——保留官方 `Skydive.app` 外壳不变，通过干净的代理/控制层替换后端 AI 模型，让你自由接入**任意自定义模型与提供商**（不绑定任何特定厂商或默认模型）。  
 > 独立 MIT 开源项目，参考并改进了 [`OpenGCUA/SkyBridge`](https://github.com/OpenGCUA/SkyBridge) 的架构痛点。
 
+## 控制面板与状态栏小工具（免手改 TOML / `.env`）
+
+- **跨平台本地设置面板（推荐，零依赖）**：
+  ```bash
+  export PYTHONPATH=src
+  python3 -m skydiving ui
+  ```
+  自动启动本地 `127.0.0.1` 服务并打开浏览器 `http://127.0.0.1:8765/ui`，可直接切换提供商、编辑 `base_url` / 主副模型、以密码框写入 API Key（仅存入本地 `.env`，POSIX 权限 `0600`，永不回显明文），并一键运行诊断或回滚 `hosts`。
+- **Windows 系统托盘图标**：双击 `scripts\Start_Tray.cmd`（基于内置 PowerShell `NotifyIcon`，无需安装依赖）。
+- **macOS 菜单栏图标**：双击 `scripts/Skydiving_Tray.command`（自动用系统自带 `swiftc` 编译 `scripts/skydiving_menubar.swift`；无 `swiftc` 时自动回退到浏览器控制面板）。
+
 ## 一键启动 / 停止（双击即用）
 
 不想手动逐条配置证书、`hosts` 和启动命令？直接双击对应平台启动器，或运行一条命令：

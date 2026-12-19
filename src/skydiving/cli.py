@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import webbrowser
 from typing import Sequence
 
 from .config import ConfigError, load_config
@@ -64,6 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
     srv = sub.add_parser("serve")
     srv.add_argument("--host", default=None)
     srv.add_argument("--port", type=int, default=None)
+    ui_p = sub.add_parser("ui", help="Start server and open local Control Panel")
+    ui_p.add_argument("--host", default=None)
+    ui_p.add_argument("--port", type=int, default=None)
+    ui_p.add_argument("--no-browser", action="store_true")
     return p
 
 
@@ -116,10 +121,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif cmd == "trace":
         rec = TrajectoryRecorder(cfg.trace.dir, max_sessions=cfg.trace.max_sessions, redact=cfg.trace.redact_secrets, async_mode=False)
         _out({"sessions": [s.to_dict() for s in rec.list_sessions()]} if args.trace_cmd == "list" else {"session_id": args.session_id, "events": rec.read_events(args.session_id)})
+    elif cmd == "ui":
+        cfg.server.host = args.host or cfg.server.host
+        cfg.server.port = args.port or cfg.server.port
+        srv = create_server(cfg, config_path=ensure_config_file(args.config))
+        url = f"http://{cfg.server.host}:{cfg.server.port}/ui"
+        print(f"Skydiving Control Panel: {url}", flush=True)
+        if not args.no_browser:
+            webbrowser.open(url)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
     elif cmd == "serve":
         cfg.server.host = args.host or cfg.server.host
         cfg.server.port = args.port or cfg.server.port
-        srv = create_server(cfg)
+        srv = create_server(cfg, config_path=ensure_config_file(args.config))
         print(f"Skydiving listening on http://{cfg.server.host}:{cfg.server.port}", flush=True)
         try:
             srv.serve_forever()

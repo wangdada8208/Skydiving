@@ -64,6 +64,14 @@ def _is_path_writable(path: Path) -> bool:
     parent = path.parent
     while not parent.exists() and parent != parent.parent:
         parent = parent.parent
+    if os.name == "nt":
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".skydiving_probe_", dir=str(parent))
+            os.close(fd)
+            Path(tmp_name).unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
     return os.access(parent, os.W_OK)
 
 
@@ -168,7 +176,7 @@ class TransactionalRouteManager:
             return None
 
     def _write_journal(self, state: str, **extra: Any) -> None:
-        payload = {"state": state, "os_platform": self.os_platform, "timestamp": int(time.time()), "hosts_file": str(self.hosts_file), "pf_anchor_file": "" if self.os_platform == "win32" else str(self.pf_anchor_file), **extra}
+        payload = {"state": state, "os_platform": self.os_platform, "timestamp": int(time.time()), "hosts_file": str(self.hosts_file), "pf_anchor_file": str(self.pf_anchor_file) if self.os_platform == "darwin" else "", **extra}
         # Journal stores non-secret route metadata; 0644 lets non-root UI/doctor read status after root apply.
         _atomic_write(self.journal_path, json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"), mode=0o644)
 
@@ -177,7 +185,12 @@ class TransactionalRouteManager:
         ca = build_ca_trust_commands(self.ca_cert_path, platform_name=self.os_platform) if self.ca_cert_path else None
         if self.os_platform == "win32":
             wp = build_windows_proxy_plan(split_tls_port=self.split_tls_port, socks5_port=self.socks5_port)
-            return [dns, wp["portproxy_apply"], wp["firewall"]["apply"]], [wp["portproxy_rollback"], wp["firewall"]["rollback"], dns], wp, ca
+            return (
+                [dns, wp["portproxy_apply"], wp["portproxy_v6_apply"], wp["firewall"]["apply"]],
+                [wp["portproxy_rollback"], wp["portproxy_v6_rollback"], wp["firewall"]["rollback"], dns],
+                wp,
+                ca,
+            )
         if self.os_platform == "darwin":
             return [["pfctl", "-a", self.pf_anchor, "-f", str(self.pf_anchor_file)], dns], [["pfctl", "-a", self.pf_anchor, "-F", "all"], dns], None, ca
         return [dns], [dns], None, ca
@@ -194,9 +207,9 @@ class TransactionalRouteManager:
         des, eol = self._desired_hosts(cur)
         post, rb, wp, ca = self._platform_plans()
         return RoutePlan(
-            str(self.hosts_file), "" if self.os_platform == "win32" else str(self.pf_anchor_file),
+            str(self.hosts_file), str(self.pf_anchor_file) if self.os_platform == "darwin" else "",
             list(self.target_hosts), self.split_tls_port, cur == des, sha256_bytes(cur), sha256_bytes(des),
-            "" if self.os_platform == "win32" else render_pf_anchor(self.pf_anchor, self.split_tls_port),
+            render_pf_anchor(self.pf_anchor, self.split_tls_port) if self.os_platform == "darwin" else "",
             self.os_platform, "crlf" if eol == "\r\n" else "lf", post, rb, wp, ca,
         )
 
@@ -218,17 +231,23 @@ class TransactionalRouteManager:
             orig_sha = str(prev_j.get("original_hosts_sha256", sha256_bytes(cur)))
         self._write_journal("applying", original_hosts_sha256=orig_sha, target_hosts=list(self.target_hosts), split_tls_port=self.split_tls_port)
         des, _ = self._desired_hosts(cur)
+        hosts_written = False
         try:
             _atomic_write(self.hosts_file, des, mode=0o644)
+            hosts_written = True
+            if self.os_platform == "darwin":
+                _atomic_write(self.pf_anchor_file, p.pf_anchor_content.encode("utf-8"), mode=0o644)
         except OSError:
-            # hosts_file was NOT modified; clean up stale 'applying' journal entry
+            if hosts_written:
+                try:
+                    _atomic_write(self.hosts_file, cur, mode=0o644)
+                except OSError:
+                    pass
             if prev_j is None:
                 self.journal_path.unlink(missing_ok=True)
             else:
-                _atomic_write(self.journal_path, json.dumps(prev_j, indent=2, sort_keys=True).encode("utf-8"), mode=0o600)
+                _atomic_write(self.journal_path, json.dumps(prev_j, indent=2, sort_keys=True).encode("utf-8"), mode=0o644)
             raise
-        if self.os_platform != "win32":
-            _atomic_write(self.pf_anchor_file, p.pf_anchor_content.encode("utf-8"), mode=0o644)
         self._write_journal("active", original_hosts_sha256=orig_sha, applied_hosts_sha256=sha256_bytes(des), target_hosts=list(self.target_hosts), split_tls_port=self.split_tls_port)
         return {"status": "applied", "os_platform": self.os_platform, "plan": p.to_dict(), "original_hosts_sha256": orig_sha}
 
@@ -237,8 +256,9 @@ class TransactionalRouteManager:
         _, rb, _, _ = self._platform_plans()
         if dry_run:
             return {"status": "dry_run", "action": "rollback", "os_platform": self.os_platform, "has_journal": j is not None, "journal_state": j.get("state") if j else None, "rollback_commands": rb}
+        already_clean = j is not None and j.get("state") in ("rolled_back", "clean")
         restored = False
-        if self.backup_hosts_path.is_file():
+        if not already_clean and self.backup_hosts_path.is_file():
             snap = self.backup_hosts_path.read_bytes()
             exp = j.get("original_hosts_sha256") if j else None
             if exp is None or sha256_bytes(snap) == exp:
@@ -246,8 +266,11 @@ class TransactionalRouteManager:
                 restored = True
         if not restored and self.hosts_file.is_file():
             txt, bom = _decode_hosts(self.hosts_file.read_bytes())
-            _atomic_write(self.hosts_file, _encode_hosts(strip_managed_hosts_block(txt), bom), mode=0o644)
-        if self.os_platform != "win32" and self.pf_anchor_file.is_file():
+            stripped = strip_managed_hosts_block(txt)
+            if stripped != txt:
+                _atomic_write(self.hosts_file, _encode_hosts(stripped, bom), mode=0o644)
+        self.backup_hosts_path.unlink(missing_ok=True)
+        if self.os_platform == "darwin" and self.pf_anchor_file.is_file():
             self.pf_anchor_file.unlink(missing_ok=True)
         if self.state_dir.exists():
             self._write_journal("rolled_back", restored_from_snapshot=restored)
@@ -279,6 +302,7 @@ class TransactionalRouteManager:
             has_block = self._hosts_has_managed_block()
             hosts_unchanged = (not has_block) and (orig_sha is None or sha256_bytes(cur_bytes) == str(orig_sha))
             if hosts_unchanged:
+                self.backup_hosts_path.unlink(missing_ok=True)
                 if self.state_dir.exists():
                     self._write_journal("rolled_back", restored_from_snapshot=False, hosts_modified=False)
                 return {"status": "recovered_clean", "recovered": True, "previous_state": "applying", "hosts_modified": False}
@@ -296,8 +320,8 @@ class TransactionalRouteManager:
         has_block = HOSTS_START_MARKER in self.hosts_file.read_text(encoding="utf-8", errors="replace") if self.hosts_file.is_file() else False
         return {
             "os_platform": self.os_platform, "hosts_file": str(self.hosts_file), "has_managed_block": has_block,
-            "pf_anchor_file": "" if self.os_platform == "win32" else str(self.pf_anchor_file),
-            "pf_anchor_exists": False if self.os_platform == "win32" else self.pf_anchor_file.is_file(),
+            "pf_anchor_file": str(self.pf_anchor_file) if self.os_platform == "darwin" else "",
+            "pf_anchor_exists": self.pf_anchor_file.is_file() if self.os_platform == "darwin" else False,
             "journal_path": str(self.journal_path), "journal_state": j.get("state") if j else ("corrupted" if self.journal_path.is_file() else "none"),
             "snapshot_exists": self.backup_hosts_path.is_file(),
         }

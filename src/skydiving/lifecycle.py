@@ -2,15 +2,30 @@
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
+import secrets
 import shutil
 import signal
 import subprocess
+import sys
+import tempfile
+import time
+import traceback
 from pathlib import Path
 from typing import Any, Callable
 
 from .certs import ensure_local_ca as _ensure_local_ca_impl
-from .config import SkydivingConfig
+from .config import SkydivingConfig, slot_api_key_env
+from .forwarder import (
+    _pid_alive,
+    _pid_command_line,
+    default_forwarder_pid_file,
+    probe_tcp_port,
+    start_forwarder_daemon,
+    stop_forwarder,
+)
 from .platform_ops import (
     build_ca_trust_commands,
     default_ca_cert_path,
@@ -18,7 +33,10 @@ from .platform_ops import (
     normalize_platform,
 )
 from .routes import TransactionalRouteManager
-from .server import create_server
+from .server import LowLatencyHTTPServer, create_server
+from .split_proxy import Socks5ProxyServer, SplitTLSServer
+
+_BEST_EFFORT_DNS_BINS = frozenset({"resolvectl", "dscacheutil"})
 
 
 def ensure_config_file(config_path: str | None) -> str | None:
@@ -66,32 +84,354 @@ def ensure_local_ca(ca_cert_path: Path, *, apply: bool) -> dict[str, Any]:
     return _ensure_local_ca_impl(ca_cert_path, apply=apply)
 
 
+class ServerStack:
+    """Shared lifecycle wrapper for Control Panel + Split-TLS + SOCKS5 servers."""
+
+    def __init__(
+        self,
+        config: SkydivingConfig,
+        *,
+        config_path: str | Path | None = None,
+        shutdown_token: str | None = None,
+        allow_degraded: bool = False,
+        log_fn: Callable[[str], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.config_path = config_path
+        self.shutdown_token = shutdown_token
+        self.allow_degraded = allow_degraded
+        self.log_fn = log_fn or (lambda msg: print(msg, flush=True))
+        self.control_server: LowLatencyHTTPServer | None = None
+        self.split_server: SplitTLSServer | None = None
+        self.socks_server: Socks5ProxyServer | None = None
+        self.control_port: int = config.server.port
+        self.split_tls_port: int | None = None
+        self.socks5_port: int | None = None
+        self.degraded_error: str | None = None
+
+    def _wait_tcp_ready(self, host: str, port: int, *, timeout: float = 2.0) -> bool:
+        probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if probe_tcp_port(probe_host, port, timeout=0.5):
+                return True
+            time.sleep(0.05)
+        return probe_tcp_port(probe_host, port, timeout=0.5)
+
+    def start(self) -> dict[str, Any]:
+        cfg = self.config
+        self.control_server = create_server(
+            cfg,
+            config_path=self.config_path,
+            shutdown_token=self.shutdown_token,
+        )
+        self.control_port = int(self.control_server.server_address[1])
+        try:
+            self.split_server = SplitTLSServer(
+                cfg,
+                host=cfg.server.host,
+                port=cfg.server.split_tls_port,
+                reload_fn=getattr(self.control_server, "reload_config", None),
+                env_loader=getattr(self.control_server, "effective_env", None),
+                log_fn=self.log_fn,
+            )
+            self.split_tls_port = self.split_server.start()
+            self.socks_server = Socks5ProxyServer(
+                host=cfg.server.host,
+                port=cfg.server.socks5_port,
+                split_tls_host=cfg.server.host,
+                split_tls_port=self.split_tls_port,
+                target_hosts=cfg.server.target_hosts,
+                log_fn=self.log_fn,
+            )
+            self.socks5_port = self.socks_server.start()
+            if not self.allow_degraded:
+                if not self._wait_tcp_ready(cfg.server.host, self.split_tls_port):
+                    raise RuntimeError(f"Split-TLS listener {cfg.server.host}:{self.split_tls_port} failed TCP readiness probe")
+                if not self._wait_tcp_ready(cfg.server.host, self.socks5_port):
+                    raise RuntimeError(f"SOCKS5 listener {cfg.server.host}:{self.socks5_port} failed TCP readiness probe")
+        except Exception as exc:
+            if self.socks_server is not None:
+                self.socks_server.stop()
+                self.socks_server = None
+            if self.split_server is not None:
+                self.split_server.stop()
+                self.split_server = None
+            self.split_tls_port = None
+            self.socks5_port = None
+            if not self.allow_degraded:
+                self.stop()
+                raise
+            self.degraded_error = str(exc)
+            self.log_fn(
+                f"Skydiving listening on http://{cfg.server.host}:{self.control_port} "
+                f"(Split-TLS/SOCKS5 unavailable: {exc})\n{traceback.format_exc(limit=3)}"
+            )
+            return {
+                "control_port": self.control_port,
+                "split_tls_port": None,
+                "socks5_port": None,
+                "degraded": True,
+                "error": self.degraded_error,
+            }
+
+        self.log_fn(
+            f"Skydiving listening on http://{cfg.server.host}:{self.control_port} "
+            f"| Split-TLS https://{cfg.server.host}:{self.split_tls_port} "
+            f"| SOCKS5 socks5://{cfg.server.host}:{self.socks5_port}"
+        )
+        return {
+            "control_port": self.control_port,
+            "split_tls_port": self.split_tls_port,
+            "socks5_port": self.socks5_port,
+            "degraded": False,
+        }
+
+    def serve_forever(self) -> None:
+        if self.control_server is None:
+            raise RuntimeError("ServerStack has not been started")
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        if hasattr(signal, "SIGTERM"):
+            try:
+                signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+            except (ValueError, OSError):
+                pass
+        try:
+            self.control_server.serve_forever()
+        finally:
+            if hasattr(signal, "SIGTERM"):
+                try:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                except (ValueError, OSError):
+                    pass
+
+    def stop(self) -> None:
+        if self.socks_server is not None:
+            try:
+                self.socks_server.stop()
+            except Exception:
+                pass
+            self.socks_server = None
+        if self.split_server is not None:
+            try:
+                self.split_server.stop()
+            except Exception:
+                pass
+            self.split_server = None
+        if self.control_server is not None:
+            try:
+                self.control_server.server_close()
+            except Exception:
+                pass
+            self.control_server = None
+
+
 def _pid_file(state_dir: str | Path) -> Path:
     return Path(state_dir).expanduser() / "skydiving.pid"
 
 
-def _stop_tracked_pid(state_dir: str | Path, *, apply: bool) -> dict[str, Any]:
+def _write_pid_record(
+    pf: Path,
+    *,
+    pid: int,
+    control_host: str,
+    control_port: int,
+    shutdown_token: str | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "pid": int(pid),
+        "marker": "skydiving-lifecycle",
+        "control_host": control_host,
+        "control_port": int(control_port),
+        "started_at": int(time.time()),
+    }
+    if shutdown_token:
+        record["shutdown_token"] = shutdown_token
+    pf.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{pf.name}.skydiving.", dir=str(pf.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, pf)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return record
+
+
+def _read_pid_record(pf: Path) -> dict[str, Any] | None:
+    if not pf.is_file():
+        return None
+    try:
+        raw = pf.read_text(encoding="utf-8").strip()
+        if not raw:
+            return None
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            return data if isinstance(data, dict) and isinstance(data.get("pid"), int) else None
+        return {"pid": int(raw)}
+    except Exception:
+        return None
+
+
+def is_skydiving_lifecycle_pid(pid: int) -> bool:
+    """Verify pid is alive and belongs to a Skydiving server/lifecycle process (not an unrelated recycled PID)."""
+    if not _pid_alive(pid):
+        return False
+    cmdline = _pid_command_line(pid).lower()
+    if not cmdline:
+        return False
+    return "skydiving" in cmdline and "forwarder" not in cmdline
+
+
+def _request_graceful_shutdown(host: str, port: int, token: str, *, timeout: float = 2.0) -> bool:
+    target_host = host if host in ("127.0.0.1", "localhost", "::1") else "127.0.0.1"
+    conn = http.client.HTTPConnection(target_host, int(port), timeout=timeout)
+    try:
+        conn.request(
+            "POST",
+            "/skydiving/internal/shutdown",
+            body=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "X-Skydiving-Shutdown-Token": token,
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 200
+    except OSError:
+        return False
+    finally:
+        conn.close()
+
+
+def _stop_tracked_pid(
+    state_dir: str | Path,
+    *,
+    apply: bool,
+    platform_name: str | None = None,
+    wait_seconds: float = 3.0,
+) -> dict[str, Any]:
     pf = _pid_file(state_dir)
     if not pf.is_file():
         return {"status": "no_pid_file", "stopped": False}
-    try:
-        pid = int(pf.read_text(encoding="utf-8").strip())
-    except ValueError:
+    rec = _read_pid_record(pf)
+    if rec is None:
         if apply:
             pf.unlink(missing_ok=True)
         return {"status": "invalid_pid_file", "stopped": False}
+    pid = int(rec["pid"])
     if not apply:
         return {"status": "dry_run", "pid": pid, "stopped": False}
+    if not _pid_alive(pid):
+        pf.unlink(missing_ok=True)
+        return {"status": "stale_pid", "pid": pid, "stopped": False}
+    if not is_skydiving_lifecycle_pid(pid):
+        return {
+            "status": "refused_pid_mismatch",
+            "pid": pid,
+            "stopped": False,
+            "error": f"PID {pid} is alive but does not look like a Skydiving process; refusing to signal.",
+        }
+
+    plat = normalize_platform(platform_name)
+    token = str(rec.get("shutdown_token") or "")
+    control_port = rec.get("control_port")
+    control_host = str(rec.get("control_host") or "127.0.0.1")
+
+    if token and isinstance(control_port, int) and control_port > 0:
+        if _request_graceful_shutdown(control_host, control_port, token):
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline:
+                if not _pid_alive(pid):
+                    pf.unlink(missing_ok=True)
+                    return {"status": "stopped", "pid": pid, "stopped": True, "method": "graceful_shutdown"}
+                time.sleep(0.05)
+
     stopped = False
-    try:
-        os.kill(pid, signal.SIGTERM)
-        stopped = True
-    except ProcessLookupError:
-        pass
-    except OSError as exc:
-        return {"status": "signal_error", "pid": pid, "stopped": False, "error": str(exc)}
+    method = "sigterm"
+    if plat == "win32" or os.name == "nt":
+        method = "taskkill"
+        try:
+            res = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            stopped = res.returncode == 0 or not _pid_alive(pid)
+        except Exception as exc:
+            return {"status": "signal_error", "pid": pid, "stopped": False, "error": str(exc)}
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
+        except ProcessLookupError:
+            pf.unlink(missing_ok=True)
+            return {"status": "stale_pid", "pid": pid, "stopped": False}
+        except OSError as exc:
+            return {"status": "signal_error", "pid": pid, "stopped": False, "error": str(exc)}
+
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.05)
+
     pf.unlink(missing_ok=True)
-    return {"status": "stopped" if stopped else "stale_pid", "pid": pid, "stopped": stopped}
+    return {"status": "stopped" if stopped else "stale_pid", "pid": pid, "stopped": stopped, "method": method}
+
+
+def _run_route_commands(
+    commands: list[list[str]],
+    *,
+    stop_on_error: bool = True,
+) -> tuple[bool, list[dict[str, Any]]]:
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for cmd in commands:
+        if not cmd:
+            continue
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
+            ok = res.returncode == 0
+            entry: dict[str, Any] = {
+                "command": cmd,
+                "returncode": res.returncode,
+                "ok": ok,
+                "status": "ok" if ok else "failed",
+            }
+            err = (res.stderr or res.stdout or "").strip()
+            if err and not ok:
+                entry["error"] = err[:400]
+            results.append(entry)
+            if not ok:
+                all_ok = False
+                if stop_on_error:
+                    break
+        except FileNotFoundError as exc:
+            if cmd[0] in _BEST_EFFORT_DNS_BINS:
+                results.append({"command": cmd, "ok": True, "status": "skipped_missing_binary", "detail": str(exc)})
+            else:
+                results.append({"command": cmd, "ok": False, "status": "missing_binary", "error": str(exc)})
+                all_ok = False
+                if stop_on_error:
+                    break
+        except Exception as exc:
+            results.append({"command": cmd, "ok": False, "status": "error", "error": str(exc)})
+            all_ok = False
+            if stop_on_error:
+                break
+    return all_ok, results
 
 
 def run_up(
@@ -104,7 +444,7 @@ def run_up(
     serve_fn: Callable[[SkydivingConfig], None] | None = None,
     config_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """One-command start: recover -> CA check/plan -> apply routes -> serve with auto-rollback."""
+    """One-command start: recover -> CA check/plan -> start proxy stack & forwarder -> apply routes -> serve."""
     plat = normalize_platform(platform_name)
     _, ca_str = _effective_paths(config, plat)
     mgr = _make_manager(config, plat)
@@ -112,13 +452,12 @@ def run_up(
     recovery = mgr.recover()
     ca_cert = ensure_local_ca(Path(ca_str).expanduser(), apply=apply)
     ca_trust = build_ca_trust_commands(ca_str, platform_name=plat, scope=ca_scope)
-    apply_res = mgr.apply(dry_run=not apply)
 
     primary = config.dual_model.primary
-    api_key_ready = config.providers[primary.provider].has_api_key()
+    api_key_ready = config.providers[primary.provider].has_api_key(override_env=primary.api_key_env_override)
     warnings: list[str] = []
     if not api_key_ready:
-        env_name = config.providers[primary.provider].api_key_env
+        env_name = slot_api_key_env(config, primary) or config.providers[primary.provider].api_key_env
         warnings.append(f"API key env '{env_name}' is not set yet; running in local/control mode.")
 
     summary: dict[str, Any] = {
@@ -130,39 +469,116 @@ def run_up(
         "recovery": recovery,
         "ca_cert": ca_cert,
         "ca_trust_plan": ca_trust,
-        "routes": apply_res,
         "served": False,
         "auto_rolled_back": False,
     }
 
-    if not apply or not start_server:
+    if not apply:
+        summary["routes"] = mgr.apply(dry_run=True)
+        return summary
+
+    if not start_server:
+        summary["routes"] = mgr.apply(dry_run=False)
         return summary
 
     pf = _pid_file(config.routing.state_dir)
-    pf.parent.mkdir(parents=True, exist_ok=True)
-    pf.write_text(str(os.getpid()), encoding="utf-8")
 
-    def _run_server() -> None:
-        if serve_fn is not None:
-            serve_fn(config)
-            return
-        srv = create_server(config, config_path=config_path)
-        print(f"Skydiving listening on http://{config.server.host}:{config.server.port} (Ctrl+C to stop & rollback)", flush=True)
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    if serve_fn is not None:
+        summary["routes"] = mgr.apply(dry_run=False)
+        _write_pid_record(
+            pf,
+            pid=os.getpid(),
+            control_host=config.server.host,
+            control_port=config.server.port,
+        )
         try:
-            srv.serve_forever()
+            summary["served"] = True
+            serve_fn(config)
+        except KeyboardInterrupt:
+            summary["interrupted"] = True
         finally:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            srv.server_close()
+            summary["rollback"] = mgr.rollback(dry_run=False)
+            summary["auto_rolled_back"] = True
+            pf.unlink(missing_ok=True)
+        return summary
+
+    shutdown_token = secrets.token_hex(16)
+    stack = ServerStack(config, config_path=config_path, shutdown_token=shutdown_token, allow_degraded=False)
+    fwd_pid_file = default_forwarder_pid_file(config.routing.state_dir)
+    forwarder_started = False
+    hosts_applied = False
+    rollback_commands: list[list[str]] = []
+
+    try:
+        # 1. Start full proxy stack (Control + Split-TLS + SOCKS5) and verify TCP readiness BEFORE touching hosts
+        stack_info = stack.start()
+        summary["server_stack"] = stack_info
+
+        # 2. Start loopback port 443 forwarder on macOS and Linux BEFORE touching hosts
+        if plat in ("darwin", "linux"):
+            fwd_res = start_forwarder_daemon(
+                listen_port=443,
+                target_port=int(stack_info["split_tls_port"]),
+                pid_file=fwd_pid_file,
+            )
+            summary["forwarder"] = fwd_res
+            if not fwd_res.get("running"):
+                raise RuntimeError(f"Port 443 forwarder failed to start: {fwd_res.get('error', fwd_res)}")
+            forwarder_started = True
+
+        # 3. Apply hosts redirection now that proxy stack + forwarder are ready
+        apply_res = mgr.apply(dry_run=False)
+        summary["routes"] = apply_res
+        hosts_applied = True
+        plan_dict = apply_res.get("plan", {}) if isinstance(apply_res, dict) else {}
+        post_cmds = list(plan_dict.get("post_apply_commands", []))
+        rollback_commands = list(plan_dict.get("rollback_commands", []))
+
+        # 4. Execute platform post_apply_commands (DNS flush, Windows netsh portproxy/firewall, macOS pfctl)
+        if post_cmds:
+            cmds_ok, cmd_results = _run_route_commands(post_cmds, stop_on_error=True)
+            summary["post_apply_command_results"] = cmd_results
+            if not cmds_ok:
+                failed = next((r for r in cmd_results if not r.get("ok")), {})
+                raise RuntimeError(f"Route apply command failed: {failed.get('command')} ({failed.get('error', failed.get('status'))})")
+
+        # 5. Record structured PID file for verified stop / Windows graceful shutdown
+        _write_pid_record(
+            pf,
+            pid=os.getpid(),
+            control_host=config.server.host,
+            control_port=stack.control_port,
+            shutdown_token=shutdown_token,
+        )
+    except Exception as exc:
+        summary["status"] = "startup_failed"
+        summary["error"] = str(exc)
+        print(f"Skydiving startup failed: {exc}", file=sys.stderr, flush=True)
+        if hosts_applied:
+            summary["rollback"] = mgr.rollback(dry_run=False)
+            summary["auto_rolled_back"] = True
+            if rollback_commands:
+                _, rb_cmd_res = _run_route_commands(rollback_commands, stop_on_error=False)
+                summary["rollback_command_results"] = rb_cmd_res
+        if forwarder_started:
+            summary["forwarder_stop"] = stop_forwarder(pid_file=fwd_pid_file)
+        stack.stop()
+        pf.unlink(missing_ok=True)
+        return summary
 
     try:
         summary["served"] = True
-        _run_server()
+        stack.serve_forever()
     except KeyboardInterrupt:
         summary["interrupted"] = True
     finally:
+        stack.stop()
+        if forwarder_started:
+            summary["forwarder_stop"] = stop_forwarder(pid_file=fwd_pid_file)
         summary["rollback"] = mgr.rollback(dry_run=False)
+        if rollback_commands:
+            _, rb_cmd_res = _run_route_commands(rollback_commands, stop_on_error=False)
+            summary["rollback_command_results"] = rb_cmd_res
         summary["auto_rolled_back"] = True
         pf.unlink(missing_ok=True)
     return summary
@@ -175,19 +591,31 @@ def run_down(
     platform_name: str | None = None,
     ca_scope: str = "user",
 ) -> dict[str, Any]:
-    """One-command stop & exact rollback of hosts/routes."""
+    """One-command stop & exact rollback of processes, forwarder, hosts, and OS routing rules."""
     plat = normalize_platform(platform_name)
     _, ca_str = _effective_paths(config, plat)
     mgr = _make_manager(config, plat)
-    pid_res = _stop_tracked_pid(config.routing.state_dir, apply=apply)
+    pid_res = _stop_tracked_pid(config.routing.state_dir, apply=apply, platform_name=plat)
+    fwd_pid_file = default_forwarder_pid_file(config.routing.state_dir)
+    if apply:
+        fwd_res = stop_forwarder(pid_file=fwd_pid_file)
+    else:
+        fwd_res = {"status": "dry_run", "stopped": False, "pid_file": str(fwd_pid_file)}
     recovery = mgr.recover() if apply else {"status": "skipped_dry_run", "recovered": False}
     rb = mgr.rollback(dry_run=not apply)
+    rb_cmds = list(rb.get("rollback_commands", [])) if isinstance(rb, dict) else []
+    if apply and rb_cmds:
+        _, rb_cmd_results = _run_route_commands(rb_cmds, stop_on_error=False)
+    else:
+        rb_cmd_results = [{"command": cmd, "status": "dry_run", "ok": True} for cmd in rb_cmds]
     return {
         "action": "down",
         "mode": "apply" if apply else "dry_run",
         "os_platform": plat,
         "process": pid_res,
+        "forwarder": fwd_res,
         "recovery": recovery,
         "rollback": rb,
+        "rollback_command_results": rb_cmd_results,
         "ca_trust_rollback_plan": build_ca_trust_commands(ca_str, platform_name=plat, scope=ca_scope)["rollback"],
     }

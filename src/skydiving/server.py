@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import http.client
 import json
 import os
@@ -119,6 +120,7 @@ def create_server(
     *,
     config_path: str | Path | None = None,
     env_path: str | Path | None = None,
+    shutdown_token: str | None = None,
 ) -> LowLatencyHTTPServer:
     router = DualModelRouter(config)
     recorder = TrajectoryRecorder(config.trace.dir, max_sessions=config.trace.max_sessions, redact=config.trace.redact_secrets, async_mode=True)
@@ -634,6 +636,14 @@ def create_server(
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            if path == "/skydiving/internal/shutdown" and shutdown_token:
+                provided = (self.headers.get("X-Skydiving-Shutdown-Token") or "").strip()
+                if not provided or not hmac.compare_digest(provided, shutdown_token):
+                    self._send_json(403, {"error": "forbidden"}, close=True)
+                    return
+                self._send_json(200, {"status": "shutting_down"}, close=True)
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
             if path.startswith("/skydiving/ui/api/"):
                 self._handle_ui_post(path)
                 return

@@ -152,18 +152,24 @@ def run_skydive_e2e_check(
         platform_name=plat,
     )
     if trust.get("trusted") is True:
-        _add("ca_trust", "系统钥匙串信任状态", "pass", "系统已信任本地 CA 与域名证书", detail=trust.get("detail", ""))
+        _add("ca_trust", "系统证书信任状态", "pass", "系统已信任本地 CA 与域名证书", detail=trust.get("detail", ""))
     elif trust.get("trusted") is False:
+        if plat == "win32":
+            trust_hint = "在 PowerShell 运行 skydiving ca-trust --apply --scope user（当前用户免提权）或以管理员身份运行 skydiving ca-trust --apply --scope machine。"
+        elif plat == "linux":
+            trust_hint = "以 root/sudo 运行 sudo skydiving ca-trust --apply 将本地 Root CA 安装到系统信任库。"
+        else:
+            trust_hint = "在 macOS 菜单栏点击「生成并信任本地 CA 证书」或「一键接管流量」导入 macOS 钥匙串（或在终端运行 sudo /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <CA路径>）。"
         _add(
             "ca_trust",
-            "系统钥匙串信任状态",
+            "系统证书信任状态",
             "fail",
             "系统尚未信任本地 CA（Skydive TLS 握手会被拒绝）",
             detail=trust.get("detail") or trust.get("reason", ""),
-            hint="在 macOS 菜单栏点击「生成并信任本地 CA 证书」或「一键接管流量」导入 macOS 钥匙串（或在终端运行 sudo /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <CA路径>）。",
+            hint=trust_hint,
         )
     else:
-        _add("ca_trust", "系统钥匙串信任状态", "warn", f"当前平台（{plat}）跳过系统信任校验", detail=trust.get("reason", ""), hint="请在 macOS/Windows 真机上确认根证书已受信任。")
+        _add("ca_trust", "系统证书信任状态", "warn", f"未能完成系统信任校验（{plat}）", detail=trust.get("reason", ""), hint="请确认系统证书工具（security / certutil / openssl）可用并已信任本地根证书。")
 
     # 4. /etc/hosts takeover
     mgr = TransactionalRouteManager(

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shlex
+import shutil
 import stat
 import sys
 from collections.abc import Mapping
@@ -123,13 +125,15 @@ def build_windows_proxy_plan(*, host: str = "127.0.0.1", split_tls_port: int = 8
         "winhttp_status": ["netsh", "winhttp", "show", "proxy"],
         "portproxy_apply": ["netsh", "interface", "portproxy", "add", "v4tov4", "listenaddress=127.0.0.1", "listenport=443", f"connectaddress={host}", f"connectport={split_tls_port}"],
         "portproxy_rollback": ["netsh", "interface", "portproxy", "delete", "v4tov4", "listenaddress=127.0.0.1", "listenport=443"],
+        "portproxy_v6_apply": ["netsh", "interface", "portproxy", "add", "v6tov4", "listenaddress=::1", "listenport=443", f"connectaddress={host}", f"connectport={split_tls_port}"],
+        "portproxy_v6_rollback": ["netsh", "interface", "portproxy", "delete", "v6tov4", "listenaddress=::1", "listenport=443"],
         "socks5_endpoint": f"socks5://{host}:{socks5_port}",
         "firewall": build_windows_firewall_commands(split_tls_port=split_tls_port, socks5_port=socks5_port),
         "requires_admin": True,
     }
 
 
-def build_ca_trust_commands(ca_cert_path: str, *, platform_name: str | None = None, scope: str = "user", cert_identifier: str = "Skydiving Local CA") -> dict[str, Any]:
+def build_ca_trust_commands(ca_cert_path: str, *, platform_name: str | None = None, scope: str = "user", cert_identifier: str = "Skydiving Local Root CA") -> dict[str, Any]:
     plat = normalize_platform(platform_name)
     if plat == "win32":
         if scope not in ("user", "machine"):
@@ -149,4 +153,21 @@ def build_ca_trust_commands(ca_cert_path: str, *, platform_name: str | None = No
             "apply": ["security", "add-trusted-cert", *domain_flag, "-r", "trustRoot", "-k", kc, ca_cert_path],
             "rollback": ["security", "remove-trusted-cert", *domain_flag, ca_cert_path],
         }
-    return {"platform": plat, "scope": scope, "requires_admin": False, "apply": [], "rollback": [], "note": "Root CA trust installation is only applicable on macOS or Windows hosts."}
+    if scope not in ("user", "machine"):
+        raise ValueError(f"unsupported Linux cert store scope: {scope!r} (use 'user' or 'machine')")
+    if shutil.which("update-ca-trust") and not shutil.which("update-ca-certificates"):
+        anchor = "/etc/pki/ca-trust/source/anchors/skydiving-local-root-ca.crt"
+        apply_cmd = ["sh", "-c", f"cp {shlex.quote(ca_cert_path)} {anchor} && update-ca-trust extract"]
+        rb_cmd = ["sh", "-c", f"rm -f {anchor} && update-ca-trust extract"]
+    else:
+        anchor = "/usr/local/share/ca-certificates/skydiving-local-root-ca.crt"
+        apply_cmd = ["sh", "-c", f"cp {shlex.quote(ca_cert_path)} {anchor} && update-ca-certificates"]
+        rb_cmd = ["sh", "-c", f"rm -f {anchor} && update-ca-certificates --fresh"]
+    return {
+        "platform": plat,
+        "scope": scope,
+        "requires_admin": True,
+        "anchor_path": anchor,
+        "apply": apply_cmd,
+        "rollback": rb_cmd,
+    }

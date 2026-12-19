@@ -27,7 +27,7 @@ from .forwarder import (
     start_forwarder_daemon,
     stop_forwarder,
 )
-from .lifecycle import ensure_config_file, ensure_local_ca, run_down, run_up
+from .lifecycle import ServerStack, ensure_config_file, ensure_local_ca, run_down, run_up
 from .platform_ops import build_ca_trust_commands, default_ca_cert_path, default_hosts_file, normalize_platform
 from .router import DualModelRouter
 from .routes import TransactionalRouteManager
@@ -149,7 +149,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmd = args.command
     if cmd == "up":
         do_apply = bool(args.apply and not args.dry_run)
-        _out(run_up(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope, start_server=not args.no_serve, config_path=cfg_path))
+        res = run_up(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope, start_server=not args.no_serve, config_path=cfg_path)
+        _out(res)
+        return 1 if res.get("status") == "startup_failed" else 0
     elif cmd == "down":
         do_apply = bool(args.apply and not args.dry_run)
         _out(run_down(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope))
@@ -293,63 +295,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg.server.host = args.host or cfg.server.host
         cfg.server.port = args.port or cfg.server.port
         resolved_cfg = ensure_config_file(args.config)
-        srv = create_server(cfg, config_path=resolved_cfg)
-        split_srv: SplitTLSServer | None = None
-        socks_srv: Socks5ProxyServer | None = None
-
-        def _log(msg: str) -> None:
-            print(msg, flush=True)
-
+        stack = ServerStack(cfg, config_path=resolved_cfg, allow_degraded=True)
+        stack.start()
         try:
-            split_srv = SplitTLSServer(
-                cfg,
-                host=cfg.server.host,
-                port=cfg.server.split_tls_port,
-                reload_fn=getattr(srv, "reload_config", None),
-                env_loader=getattr(srv, "effective_env", None),
-                log_fn=_log,
-            )
-            tls_port = split_srv.start()
-            socks_srv = Socks5ProxyServer(
-                host=cfg.server.host,
-                port=cfg.server.socks5_port,
-                split_tls_host=cfg.server.host,
-                split_tls_port=tls_port,
-                target_hosts=cfg.server.target_hosts,
-                log_fn=_log,
-            )
-            socks_port = socks_srv.start()
-            print(
-                f"Skydiving listening on http://{cfg.server.host}:{cfg.server.port} "
-                f"| Split-TLS https://{cfg.server.host}:{tls_port} "
-                f"| SOCKS5 socks5://{cfg.server.host}:{socks_port}",
-                flush=True,
-            )
-        except Exception as exc:
-            if socks_srv is not None:
-                socks_srv.stop()
-                socks_srv = None
-            if split_srv is not None:
-                split_srv.stop()
-                split_srv = None
-            print(
-                f"Skydiving listening on http://{cfg.server.host}:{cfg.server.port} "
-                f"(Split-TLS/SOCKS5 unavailable: {exc})\n{traceback.format_exc(limit=3)}",
-                flush=True,
-            )
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-        try:
-            srv.serve_forever()
+            stack.serve_forever()
         except KeyboardInterrupt:
             print("Skydiving shutting down cleanly...", flush=True)
         finally:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            if socks_srv is not None:
-                socks_srv.stop()
-            if split_srv is not None:
-                split_srv.stop()
-            srv.server_close()
+            stack.stop()
     else:
         return 1
     return 0

@@ -101,8 +101,19 @@ def _parse_openssl_date(raw: str) -> datetime | None:
 def _write_fullchain(leaf_p: Path, ca_p: Path, fullchain_p: Path) -> None:
     leaf_txt = leaf_p.read_text(encoding="utf-8").strip()
     ca_txt = ca_p.read_text(encoding="utf-8").strip()
-    fullchain_p.write_text(f"{leaf_txt}\n{ca_txt}\n", encoding="utf-8")
-    _chmod_public(fullchain_p)
+    fullchain_p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{fullchain_p.name}.skydiving.", dir=str(fullchain_p.parent))
+    tmp_p = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"{leaf_txt}\n{ca_txt}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        _chmod_public(tmp_p)
+        os.replace(tmp_p, fullchain_p)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
 
 
 def inspect_cert(cert_path: Path, *, is_ca: bool = False, expected_host: str | None = None) -> dict[str, Any]:
@@ -352,10 +363,13 @@ def ensure_host_leaf_cert(
     out_dir.mkdir(parents=True, exist_ok=True)
     san_line = f"IP:{clean_host.strip('[]')}" if _is_ip_literal(clean_host) else f"DNS:{clean_host},DNS:*.{clean_host}"
     serial_hex = f"0x{(secrets.randbits(127) | 1):x}"
-    with tempfile.TemporaryDirectory(prefix="skydiving_leaf_") as td:
+    with tempfile.TemporaryDirectory(prefix=".skydiving_leaf_", dir=str(out_dir)) as td:
         td_p = Path(td)
         csr_p = td_p / "leaf.csr"
         ext_p = td_p / "leaf.ext"
+        tmp_key_p = td_p / "leaf-key.pem"
+        tmp_leaf_p = td_p / "leaf.pem"
+        tmp_fullchain_p = td_p / "leaf-fullchain.pem"
         ext_p.write_text(
             "basicConstraints = critical,CA:FALSE\n"
             "keyUsage = critical,digitalSignature,keyEncipherment\n"
@@ -368,7 +382,7 @@ def ensure_host_leaf_cert(
         r_csr = subprocess.run(
             [
                 openssl, "req", "-newkey", "rsa:2048", "-sha256", "-nodes",
-                "-keyout", str(leaf_key_p), "-out", str(csr_p),
+                "-keyout", str(tmp_key_p), "-out", str(csr_p),
                 "-subj", f"/CN={clean_host}",
             ],
             capture_output=True, text=True,
@@ -384,7 +398,7 @@ def ensure_host_leaf_cert(
             [
                 openssl, "x509", "-req", "-sha256", "-in", str(csr_p),
                 "-CA", str(ca_p), "-CAkey", str(ca_key_p), "-set_serial", serial_hex,
-                "-out", str(leaf_p), "-days", "365", "-extfile", str(ext_p),
+                "-out", str(tmp_leaf_p), "-days", "365", "-extfile", str(ext_p),
             ],
             capture_output=True, text=True,
         )
@@ -395,9 +409,12 @@ def ensure_host_leaf_cert(
                 "generated": False,
                 "error": (r_sign.stderr or r_sign.stdout).strip()[:400],
             }
-    _chmod_secret(leaf_key_p)
-    _chmod_public(leaf_p)
-    _write_fullchain(leaf_p, ca_p, fullchain_p)
+        _chmod_secret(tmp_key_p)
+        _chmod_public(tmp_leaf_p)
+        _write_fullchain(tmp_leaf_p, ca_p, tmp_fullchain_p)
+        os.replace(tmp_key_p, leaf_key_p)
+        os.replace(tmp_leaf_p, leaf_p)
+        os.replace(tmp_fullchain_p, fullchain_p)
     leaf_info = inspect_leaf_cert(leaf_p, expected_host=clean_host)
     return {
         "status": "generated",
@@ -444,6 +461,65 @@ def verify_cert_system_trust(
             cmd += ["-p", "ssl", "-s", host.strip().lower().rstrip(".")]
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+            detail = _clean_command_output(res.stdout, res.stderr, max_len=400)
+            return {
+                "checked": True,
+                "trusted": res.returncode == 0,
+                "returncode": res.returncode,
+                "platform": plat,
+                "path": str(cp),
+                "host": host or "",
+                "detail": detail,
+                "command": cmd,
+            }
+        except Exception as exc:
+            return {"checked": False, "trusted": None, "platform": plat, "reason": str(exc), "path": str(cp)}
+
+    if plat == "win32":
+        certutil = shutil.which("certutil")
+        if not certutil:
+            return {"checked": False, "trusted": None, "platform": plat, "reason": "certutil_missing", "path": str(cp)}
+        cmd = [certutil, "-verify", str(cp.resolve())]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0)
+            detail = _clean_command_output(res.stdout, res.stderr, max_len=400)
+            low = detail.lower()
+            untrusted_markers = (
+                "cert_trust_is_untrusted_root",
+                "cert_trust_is_partial_chain",
+                "cert_trust_is_not_time_valid",
+                "cert_trust_is_revoked",
+            )
+            trusted = res.returncode == 0 and not any(m in low for m in untrusted_markers)
+            if trusted and host:
+                leaf_info = inspect_leaf_cert(cp, expected_host=host)
+                san_issues = [iss for iss in leaf_info.get("issues", []) if "SAN" in iss]
+                if san_issues:
+                    trusted = False
+                    detail = f"{detail}\n{'; '.join(san_issues)}".strip()
+            return {
+                "checked": True,
+                "trusted": trusted,
+                "returncode": res.returncode,
+                "platform": plat,
+                "path": str(cp),
+                "host": host or "",
+                "detail": detail,
+                "command": cmd,
+            }
+        except Exception as exc:
+            return {"checked": False, "trusted": None, "platform": plat, "reason": str(exc), "path": str(cp)}
+
+    if plat == "linux":
+        openssl = shutil.which("openssl")
+        if not openssl:
+            return {"checked": False, "trusted": None, "platform": plat, "reason": "openssl_missing", "path": str(cp)}
+        cmd = [openssl, "verify"]
+        if host:
+            cmd += ["-verify_hostname", host.strip().lower().rstrip(".")]
+        cmd.append(str(cp.resolve()))
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0)
             detail = _clean_command_output(res.stdout, res.stderr, max_len=400)
             return {
                 "checked": True,
@@ -534,6 +610,141 @@ def install_ca_system_trust(
             "verification": ver,
         }
 
+    if plat == "win32":
+        if scope not in ("user", "machine"):
+            raise ValueError(f"unsupported Windows cert store scope: {scope!r} (use 'user' or 'machine')")
+        certutil = shutil.which("certutil")
+        if not certutil:
+            return {
+                "status": "certutil_missing",
+                "checked": False,
+                "trusted": None,
+                "platform": plat,
+                "scope": scope,
+                "error": "certutil not found on PATH",
+                "path": str(abs_ca),
+            }
+        plan = build_ca_trust_commands(str(abs_ca), platform_name="win32", scope=scope)
+        cmd = [certutil, *plan["apply"][1:]]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0)
+        except Exception as exc:
+            return {"status": "install_error", "trusted": False, "platform": plat, "scope": scope, "error": str(exc), "command": cmd}
+        if res.returncode != 0:
+            err_text = _clean_command_output(res.stdout, res.stderr, max_len=400)
+            if scope == "machine":
+                hint = "Run PowerShell as Administrator to install into LocalMachine Root, or retry with --scope user (no elevation required)."
+            else:
+                hint = "Ensure your Windows user profile certificate store is accessible, or run PowerShell as Administrator with --scope machine."
+            return {
+                "status": "install_failed",
+                "trusted": False,
+                "returncode": res.returncode,
+                "platform": plat,
+                "scope": scope,
+                "error": err_text,
+                "hint": hint,
+                "command": cmd,
+            }
+        verify_target = verify_leaf_path if (verify_leaf_path and Path(verify_leaf_path).is_file()) else abs_ca
+        ver = verify_cert_system_trust(
+            Path(verify_target),
+            host=verify_host if verify_target == verify_leaf_path else None,
+            platform_name=plat,
+        )
+        return {
+            "status": "trusted" if ver.get("trusted") else "installed_verify_failed",
+            "trusted": bool(ver.get("trusted")),
+            "platform": plat,
+            "scope": scope,
+            "path": str(abs_ca),
+            "verification": ver,
+            "command": cmd,
+        }
+
+    if plat == "linux":
+        if scope not in ("user", "machine"):
+            raise ValueError(f"unsupported Linux cert store scope: {scope!r} (use 'user' or 'machine')")
+        update_certs = shutil.which("update-ca-certificates")
+        update_trust = shutil.which("update-ca-trust")
+        if update_certs:
+            anchor_dir = Path("/usr/local/share/ca-certificates")
+            anchor_path = anchor_dir / "skydiving-local-root-ca.crt"
+            cmd = [update_certs]
+        elif update_trust:
+            pki_dir = Path("/etc/pki/ca-trust/source/anchors")
+            arch_dir = Path("/etc/ca-certificates/trust-source/anchors")
+            anchor_dir = pki_dir if pki_dir.exists() or not arch_dir.exists() else arch_dir
+            anchor_path = anchor_dir / "skydiving-local-root-ca.crt"
+            cmd = [update_trust, "extract"]
+        else:
+            plan = build_ca_trust_commands(str(abs_ca), platform_name=plat, scope=scope)
+            return {
+                "status": "ca_tool_missing",
+                "checked": False,
+                "trusted": None,
+                "platform": plat,
+                "scope": scope,
+                "error": "Neither update-ca-certificates nor update-ca-trust was found.",
+                "path": str(abs_ca),
+                "trust_commands": plan,
+            }
+        try:
+            anchor_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(abs_ca, anchor_path)
+            _chmod_public(anchor_path)
+        except OSError as exc:
+            return {
+                "status": "install_failed",
+                "trusted": False,
+                "platform": plat,
+                "scope": scope,
+                "anchor_path": str(anchor_path),
+                "error": str(exc),
+                "hint": f"Run with sudo to install {anchor_path} and update the system CA trust store.",
+            }
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0)
+        except Exception as exc:
+            return {
+                "status": "install_error",
+                "trusted": False,
+                "platform": plat,
+                "scope": scope,
+                "anchor_path": str(anchor_path),
+                "error": str(exc),
+                "command": cmd,
+            }
+        if res.returncode != 0:
+            err_text = _clean_command_output(res.stdout, res.stderr, max_len=400)
+            return {
+                "status": "install_failed",
+                "trusted": False,
+                "returncode": res.returncode,
+                "platform": plat,
+                "scope": scope,
+                "anchor_path": str(anchor_path),
+                "error": err_text,
+                "hint": f"Run with sudo: {' '.join(cmd)}",
+                "command": cmd,
+            }
+        verify_target = verify_leaf_path if (verify_leaf_path and Path(verify_leaf_path).is_file()) else abs_ca
+        ver = verify_cert_system_trust(
+            Path(verify_target),
+            host=verify_host if verify_target == verify_leaf_path else None,
+            platform_name=plat,
+        )
+        return {
+            "status": "trusted" if ver.get("trusted") else "installed_verify_failed",
+            "trusted": bool(ver.get("trusted")),
+            "platform": plat,
+            "scope": scope,
+            "anchor_path": str(anchor_path),
+            "path": str(abs_ca),
+            "verification": ver,
+            "command": cmd,
+        }
+
     plan = build_ca_trust_commands(str(abs_ca), platform_name=plat, scope=scope)
     return {"status": "unsupported_platform", "trusted": None, "trust_commands": plan}
 
@@ -545,6 +756,7 @@ def create_ssl_context_for_host(host: str, ca_cert_path: Path) -> ssl.SSLContext
         raise RuntimeError(f"Failed preparing TLS leaf cert for {host}: {leaf_res}")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_alpn_protocols(["http/1.1"])
     certfile = leaf_res.get("fullchain_path") or leaf_res["cert_path"]
     ctx.load_cert_chain(certfile=certfile, keyfile=leaf_res["key_path"])
     return ctx

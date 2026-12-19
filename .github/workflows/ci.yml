@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  test-ubuntu:
     name: Test & Version Check (Ubuntu Python 3.12)
     runs-on: ubuntu-latest
     steps:
@@ -28,7 +28,83 @@ jobs:
       - name: Verify version consistency
         run: python3 scripts/check_version.py
 
+      - name: Check shell script syntax
+        shell: bash
+        run: bash -n scripts/setup.sh scripts/uninstall.sh
+
       - name: Run unit tests
         env:
           PYTHONPATH: src
         run: python3 -m unittest discover -s tests -v
+
+  test-macos:
+    name: Test & Universal Swift Build (macOS Python 3.12)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests on macOS
+        env:
+          PYTHONPATH: src
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Verify universal Swift menubar build (arm64 + x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR="$(mktemp -d)"
+          trap 'rm -rf "$BUILD_DIR"' EXIT
+          swiftc -O -target arm64-apple-macos13.0 scripts/skydiving_menubar.swift -o "$BUILD_DIR/skydiving-menubar-arm64"
+          swiftc -O -target x86_64-apple-macos13.0 scripts/skydiving_menubar.swift -o "$BUILD_DIR/skydiving-menubar-x86_64"
+          lipo -create \
+            "$BUILD_DIR/skydiving-menubar-arm64" \
+            "$BUILD_DIR/skydiving-menubar-x86_64" \
+            -output "$BUILD_DIR/skydiving-menubar"
+          ARCHS="$(lipo -archs "$BUILD_DIR/skydiving-menubar")"
+          echo "Universal binary archs: ${ARCHS}"
+          if [[ " ${ARCHS} " != *" arm64 "* || " ${ARCHS} " != *" x86_64 "* ]]; then
+            echo "ERROR: expected universal binary with arm64 and x86_64, got: ${ARCHS}" >&2
+            exit 1
+          fi
+
+  test-windows:
+    name: Test & PowerShell Syntax (Windows Python 3.12)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate PowerShell script syntax
+        shell: pwsh
+        run: |
+          $errorsFound = $false
+          Get-ChildItem -Path "scripts" -Filter "*.ps1" | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              Write-Host "Syntax errors in $($_.Name):"
+              $errors | ForEach-Object { Write-Host "  Line $($_.Extent.StartLineNumber): $($_.Message)" }
+              $errorsFound = $true
+            } else {
+              Write-Host "OK: $($_.Name)"
+            }
+          }
+          if ($errorsFound) { exit 1 }
+
+      - name: Run unit tests on Windows
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python -m unittest discover -s tests -v

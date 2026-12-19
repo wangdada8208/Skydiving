@@ -5,11 +5,22 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to build and publish (e.g. v0.3.8)"
+        required: false
+        default: ""
+        type: string
   workflow_call:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.3.2)"
+        description: "Release tag to build and publish (e.g. v0.3.8)"
         required: true
+        type: string
+      target_sha:
+        description: "Target commit SHA to build and tag (defaults to caller SHA)"
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -23,12 +34,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Verify version consistency
+        run: python3 scripts/check_version.py
 
       - name: Run unit tests
         env:
@@ -42,7 +56,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -69,18 +83,31 @@ jobs:
           cp -R src config scripts README.md LICENSE "$RES_APP/"
           chmod +x "$RES_APP/scripts/"*.command "$RES_APP/scripts/"*.sh || true
 
-          # Compile native macOS menu bar Mach-O binary directly as CFBundleExecutable
-          swiftc -O scripts/skydiving_menubar.swift -o "$MACOS_DIR/skydiving-menubar"
+          # Compile universal macOS menu bar Mach-O binary (arm64 + x86_64) as CFBundleExecutable
+          swiftc -O -target arm64-apple-macos13.0 scripts/skydiving_menubar.swift -o "$MACOS_DIR/skydiving-menubar-arm64"
+          swiftc -O -target x86_64-apple-macos13.0 scripts/skydiving_menubar.swift -o "$MACOS_DIR/skydiving-menubar-x86_64"
+          lipo -create \
+            "$MACOS_DIR/skydiving-menubar-arm64" \
+            "$MACOS_DIR/skydiving-menubar-x86_64" \
+            -output "$MACOS_DIR/skydiving-menubar"
+          rm -f "$MACOS_DIR/skydiving-menubar-arm64" "$MACOS_DIR/skydiving-menubar-x86_64"
           chmod +x "$MACOS_DIR/skydiving-menubar"
 
-          # Determine bundle version from workflow_call tag or git tag (fallback 0.1.0)
+          ARCHS="$(lipo -archs "$MACOS_DIR/skydiving-menubar")"
+          echo "Universal binary archs: ${ARCHS}"
+          if [[ " ${ARCHS} " != *" arm64 "* || " ${ARCHS} " != *" x86_64 "* ]]; then
+            echo "ERROR: expected universal binary with arm64 and x86_64, got: ${ARCHS}" >&2
+            exit 1
+          fi
+
+          # Determine bundle version from tag input, git tag, or repository version
           TAG="${RELEASE_TAG:-}"
           if [[ -z "$TAG" && "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG="$GITHUB_REF_NAME"
           fi
           VER="${TAG#v}"
           if [[ -z "$VER" ]]; then
-            VER="0.1.0"
+            VER="$(python3 scripts/check_version.py --print-version)"
           fi
 
           cat <<PLIST > "$APP/Contents/Info.plist"
@@ -143,7 +170,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -208,13 +235,53 @@ jobs:
           path: dist/Skydiving-Windows.zip
 
   release:
-    name: Publish GitHub Release
+    name: Create Tag & Publish GitHub Release
     needs: [test-linux, build-macos, build-windows]
     if: startsWith(github.ref, 'refs/tags/v') || (inputs.tag != '' && startsWith(inputs.tag, 'v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
+
+      - name: Create and push annotated release tag if absent
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG:-}"
+          if [[ -z "$TAG" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ -z "$TAG" ]]; then
+            echo "ERROR: unable to determine release tag." >&2
+            exit 1
+          fi
+
+          TARGET_SHA="$(git rev-parse HEAD)"
+
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1
+          rc=$?
+          set -e
+
+          if [[ "$rc" -eq 0 ]]; then
+            echo "Tag ${TAG} already exists on origin; skipping tag push."
+          elif [[ "$rc" -eq 2 ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" "${TARGET_SHA}" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+            echo "Created and pushed annotated tag ${TAG} at ${TARGET_SHA}."
+          else
+            echo "ERROR: failed to query remote tags (exit code ${rc})." >&2
+            exit "$rc"
+          fi
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:

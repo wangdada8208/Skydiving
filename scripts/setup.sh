@@ -21,14 +21,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 export PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 
+if [[ "$CONFIG_PATH" == /* ]]; then
+  FULL_CONFIG="$CONFIG_PATH"
+else
+  FULL_CONFIG="$ROOT_DIR/$CONFIG_PATH"
+fi
+
 echo "==> Checking Python runtime"
 python3 --version
 
-echo "==> Validating config: $CONFIG_PATH"
-python3 -m skydiving --config "$ROOT_DIR/$CONFIG_PATH" config validate
+echo "==> Validating config: $FULL_CONFIG"
+python3 -m skydiving --config "$FULL_CONFIG" config validate
 
 echo "==> Running diagnostics (skydiving doctor)"
-python3 -m skydiving --config "$ROOT_DIR/$CONFIG_PATH" doctor
+python3 -m skydiving --config "$FULL_CONFIG" doctor
 
 if [[ "$APPLY" -eq 0 ]]; then
   echo "==> Dry-run complete. Re-run with --apply to initialize local directories."

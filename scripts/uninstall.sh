@@ -20,9 +20,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 export PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 
-if [[ "$APPLY" -eq 1 ]]; then
-  python3 -m skydiving --config "$ROOT_DIR/$CONFIG_PATH" routes rollback --apply
+if [[ "$CONFIG_PATH" == /* ]]; then
+  FULL_CONFIG="$CONFIG_PATH"
 else
-  python3 -m skydiving --config "$ROOT_DIR/$CONFIG_PATH" routes rollback
+  FULL_CONFIG="$ROOT_DIR/$CONFIG_PATH"
+fi
+
+if [[ "$APPLY" -eq 1 ]]; then
+  python3 -m skydiving --config "$FULL_CONFIG" routes rollback --apply
+else
+  python3 -m skydiving --config "$FULL_CONFIG" routes rollback
   echo "==> Dry-run complete. Pass --apply to restore hosts snapshot and remove pf anchor file."
 fi

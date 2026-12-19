@@ -2,7 +2,7 @@
 
 Default architecture uses Primary + Secondary dual-model routing:
 - Primary (主模型): `gemini-4-neon` with `thinking_level="high"`
-- Secondary (副模型): `gemini-helium` with `thinking_level="medium"`
+- Secondary (副模型): `gemini-helium` with `thinking_level="xhigh"`
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ MODEL_THINKING_RULES: dict[str, tuple[str, ...]] = {
 DEFAULT_PRIMARY_MODEL = "gemini-4-neon"
 DEFAULT_PRIMARY_THINKING_LEVEL = "high"
 DEFAULT_SECONDARY_MODEL = "gemini-helium"
-DEFAULT_SECONDARY_THINKING_LEVEL = "medium"
+DEFAULT_SECONDARY_THINKING_LEVEL = "xhigh"
 
 UNIFIED_1M_CONTEXT_TOKENS = 1_048_576
 DEFAULT_SYNC_MAX_OUTPUT_TOKENS = 65_536

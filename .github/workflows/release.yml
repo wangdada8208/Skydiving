@@ -57,24 +57,9 @@ jobs:
           cp -R src config scripts README.md LICENSE "$RES_APP/"
           chmod +x "$RES_APP/scripts/"*.command "$RES_APP/scripts/"*.sh || true
 
-          # Compile native macOS menu bar binary
+          # Compile native macOS menu bar Mach-O binary directly as CFBundleExecutable
           swiftc -O scripts/skydiving_menubar.swift -o "$MACOS_DIR/skydiving-menubar"
           chmod +x "$MACOS_DIR/skydiving-menubar"
-
-          # Launcher script inside the app bundle
-          cat <<'LAUNCHER' > "$MACOS_DIR/SkydivingLauncher"
-          #!/usr/bin/env bash
-          set -euo pipefail
-          CONTENTS_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-          APP_ROOT="$CONTENTS_DIR/Resources/app"
-          MENUBAR_BIN="$CONTENTS_DIR/MacOS/skydiving-menubar"
-          if [[ -x "$MENUBAR_BIN" ]]; then
-            exec "$MENUBAR_BIN" "$APP_ROOT"
-          fi
-          export PYTHONPATH="$APP_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
-          exec python3 -m skydiving ui
-          LAUNCHER
-          chmod +x "$MACOS_DIR/SkydivingLauncher"
 
           # Determine bundle version from git tag (fallback 0.1.0)
           VER="${GITHUB_REF_NAME#v}"
@@ -100,7 +85,7 @@ jobs:
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleExecutable</key>
-            <string>SkydivingLauncher</string>
+            <string>skydiving-menubar</string>
             <key>LSMinimumSystemVersion</key>
             <string>13.0</string>
             <key>LSUIElement</key>
@@ -111,7 +96,10 @@ jobs:
 
           plutil -lint "$APP/Contents/Info.plist"
           test -x "$MACOS_DIR/skydiving-menubar"
-          test -x "$MACOS_DIR/SkydivingLauncher"
+          file "$MACOS_DIR/skydiving-menubar"
+          # Ad-hoc sign bundle so Apple Silicon macOS launches it cleanly
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
       - name: Package Skydiving-macOS.zip and unsigned DMG
         shell: bash

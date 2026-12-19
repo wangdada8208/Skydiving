@@ -46,7 +46,7 @@ def _is_macos_interaction_denied(output: str) -> bool:
 
 def resolve_macos_user_keychain(security_bin: str = "/usr/bin/security") -> str:
     """Resolve the active macOS user login keychain path, falling back to login.keychain-db."""
-    fallback = str(Path.home() / "Library/Keychains/login.keychain-db")
+    fallback = (Path.home() / "Library/Keychains/login.keychain-db").as_posix()
     try:
         res = subprocess.run(
             [security_bin, "default-keychain", "-d", "user"],

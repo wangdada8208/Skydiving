@@ -229,8 +229,8 @@ class TestLoopbackForwarder(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(pid_file.stat().st_mode), 0o644)
             try:
                 st = forwarder_status(pid_file=pid_file, listen_port=listen_port, target_port=18443)
-                self.assertTrue(st["running"])
-                self.assertTrue(st["port_open_v4"])
+                self.assertTrue(st["running"], st)
+                self.assertTrue(st["port_open_v4"], st)
 
                 # Idempotent re-start keeps same PID
                 again = start_forwarder_daemon(
@@ -246,6 +246,36 @@ class TestLoopbackForwarder(unittest.TestCase):
                 stopped = stop_forwarder(pid_file=pid_file)
                 self.assertTrue(stopped["stopped"], stopped)
                 self.assertFalse(pid_file.exists())
+
+
+    def test_windows_pid_command_line_prefers_native_win32_without_powershell(self) -> None:
+        from skydiving.forwarder import _pid_command_line
+
+        with patch("skydiving.forwarder.os.name", "nt"), patch(
+            "skydiving.forwarder._win32_pid_command_line",
+            return_value='C:\\Python312\\python.exe -m skydiving forwarder run --listen-port 443',
+        ) as mock_win32, patch("skydiving.forwarder.subprocess.run") as mock_run:
+            cmdline = _pid_command_line(4321)
+
+        self.assertIn("skydiving", cmdline.lower())
+        self.assertIn("forwarder", cmdline.lower())
+        mock_win32.assert_called_once_with(4321)
+        mock_run.assert_not_called()
+
+    def test_windows_pid_command_line_falls_back_to_powershell_when_native_empty(self) -> None:
+        from skydiving.forwarder import _pid_command_line
+
+        fake_proc = subprocess.CompletedProcess(
+            ["powershell"], 0, stdout="python.exe -m skydiving forwarder run\n", stderr=""
+        )
+        with patch("skydiving.forwarder.os.name", "nt"), patch(
+            "skydiving.forwarder._win32_pid_command_line", return_value=""
+        ), patch("skydiving.forwarder.subprocess.run", return_value=fake_proc) as mock_run:
+            cmdline = _pid_command_line(4321)
+
+        self.assertEqual(cmdline, "python.exe -m skydiving forwarder run")
+        mock_run.assert_called_once()
+        self.assertGreaterEqual(mock_run.call_args.kwargs.get("timeout", 0), 15.0)
 
 
 class TestDNSBypassAndPassthrough(unittest.TestCase):
@@ -679,7 +709,8 @@ class TestMacOSCATrustAndVerification(unittest.TestCase):
     def test_resolve_macos_user_keychain_fallback(self) -> None:
         with patch("skydiving.certs.subprocess.run", side_effect=OSError("no security")):
             kc = resolve_macos_user_keychain("/usr/bin/security")
-        self.assertTrue(kc.endswith("Library/Keychains/login.keychain-db"))
+        self.assertTrue(Path(kc).as_posix().endswith("Library/Keychains/login.keychain-db"), kc)
+        self.assertTrue(kc.endswith("Library/Keychains/login.keychain-db"), kc)
 
 
 if __name__ == "__main__":

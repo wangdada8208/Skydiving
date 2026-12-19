@@ -193,7 +193,9 @@ def _relay_one_way(src: socket.socket, dst: socket.socket) -> None:
 def _make_server_class(family: socket.AddressFamily) -> type[socketserver.ThreadingMixIn]:
     class _LoopbackTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         address_family = family
-        allow_reuse_address = True
+        # On Windows SO_REUSEADDR permits duplicate binds on the same host:port;
+        # keep exclusive bind on nt so EADDRINUSE is raised deterministically.
+        allow_reuse_address = os.name != "nt"
         daemon_threads = True
         request_queue_size = 128
 
@@ -273,7 +275,11 @@ class LoopbackTCPForwarder:
         try:
             srv_v4 = v4_cls((self.listen_v4, self.listen_port), handler)
         except OSError as exc:
-            if exc.errno == errno.EADDRINUSE:
+            is_in_use = (
+                exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048))
+                or getattr(exc, "winerror", None) == 10048
+            )
+            if is_in_use:
                 owner = describe_port_owner(self.listen_port)
                 hint = f" (occupied by: {owner})" if owner else ""
                 raise RuntimeError(

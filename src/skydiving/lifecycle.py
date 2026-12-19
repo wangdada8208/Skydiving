@@ -527,7 +527,7 @@ def run_up(
             forwarder_started = True
 
         # 3. Apply hosts redirection now that proxy stack + forwarder are ready
-        apply_res = mgr.apply(dry_run=False)
+        apply_res = mgr.apply(dry_run=False, execute_platform_commands=False)
         summary["routes"] = apply_res
         hosts_applied = True
         plan_dict = apply_res.get("plan", {}) if isinstance(apply_res, dict) else {}
@@ -555,7 +555,7 @@ def run_up(
         summary["error"] = str(exc)
         print(f"Skydiving startup failed: {exc}", file=sys.stderr, flush=True)
         if hosts_applied:
-            summary["rollback"] = mgr.rollback(dry_run=False)
+            summary["rollback"] = mgr.rollback(dry_run=False, execute_platform_commands=False)
             summary["auto_rolled_back"] = True
             if rollback_commands:
                 _, rb_cmd_res = _run_route_commands(rollback_commands, stop_on_error=False)
@@ -575,7 +575,7 @@ def run_up(
         stack.stop()
         if forwarder_started:
             summary["forwarder_stop"] = stop_forwarder(pid_file=fwd_pid_file)
-        summary["rollback"] = mgr.rollback(dry_run=False)
+        summary["rollback"] = mgr.rollback(dry_run=False, execute_platform_commands=False)
         if rollback_commands:
             _, rb_cmd_res = _run_route_commands(rollback_commands, stop_on_error=False)
             summary["rollback_command_results"] = rb_cmd_res
@@ -602,7 +602,7 @@ def run_down(
     else:
         fwd_res = {"status": "dry_run", "stopped": False, "pid_file": str(fwd_pid_file)}
     recovery = mgr.recover() if apply else {"status": "skipped_dry_run", "recovered": False}
-    rb = mgr.rollback(dry_run=not apply)
+    rb = mgr.rollback(dry_run=not apply, execute_platform_commands=False)
     rb_cmds = list(rb.get("rollback_commands", [])) if isinstance(rb, dict) else []
     if apply and rb_cmds:
         _, rb_cmd_results = _run_route_commands(rb_cmds, stop_on_error=False)

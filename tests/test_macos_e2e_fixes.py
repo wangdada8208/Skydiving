@@ -942,6 +942,29 @@ class TestMacOSCATrustAndVerification(unittest.TestCase):
         self.assertTrue(Path(kc).as_posix().endswith("Library/Keychains/login.keychain-db"), kc)
         self.assertTrue(kc.endswith("Library/Keychains/login.keychain-db"), kc)
 
+    def test_macos_menubar_swift_wave4_hardening(self) -> None:
+        swift_path = Path(__file__).resolve().parents[1] / "scripts" / "skydiving_menubar.swift"
+        src = swift_path.read_text(encoding="utf-8")
+        # Balanced braces & parens
+        self.assertEqual(src.count("{"), src.count("}"), "unbalanced braces in skydiving_menubar.swift")
+        self.assertEqual(src.count("("), src.count(")"), "unbalanced parens in skydiving_menubar.swift")
+        # Python >= 3.11 verification + CLT stub guard
+        self.assertIn("isPython311OrNewer", src)
+        self.assertIn("sys.version_info >= (3, 11)", src)
+        self.assertIn("/Library/Developer/CommandLineTools/usr/bin/python3", src)
+        # Graceful quit & route teardown
+        self.assertIn("applicationShouldTerminate", src)
+        self.assertIn("reply(toApplicationShouldTerminate:", src)
+        # External server process cleanup
+        self.assertIn("stopExternalServeProcessesSync", src)
+        # Async Quick Settings + shared rollback delegate
+        self.assertIn("setControlsBusy", src)
+        self.assertIn("onRollbackRequested", src)
+        # Hardened update swap script
+        self.assertIn("set -eu", src)
+        self.assertIn("BACKUP_APP", src)
+        self.assertIn("with administrator privileges", src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -213,7 +215,52 @@ class TransactionalRouteManager:
             self.os_platform, "crlf" if eol == "\r\n" else "lf", post, rb, wp, ca,
         )
 
-    def apply(self, *, dry_run: bool = True) -> dict[str, Any]:
+    def _should_exec_win_commands(self, execute_platform_commands: bool | None) -> bool:
+        if execute_platform_commands is not None:
+            return bool(execute_platform_commands and self.os_platform == "win32")
+        return self.os_platform == "win32" and normalize_platform(sys.platform) == "win32"
+
+    @staticmethod
+    def _exec_commands(
+        commands: list[list[str]],
+        *,
+        stop_on_error: bool = True,
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        for cmd in commands:
+            if not cmd:
+                continue
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
+                ok = res.returncode == 0
+                entry: dict[str, Any] = {
+                    "command": cmd,
+                    "returncode": res.returncode,
+                    "ok": ok,
+                    "status": "ok" if ok else "failed",
+                }
+                err = (res.stderr or res.stdout or "").strip()
+                if err and not ok:
+                    entry["error"] = err[:400]
+                results.append(entry)
+                if not ok:
+                    all_ok = False
+                    if stop_on_error:
+                        break
+            except Exception as exc:
+                results.append({"command": cmd, "ok": False, "status": "error", "error": str(exc)})
+                all_ok = False
+                if stop_on_error:
+                    break
+        return all_ok, results
+
+    def apply(
+        self,
+        *,
+        dry_run: bool = True,
+        execute_platform_commands: bool | None = None,
+    ) -> dict[str, Any]:
         p = self.plan()
         if dry_run:
             return {"status": "dry_run", "plan": p.to_dict()}
@@ -232,12 +279,21 @@ class TransactionalRouteManager:
         self._write_journal("applying", original_hosts_sha256=orig_sha, target_hosts=list(self.target_hosts), split_tls_port=self.split_tls_port)
         des, _ = self._desired_hosts(cur)
         hosts_written = False
+        cmd_results: list[dict[str, Any]] = []
         try:
             _atomic_write(self.hosts_file, des, mode=0o644)
             hosts_written = True
             if self.os_platform == "darwin":
                 _atomic_write(self.pf_anchor_file, p.pf_anchor_content.encode("utf-8"), mode=0o644)
-        except OSError:
+            if self._should_exec_win_commands(execute_platform_commands) and p.post_apply_commands:
+                cmds_ok, cmd_results = self._exec_commands(p.post_apply_commands, stop_on_error=True)
+                if not cmds_ok:
+                    self._exec_commands(p.rollback_commands, stop_on_error=False)
+                    failed = next((r for r in cmd_results if not r.get("ok")), {})
+                    raise RuntimeError(
+                        f"Windows route apply command failed: {failed.get('command')} ({failed.get('error', failed.get('status'))})"
+                    )
+        except (OSError, RuntimeError):
             if hosts_written:
                 try:
                     _atomic_write(self.hosts_file, cur, mode=0o644)
@@ -249,9 +305,17 @@ class TransactionalRouteManager:
                 _atomic_write(self.journal_path, json.dumps(prev_j, indent=2, sort_keys=True).encode("utf-8"), mode=0o644)
             raise
         self._write_journal("active", original_hosts_sha256=orig_sha, applied_hosts_sha256=sha256_bytes(des), target_hosts=list(self.target_hosts), split_tls_port=self.split_tls_port)
-        return {"status": "applied", "os_platform": self.os_platform, "plan": p.to_dict(), "original_hosts_sha256": orig_sha}
+        result: dict[str, Any] = {"status": "applied", "os_platform": self.os_platform, "plan": p.to_dict(), "original_hosts_sha256": orig_sha}
+        if cmd_results:
+            result["post_apply_command_results"] = cmd_results
+        return result
 
-    def rollback(self, *, dry_run: bool = True) -> dict[str, Any]:
+    def rollback(
+        self,
+        *,
+        dry_run: bool = True,
+        execute_platform_commands: bool | None = None,
+    ) -> dict[str, Any]:
         j = self._read_journal()
         _, rb, _, _ = self._platform_plans()
         if dry_run:
@@ -272,9 +336,15 @@ class TransactionalRouteManager:
         self.backup_hosts_path.unlink(missing_ok=True)
         if self.os_platform == "darwin" and self.pf_anchor_file.is_file():
             self.pf_anchor_file.unlink(missing_ok=True)
+        rb_cmd_results: list[dict[str, Any]] = []
+        if self._should_exec_win_commands(execute_platform_commands) and rb:
+            _, rb_cmd_results = self._exec_commands(rb, stop_on_error=False)
         if self.state_dir.exists():
             self._write_journal("rolled_back", restored_from_snapshot=restored)
-        return {"status": "rolled_back", "os_platform": self.os_platform, "restored_from_snapshot": restored, "hosts_sha256": sha256_bytes(self.hosts_file.read_bytes()) if self.hosts_file.is_file() else "", "rollback_commands": rb}
+        out: dict[str, Any] = {"status": "rolled_back", "os_platform": self.os_platform, "restored_from_snapshot": restored, "hosts_sha256": sha256_bytes(self.hosts_file.read_bytes()) if self.hosts_file.is_file() else "", "rollback_commands": rb}
+        if rb_cmd_results:
+            out["rollback_command_results"] = rb_cmd_results
+        return out
 
     def _hosts_has_managed_block(self) -> bool:
         if not self.hosts_file.is_file():

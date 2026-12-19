@@ -16,7 +16,9 @@ SWIFT_CURRENT_VERSION_RE = re.compile(
     r'func\s+currentVersion\s*\(\)\s*->\s*String\s*\{(?:[^{}]|\{[^{}]*\})*?\breturn\s+"([^"]+)"',
     re.DOTALL,
 )
+PS1_VERSION_RE = re.compile(r'\$script:TrayVersion\s*=\s*"([^"]+)"')
 PS1_LOG_RE = re.compile(r"Starting Skydiving tray \(v([^)]+)\)")
+PS1_HARDCODED_CUR_RE = re.compile(r'\$cur\s*=\s*"([^"]+)"')
 
 
 def extract_versions(root: Path) -> dict[str, str]:
@@ -58,10 +60,31 @@ def extract_versions(root: Path) -> dict[str, str]:
 
     ps1_path = root / "scripts" / "Skydiving_Tray.ps1"
     ps1_text = ps1_path.read_text(encoding="utf-8-sig")
-    ps1_match = PS1_LOG_RE.search(ps1_text)
-    if not ps1_match:
-        raise ValueError("scripts/Skydiving_Tray.ps1 is missing startup log version")
-    versions["scripts/Skydiving_Tray.ps1"] = ps1_match.group(1)
+    ps1_const_match = PS1_VERSION_RE.search(ps1_text)
+    ps1_log_match = PS1_LOG_RE.search(ps1_text)
+    ps1_cur_match = PS1_HARDCODED_CUR_RE.search(ps1_text)
+
+    ps1_ver: str | None = None
+    if ps1_const_match:
+        ps1_ver = ps1_const_match.group(1)
+        if ps1_log_match:
+            log_val = ps1_log_match.group(1)
+            if not log_val.startswith("$") and log_val != ps1_ver:
+                raise ValueError(
+                    f"Version mismatch in scripts/Skydiving_Tray.ps1: "
+                    f"$script:TrayVersion={ps1_ver!r} != startup log={log_val!r}"
+                )
+    elif ps1_log_match and not ps1_log_match.group(1).startswith("$"):
+        ps1_ver = ps1_log_match.group(1)
+    else:
+        raise ValueError("scripts/Skydiving_Tray.ps1 is missing TrayVersion / startup log version")
+
+    if ps1_cur_match and ps1_cur_match.group(1) != ps1_ver:
+        raise ValueError(
+            f"Version mismatch in scripts/Skydiving_Tray.ps1: "
+            f"hardcoded updater $cur={ps1_cur_match.group(1)!r} != {ps1_ver!r}"
+        )
+    versions["scripts/Skydiving_Tray.ps1"] = ps1_ver
 
     return versions
 

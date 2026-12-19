@@ -2,16 +2,20 @@
 Add-Type -AssemblyName System.Drawing
 
 $ErrorActionPreference = "Stop"
+$script:TrayVersion = "0.3.8"
+$script:HttpPort = 8765
+$script:SvcProc = $null
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = (Resolve-Path (Join-Path $ScriptDir "..")).Path
 $DataDir = Join-Path $env:LOCALAPPDATA "Skydiving"
-$CfgDir = Join-Path $DataDir "config"
+$CfgDir = if ($env:APPDATA) { Join-Path $env:APPDATA "Skydiving" } else { $DataDir }
 $LogDir = Join-Path $DataDir "logs"
 New-Item -ItemType Directory -Force -Path $CfgDir, $LogDir | Out-Null
 $LogFile = Join-Path $LogDir "tray.log"
 $PrefsFile = Join-Path $DataDir "prefs.json"
 $ConfigPath = Join-Path $CfgDir "skydiving.toml"
-$EnvPath = Join-Path $DataDir ".env"
+$EnvPath = Join-Path $CfgDir ".env"
 
 $Providers = @(
     @{ name = "custom"; base_url = "https://api.example.com/v1" },
@@ -24,9 +28,81 @@ $Providers = @(
     @{ name = "ollama"; base_url = "http://127.0.0.1:11434" }
 )
 
+$VoicePresetKeys = @(
+    "custom",
+    "openai_realtime",
+    "openai_compat",
+    "gemini_live",
+    "bailian_cn",
+    "bailian_intl"
+)
+
 function Write-TrayLog([string]$msg) {
     $ts = (Get-Date).ToUniversalTime().ToString("s") + "Z"
     Add-Content -Path $LogFile -Value "[$ts] $msg" -Encoding UTF8
+}
+
+function Resolve-PythonExe {
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $cmd) {
+        $cmd = Get-Command py -ErrorAction SilentlyContinue
+    }
+    if (-not $cmd) {
+        throw "Python 3.11+ not found in PATH (checked 'python' and 'py')."
+    }
+    return $cmd.Source
+}
+
+function ConvertTo-PsSingleQuoted([string]$val) {
+    return "'" + ($val -replace "'", "''") + "'"
+}
+
+function Get-ConfigArgs {
+    if (Test-Path $ConfigPath) {
+        return @("--config", $ConfigPath)
+    }
+    return @()
+}
+
+function Test-HostsRouted {
+    $sysRoot = if ($env:SystemRoot) { $env:SystemRoot } else { "C:\Windows" }
+    $hostsPath = Join-Path $sysRoot "System32\drivers\etc\hosts"
+    if (-not (Test-Path $hostsPath)) { return $false }
+    try {
+        $txt = Get-Content -Path $hostsPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        return ($txt -and $txt.Contains("SKYDIVING MANAGED ROUTE"))
+    } catch {
+        return $false
+    }
+}
+
+function Test-ServiceHealthy {
+    try {
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$($script:HttpPort)/healthz" -TimeoutSec 1 -UseBasicParsing
+        return ($r.StatusCode -eq 200)
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-ElevatedPython([string[]]$PyArgs, [string]$OutFile = "") {
+    $pyExe = Resolve-PythonExe
+    $srcPath = Join-Path $RootDir "src"
+    $quotedArgs = ($PyArgs | ForEach-Object { ConvertTo-PsSingleQuoted $_ }) -join " "
+    $cmdParts = @(
+        "`$env:PYTHONPATH = $(ConvertTo-PsSingleQuoted $srcPath)",
+        "`$env:SKYDIVING_ENV_FILE = $(ConvertTo-PsSingleQuoted $EnvPath)",
+        "Set-Location $(ConvertTo-PsSingleQuoted $RootDir)"
+    )
+    if ($OutFile) {
+        $cmdParts += "& $(ConvertTo-PsSingleQuoted $pyExe) $quotedArgs *> $(ConvertTo-PsSingleQuoted $OutFile)"
+    } else {
+        $cmdParts += "& $(ConvertTo-PsSingleQuoted $pyExe) $quotedArgs"
+    }
+    $psCmd = $cmdParts -join "; "
+    Write-TrayLog "Launching elevated Python command: $($PyArgs -join ' ')"
+    $proc = Start-Process -FilePath "powershell" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $psCmd) -Verb RunAs -Wait -PassThru
+    return $proc.ExitCode
 }
 
 function Get-Language {
@@ -53,9 +129,10 @@ function T([string]$zh, [string]$en) {
 function Invoke-PyJson([string]$code, [hashtable]$payload) {
     $tmpPy = [System.IO.Path]::ChangeExtension([System.IO.Path]::GetTempFileName(), ".py")
     try {
+        $pyExe = Resolve-PythonExe
         [System.IO.File]::WriteAllText($tmpPy, $code, [System.Text.Encoding]::UTF8)
         $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = "python"
+        $psi.FileName = $pyExe
         $psi.Arguments = "`"$tmpPy`""
         $psi.WorkingDirectory = $RootDir
         $psi.RedirectStandardInput = $true
@@ -64,6 +141,7 @@ function Invoke-PyJson([string]$code, [hashtable]$payload) {
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.EnvironmentVariables["PYTHONPATH"] = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
+        $psi.EnvironmentVariables["SKYDIVING_ENV_FILE"] = $EnvPath
         $proc = [System.Diagnostics.Process]::Start($psi)
         $json = $payload | ConvertTo-Json -Compress
         $proc.StandardInput.Write($json)
@@ -77,13 +155,124 @@ function Invoke-PyJson([string]$code, [hashtable]$payload) {
     }
 }
 
+function Start-SkydivingService {
+    if (Test-ServiceHealthy) {
+        return $true
+    }
+    $pyExe = Resolve-PythonExe
+    $svcOutLog = Join-Path $LogDir "service.out.log"
+    $svcErrLog = Join-Path $LogDir "service.err.log"
+    $pyArgs = @("-m", "skydiving") + (Get-ConfigArgs) + @("serve")
+    $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
+    $env:SKYDIVING_ENV_FILE = $EnvPath
+    $script:SvcProc = Start-Process -FilePath $pyExe -ArgumentList $pyArgs -WorkingDirectory $RootDir -RedirectStandardOutput $svcOutLog -RedirectStandardError $svcErrLog -WindowStyle Hidden -PassThru
+    $healthy = $false
+    for ($i = 0; $i -lt 32; $i++) {
+        if (Test-ServiceHealthy) { $healthy = $true; break }
+        if ($script:SvcProc.HasExited) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $healthy) {
+        if ($script:SvcProc -and -not $script:SvcProc.HasExited) {
+            try { $script:SvcProc.Kill() } catch {}
+        }
+        $script:SvcProc = $null
+        $errTail = if (Test-Path $svcErrLog) { (Get-Content $svcErrLog -Tail 12) -join "`n" } else { "" }
+        $outTail = if (Test-Path $svcOutLog) { (Get-Content $svcOutLog -Tail 12) -join "`n" } else { "" }
+        $tail = (@($errTail, $outTail) | Where-Object { $_ -and $_.Trim() }) -join "`n"
+        if (-not $tail) { $tail = "No log output." }
+        [System.Windows.Forms.MessageBox]::Show((T "启动失败或超时：`n$tail" "Start failed or timed out:`n$tail"), "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        return $false
+    }
+    return $true
+}
+
+function Stop-SkydivingService {
+    if ($script:SvcProc -and -not $script:SvcProc.HasExited) {
+        try {
+            $script:SvcProc.Kill()
+            [void]$script:SvcProc.WaitForExit(3000)
+        } catch {}
+    }
+    $script:SvcProc = $null
+    $downArgs = @("-m", "skydiving") + (Get-ConfigArgs) + @("down", "--apply", "--platform", "win32")
+    return (Invoke-ElevatedPython -PyArgs $downArgs)
+}
+
+function Build-VoicePresetUrl([string]$preset, [string]$hostOrId, [string]$model, [string]$transport) {
+    $m = $model.Trim()
+    $enc = if ($m) { [uri]::EscapeDataString($m) } else { "" }
+    if ($preset -eq "bailian_cn" -or $preset -eq "bailian_intl") {
+        $region = if ($preset -eq "bailian_cn") { "cn-beijing" } else { "ap-southeast-1" }
+        $raw = ($hostOrId.Trim() -replace '^(https?|wss?)://', '')
+        $raw = ($raw -split '/|\?')[0].TrimEnd('.')
+        if (-not $raw) { return "" }
+        $h = if ($raw.ToLower().Contains(".maas.aliyuncs.com")) { $raw } else { "$raw.$region.maas.aliyuncs.com" }
+        if ($m) { return "https://$h/api/v1/webrtc/realtime?model=$enc" }
+        return "https://$h/api/v1/webrtc/realtime"
+    }
+    if ($preset -eq "openai_realtime") {
+        $raw = ($hostOrId.Trim() -replace '^(https?|wss?)://', '')
+        $raw = ($raw -split '/|\?')[0].TrimEnd('.')
+        $h = if ($raw) { $raw } else { "api.openai.com" }
+        $scheme = if ($transport -eq "websocket") { "wss" } else { "https" }
+        if ($m) { return "${scheme}://$h/v1/realtime?model=$enc" }
+        return "${scheme}://$h/v1/realtime"
+    }
+    if ($preset -eq "gemini_live") {
+        $raw = ($hostOrId.Trim() -replace '^(https?|wss?)://', '')
+        $raw = ($raw -split '/|\?')[0].TrimEnd('.')
+        $h = if ($raw) { $raw } else { "generativelanguage.googleapis.com" }
+        return "wss://$h/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    }
+    if ($preset -eq "openai_compat") {
+        $raw = $hostOrId.Trim().TrimEnd('/')
+        if (-not $raw) { return "" }
+        if ($raw -notmatch '^[a-zA-Z]+://') {
+            $prefix = if ($transport -eq "websocket") { "wss://" } else { "https://" }
+            $raw = "$prefix$raw"
+        }
+        try {
+            $u = [System.UriBuilder]$raw
+            $origScheme = $u.Scheme.ToLower()
+            if ($transport -eq "websocket") {
+                $u.Scheme = if ($origScheme -eq "http" -or $origScheme -eq "ws") { "ws" } else { "wss" }
+            } else {
+                $u.Scheme = if ($origScheme -eq "http" -or $origScheme -eq "ws") { "http" } else { "https" }
+            }
+            $p = $u.Path.TrimEnd('/')
+            foreach ($suffix in @("/chat/completions", "/completions", "/responses", "/models", "/realtime/sd", "/realtime")) {
+                if ($p.ToLower().EndsWith($suffix)) {
+                    $p = $p.Substring(0, $p.Length - $suffix.Length).TrimEnd('/')
+                    break
+                }
+            }
+            if (-not $p) { $p = "/v1" }
+            $u.Path = "$p/realtime"
+            $u.Query = if ($m) { "model=$enc" } else { "" }
+            return $u.Uri.AbsoluteUri
+        } catch {
+            return ""
+        }
+    }
+    return ""
+}
+
 function Show-SettingsDialog {
     $form = New-Object System.Windows.Forms.Form
     $form.Text = T "Skydiving 设置与密钥" "Skydiving Settings & API Key"
-    $form.Size = New-Object System.Drawing.Size(540, 690)
+    $form.Size = New-Object System.Drawing.Size(540, 700)
     $form.StartPosition = "CenterScreen"
     $form.FormBorderStyle = "FixedDialog"
     $form.MaximizeBox = $false
+
+    $loadedVoice = @{
+        preset = "custom"
+        transport = "auto"
+        host = ""
+        key_source = "auto"
+        modified = $false
+    }
 
     $lblProv = New-Object System.Windows.Forms.Label
     $lblProv.Text = T "提供商:" "Provider:"
@@ -161,7 +350,14 @@ function Show-SettingsDialog {
 
     $cmbVoicePreset = New-Object System.Windows.Forms.ComboBox
     $cmbVoicePreset.DropDownStyle = "DropDownList"
-    @((T "自定义 WebRTC URL" "Custom WebRTC URL"), (T "阿里云百炼（北京）" "Alibaba Cloud Bailian (Beijing)"), (T "阿里云百炼（新加坡）" "Alibaba Cloud Bailian (Singapore)")) | ForEach-Object { [void]$cmbVoicePreset.Items.Add($_) }
+    @(
+        (T "自定义端点 URL" "Custom Endpoint URL"),
+        "OpenAI Realtime",
+        (T "OpenAI 兼容中转" "OpenAI Compatible Relay"),
+        "Gemini Live",
+        (T "阿里云百炼（北京）" "Alibaba Cloud Bailian (Beijing)"),
+        (T "阿里云百炼（新加坡）" "Alibaba Cloud Bailian (Singapore)")
+    ) | ForEach-Object { [void]$cmbVoicePreset.Items.Add($_) }
     $cmbVoicePreset.SelectedIndex = 0
     $cmbVoicePreset.Location = New-Object System.Drawing.Point(145, 278)
     $cmbVoicePreset.Size = New-Object System.Drawing.Size(355, 24)
@@ -182,7 +378,14 @@ function Show-SettingsDialog {
 
     $cmbVoiceModel = New-Object System.Windows.Forms.ComboBox
     $cmbVoiceModel.DropDownStyle = "DropDown"
-    @("qwen3.8-omni-flash-realtime", "qwen3.5-omni-plus-realtime", "qwen-omni-turbo-realtime") | ForEach-Object { [void]$cmbVoiceModel.Items.Add($_) }
+    @(
+        "gpt-realtime",
+        "gpt-4o-realtime-preview",
+        "qwen3.8-omni-flash-realtime",
+        "qwen3.5-omni-plus-realtime",
+        "qwen-omni-turbo-realtime",
+        "gemini-2.5-flash-native-audio-preview-09-2025"
+    ) | ForEach-Object { [void]$cmbVoiceModel.Items.Add($_) }
     $cmbVoiceModel.Location = New-Object System.Drawing.Point(145, 346)
     $cmbVoiceModel.Size = New-Object System.Drawing.Size(355, 24)
 
@@ -205,25 +408,44 @@ function Show-SettingsDialog {
     $txtRtKey.Location = New-Object System.Drawing.Point(145, 414)
     $txtRtKey.Size = New-Object System.Drawing.Size(355, 24)
 
-    $updateRtPreview = {
+    $getSelectedVoicePreset = {
         $idx = $cmbVoicePreset.SelectedIndex
-        if ($idx -eq 0) {
+        if ($idx -ge 0 -and $idx -lt $VoicePresetKeys.Count) {
+            return $VoicePresetKeys[$idx]
+        }
+        return "custom"
+    }
+
+    $updateRtPreview = {
+        $key = & $getSelectedVoicePreset
+        if ($key -eq "custom") {
             $txtRtHost.Enabled = $false; $cmbVoiceModel.Enabled = $true; $txtRtUrl.ReadOnly = $false
             return
         }
         $txtRtHost.Enabled = $true; $cmbVoiceModel.Enabled = $true; $txtRtUrl.ReadOnly = $true
-        $region = if ($idx -eq 1) { "cn-beijing" } else { "ap-southeast-1" }
-        $raw = $txtRtHost.Text.Trim() -replace '^(https?|wss?)://', ''
-        $raw = ($raw -split '/|\?')[0].TrimEnd('.')
-        if (-not $raw) { $txtRtUrl.Text = ""; return }
-        $h = if ($raw.ToLower().Contains(".maas.aliyuncs.com")) { $raw } else { "$raw.$region.maas.aliyuncs.com" }
-        $m = $cmbVoiceModel.Text.Trim()
-        $txtRtUrl.Text = if ($m) { "https://$h/api/v1/webrtc/realtime?model=$([uri]::EscapeDataString($m))" } else { "https://$h/api/v1/webrtc/realtime" }
+        $effTransport = if ($key -eq $loadedVoice.preset) {
+            $loadedVoice.transport
+        } elseif ($key -eq "gemini_live") {
+            "websocket"
+        } else {
+            "webrtc"
+        }
+        $txtRtUrl.Text = Build-VoicePresetUrl -preset $key -hostOrId $txtRtHost.Text -model $cmbVoiceModel.Text -transport $effTransport
     }
-    $cmbVoicePreset.Add_SelectedIndexChanged($updateRtPreview)
-    $txtRtHost.Add_TextChanged($updateRtPreview)
-    $cmbVoiceModel.Add_TextChanged($updateRtPreview)
-    $cmbVoiceModel.Add_SelectedIndexChanged($updateRtPreview)
+
+    $cmbVoicePreset.Add_SelectedIndexChanged({
+        $loadedVoice.modified = $true
+        $key = & $getSelectedVoicePreset
+        if ($key -eq "openai_realtime" -and -not $txtRtHost.Text.Trim()) {
+            $txtRtHost.Text = "api.openai.com"
+        } elseif ($key -eq "gemini_live" -and -not $txtRtHost.Text.Trim()) {
+            $txtRtHost.Text = "generativelanguage.googleapis.com"
+        }
+        & $updateRtPreview
+    })
+    $txtRtHost.Add_TextChanged({ $loadedVoice.modified = $true; & $updateRtPreview })
+    $cmbVoiceModel.Add_TextChanged({ $loadedVoice.modified = $true; & $updateRtPreview })
+    $cmbVoiceModel.Add_SelectedIndexChanged({ $loadedVoice.modified = $true; & $updateRtPreview })
 
     $btnSave = New-Object System.Windows.Forms.Button
     $btnSave.Text = T "保存设置" "Save Settings"
@@ -245,7 +467,7 @@ function Show-SettingsDialog {
     $txtOut.ReadOnly = $true
     $txtOut.ScrollBars = "Vertical"
     $txtOut.Location = New-Object System.Drawing.Point(20, 498)
-    $txtOut.Size = New-Object System.Drawing.Size(480, 130)
+    $txtOut.Size = New-Object System.Drawing.Size(480, 140)
     $txtOut.Font = New-Object System.Drawing.Font("Consolas", 9)
 
     $cmbProv.Add_SelectedIndexChanged({
@@ -261,6 +483,7 @@ function Show-SettingsDialog {
         $res = Invoke-PyJson $py @{ cp = $ConfigPath; ep = $EnvPath }
         if ($res.code -eq 0 -and $res.out) {
             $st = $res.out | ConvertFrom-Json
+            if ($st.server_port) { $script:HttpPort = [int]$st.server_port }
             $cmbProv.SelectedItem = $st.provider
             $txtUrl.Text = $st.base_url
             $txtPri.Text = $st.primary_model
@@ -269,13 +492,26 @@ function Show-SettingsDialog {
             $txtSec.Enabled = $chkDual.Checked
             if ($st.voice_mode) { $cmbVoiceMode.SelectedItem = [string]$st.voice_mode }
             $txtRtUrl.Text = [string]$st.realtime_upstream_url
-            if ($st.realtime_parsed) {
-                $p = [string]$st.realtime_parsed.preset
-                $cmbVoicePreset.SelectedIndex = if ($p -eq "bailian_cn") { 1 } elseif ($p -eq "bailian_intl") { 2 } else { 0 }
-                $txtRtHost.Text = [string]$st.realtime_parsed.host
-            }
+
+            $pKey = if ($st.realtime_preset) { [string]$st.realtime_preset } elseif ($st.realtime_parsed -and $st.realtime_parsed.preset) { [string]$st.realtime_parsed.preset } else { "custom" }
+            $pHost = if ($st.realtime_host) { [string]$st.realtime_host } elseif ($st.realtime_parsed -and $st.realtime_parsed.host) { [string]$st.realtime_parsed.host } else { "" }
+            $pTransport = if ($st.realtime_transport) { [string]$st.realtime_transport } else { "auto" }
+            $pKeySource = if ($st.realtime_key_source) { [string]$st.realtime_key_source } else { "auto" }
+
+            $loadedVoice.preset = $pKey.ToLower()
+            $loadedVoice.transport = $pTransport
+            $loadedVoice.host = $pHost
+            $loadedVoice.key_source = $pKeySource
+            $loadedVoice.modified = $false
+
+            $idx = [Array]::IndexOf($VoicePresetKeys, $loadedVoice.preset)
+            if ($idx -lt 0) { $idx = 0 }
+            $cmbVoicePreset.SelectedIndex = $idx
+            $txtRtHost.Text = $pHost
             if ($st.realtime_model) { $cmbVoiceModel.Text = [string]$st.realtime_model }
+            $loadedVoice.modified = $false
             & $updateRtPreview
+
             if (-not $st.api_key_env) {
                 $lblHint.Text = T "当前提供商无需 API Key" "No API key required"
             } elseif ($st.api_key_set) {
@@ -287,8 +523,18 @@ function Show-SettingsDialog {
     }
 
     $btnSave.Add_Click({
+        $selPreset = if ($loadedVoice.modified) { & $getSelectedVoicePreset } else { $loadedVoice.preset }
+        $selTransport = if ($loadedVoice.modified) {
+            if ($selPreset -eq $loadedVoice.preset) { $loadedVoice.transport }
+            elseif ($selPreset -eq "gemini_live") { "websocket" }
+            elseif ($selPreset -eq "custom") { "auto" }
+            else { "webrtc" }
+        } else {
+            $loadedVoice.transport
+        }
+        $selHost = if ($selPreset -eq "custom") { "" } else { $txtRtHost.Text.Trim() }
         $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.ui import apply_ui_config_update, build_ui_state; r=json.loads(sys.stdin.read()); cp=Path(r.pop("cp")); ep=Path(r.pop("ep")); c=load_config(cp if cp.is_file() else None); apply_ui_config_update(c,r,config_path=cp,env_path=ep); s=build_ui_state(c,env_path=ep,trace_stats={},pool_stats={},route_status={}); print(json.dumps({"status":"saved","api_key_set":s["api_key_set"],"api_key_hint":s["api_key_hint"]}))'
-        $res = Invoke-PyJson $py @{
+        $payload = @{
             cp = $ConfigPath
             ep = $EnvPath
             provider = [string]$cmbProv.SelectedItem
@@ -298,10 +544,15 @@ function Show-SettingsDialog {
             dual_model_enabled = $chkDual.Checked
             secondary_model = $txtSec.Text.Trim()
             voice_mode = [string]$cmbVoiceMode.SelectedItem
+            realtime_preset = $selPreset
+            realtime_transport = $selTransport
+            realtime_host = $selHost
+            realtime_key_source = $loadedVoice.key_source
             realtime_upstream_url = $txtRtUrl.Text.Trim()
             realtime_model = $cmbVoiceModel.Text.Trim()
             realtime_api_key = $txtRtKey.Text.Trim()
         }
+        $res = Invoke-PyJson $py $payload
         $txtKey.Text = ""
         $txtRtKey.Text = ""
         if ($res.code -eq 0) {
@@ -313,15 +564,27 @@ function Show-SettingsDialog {
     })
 
     $btnDoc.Add_Click({
-        $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.doctor import run_doctor; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); cfg_p=cp if cp.is_file() else None; c=load_config(cfg_p); print(json.dumps(run_doctor(c,config_path=cfg_p),indent=2))'
+        $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.doctor import run_doctor; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); cfg_p=cp if cp.is_file() else None; c=load_config(cfg_p); print(json.dumps(run_doctor(c,platform_name="win32",config_path=cfg_p),indent=2))'
         $res = Invoke-PyJson $py @{ cp = $ConfigPath }
         $txtOut.Text = $res.out + $res.err
     })
 
     $btnRb.Add_Click({
-        $py = 'import json,sys; from pathlib import Path; from skydiving.config import load_config; from skydiving.routes import TransactionalRouteManager; r=json.loads(sys.stdin.read()); cp=Path(r["cp"]); c=load_config(cp if cp.is_file() else None); m=TransactionalRouteManager(state_dir=c.routing.state_dir,hosts_file=c.routing.hosts_file,pf_anchor=c.routing.pf_anchor,pf_anchor_file=c.routing.pf_anchor_file,target_hosts=c.server.target_hosts,split_tls_port=c.server.split_tls_port,socks5_port=c.server.socks5_port,ca_cert_path=c.routing.ca_cert_path); print(json.dumps(m.rollback(dry_run=False),indent=2))'
-        $res = Invoke-PyJson $py @{ cp = $ConfigPath }
-        $txtOut.Text = $res.out + $res.err
+        $tmpOut = [System.IO.Path]::GetTempFileName()
+        try {
+            $rbArgs = @("-m", "skydiving") + (Get-ConfigArgs) + @("routes", "--platform", "win32", "rollback", "--apply")
+            $rc = Invoke-ElevatedPython -PyArgs $rbArgs -OutFile $tmpOut
+            $outText = if (Test-Path $tmpOut) { Get-Content -Path $tmpOut -Raw -Encoding UTF8 } else { "" }
+            if ($rc -eq 0) {
+                $txtOut.Text = (T "已以管理员权限回滚 Windows Hosts 与端口转发规则：`r`n" "Elevated Windows hosts & portproxy rollback completed:`r`n") + $outText
+            } else {
+                $txtOut.Text = (T "回滚未完成（退出码 $rc）：`r`n" "Rollback failed (exit $rc):`r`n") + $outText
+            }
+        } catch {
+            $txtOut.Text = (T "回滚已取消或失败：$($_.Exception.Message)" "Rollback cancelled or failed: $($_.Exception.Message)")
+        } finally {
+            if (Test-Path $tmpOut) { Remove-Item -Force $tmpOut -ErrorAction SilentlyContinue }
+        }
     })
 
     $form.Controls.AddRange(@($lblProv, $cmbProv, $lblUrl, $txtUrl, $lblPri, $txtPri, $lblKey, $txtKey, $lblHint, $chkDual, $lblSec, $txtSec, $lblVoiceMode, $cmbVoiceMode, $lblVoicePreset, $cmbVoicePreset, $lblRtHost, $txtRtHost, $lblVoiceModel, $cmbVoiceModel, $lblRtUrl, $txtRtUrl, $lblRtKey, $txtRtKey, $btnSave, $btnDoc, $btnRb, $txtOut))
@@ -331,7 +594,7 @@ function Show-SettingsDialog {
 
 try {
     $env:PYTHONPATH = if ($env:PYTHONPATH) { "$RootDir\src;$env:PYTHONPATH" } else { "$RootDir\src" }
-    Write-TrayLog "Starting Skydiving tray (v0.3.7). RootDir=$RootDir, Lang=$script:Lang"
+    Write-TrayLog "Starting Skydiving tray (v$script:TrayVersion). RootDir=$RootDir, Lang=$script:Lang"
 
     $notify = New-Object System.Windows.Forms.NotifyIcon
     $notify.Icon = [System.Drawing.SystemIcons]::Application
@@ -341,45 +604,61 @@ try {
     function Build-TrayMenu {
         $menu = New-Object System.Windows.Forms.ContextMenuStrip
 
-        $miStatus = $menu.Items.Add((T "状态：已就绪" "Status: Ready"))
+        $miStatus = $menu.Items.Add((T "状态：检查中…" "Status: Checking…"))
         $miStatus.Enabled = $false
         $menu.Items.Add("-") | Out-Null
+
+        $updateStatusItem = {
+            $running = Test-ServiceHealthy
+            $routed = Test-HostsRouted
+            if ($running -and $routed) {
+                $miStatus.Text = T "状态：运行中 · 已接管流量" "Status: Running · Routed"
+            } elseif ($running) {
+                $miStatus.Text = T "状态：运行中（未接管流量）" "Status: Running (not routed)"
+            } elseif ($routed) {
+                $miStatus.Text = T "状态：已停止（存在 Hosts 接管，请点停止并回滚）" "Status: Stopped (routing active)"
+            } else {
+                $miStatus.Text = T "状态：已停止" "Status: Stopped"
+            }
+        }
+        $menu.Add_Opening($updateStatusItem)
+
+        $miPanel = $menu.Items.Add((T "打开控制面板…" "Open Control Panel…"))
+        $miPanel.Add_Click({
+            if (Start-SkydivingService) {
+                Start-Process ("http://127.0.0.1:" + $script:HttpPort + "/ui")
+            }
+        })
 
         $miSettings = $menu.Items.Add((T "设置与密钥…" "Settings & API Key…"))
         $miSettings.Add_Click({ Show-SettingsDialog })
 
         $miStart = $menu.Items.Add((T "启动" "Start"))
         $miStart.Add_Click({
-            $svcLog = Join-Path $LogDir "service.log"
-            $pyArgs = @("-m", "skydiving")
-            if (Test-Path $ConfigPath) { $pyArgs += @("--config", $ConfigPath) }
-            $pyArgs += "serve"
-            $script:SvcProc = Start-Process -FilePath "python" -ArgumentList $pyArgs -WorkingDirectory $RootDir -RedirectStandardOutput $svcLog -RedirectStandardError $svcLog -WindowStyle Hidden -PassThru
-            $healthy = $false
-            for ($i = 0; $i -lt 32; $i++) {
-                try {
-                    $r = Invoke-WebRequest -Uri "http://127.0.0.1:8765/healthz" -TimeoutSec 1 -UseBasicParsing
-                    if ($r.StatusCode -eq 200) { $healthy = $true; break }
-                } catch {}
-                if ($script:SvcProc.HasExited) { break }
-                Start-Sleep -Milliseconds 250
-            }
-            if ($healthy) {
-                $notify.ShowBalloonTip(3000, "Skydiving", (T "服务已启动 (127.0.0.1:8765)" "Service running on 127.0.0.1:8765"), [System.Windows.Forms.ToolTipIcon]::Info)
-            } else {
-                $tail = if (Test-Path $svcLog) { (Get-Content $svcLog -Tail 12) -join "`n" } else { "No log output." }
-                [System.Windows.Forms.MessageBox]::Show((T "启动失败或超时：`n$tail" "Start failed or timed out:`n$tail"), "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+            if (Start-SkydivingService) {
+                & $updateStatusItem
+                $notify.ShowBalloonTip(3000, "Skydiving", (T "服务已启动 (127.0.0.1:$($script:HttpPort))" "Service running on 127.0.0.1:$($script:HttpPort)"), [System.Windows.Forms.ToolTipIcon]::Info)
             }
         })
 
         $miStop = $menu.Items.Add((T "停止并回滚" "Stop & Rollback"))
         $miStop.Add_Click({
-            Start-Process -FilePath "python" -ArgumentList "-m", "skydiving", "--config", $ConfigPath, "down", "--apply" -WorkingDirectory $RootDir
+            try {
+                $rc = Stop-SkydivingService
+                & $updateStatusItem
+                if ($rc -eq 0) {
+                    $notify.ShowBalloonTip(3000, "Skydiving", (T "服务已停止并已回滚 Windows 路由与 Hosts。" "Service stopped and Windows routes/hosts rolled back."), [System.Windows.Forms.ToolTipIcon]::Info)
+                } else {
+                    [System.Windows.Forms.MessageBox]::Show((T "停止或回滚返回非零退出码：$rc" "Stop/rollback exited with code $rc"), "Skydiving", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                }
+            } catch {
+                [System.Windows.Forms.MessageBox]::Show((T "停止并回滚失败或已取消：$($_.Exception.Message)" "Stop & rollback failed or cancelled: $($_.Exception.Message)"), "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            }
         })
 
         $miUpdate = $menu.Items.Add((T "检查更新" "Check for Updates"))
         $miUpdate.Add_Click({
-            $cur = "0.1.7"
+            $cur = $script:TrayVersion
             $pForm = New-Object System.Windows.Forms.Form
             $pForm.Text = T "Skydiving 更新" "Skydiving Update"
             $pForm.Size = New-Object System.Drawing.Size(420, 140)
@@ -405,6 +684,7 @@ try {
             try {
                 $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/wangdada8208/Skydiving/releases/latest" -Headers @{ "User-Agent" = "Skydiving/$cur"; "Accept" = "application/vnd.github+json" } -TimeoutSec 15
                 $tag = [string]$rel.tag_name
+                $releaseUrl = if ($rel.html_url) { [string]$rel.html_url } else { "https://github.com/wangdada8208/Skydiving/releases" }
                 $latestVer = [version]($tag.TrimStart("v").Split("-")[0])
                 $curVer = [version]$cur
                 if ($latestVer -le $curVer) {
@@ -416,27 +696,31 @@ try {
                 $pForm.Hide()
                 $msg = T "发现新版本 $tag（当前 v$cur）。`n`n是(Y)：下载并打开 Release 页面`n否(N)：取消" "Update available: $tag (current v$cur).`n`nDownload Skydiving-Windows.zip or open Release page?"
                 $ans = [System.Windows.Forms.MessageBox]::Show($msg, "Skydiving Update", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
-                if ($ans -eq [System.Windows.Forms.DialogResult]::Yes -and $asset) {
-                    $pLbl.Text = T "正在下载 $tag…" "Downloading $tag…"
-                    $pBar.Style = "Blocks"
-                    $pBar.Value = 0
-                    $pForm.Show()
-                    [System.Windows.Forms.Application]::DoEvents()
-                    $tmpDir = Join-Path $env:TEMP ("skydiving_upd_" + [guid]::NewGuid().ToString("N"))
-                    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-                    $zipPath = Join-Path $tmpDir "Skydiving-Windows.zip"
-                    $wc = New-Object System.Net.WebClient
-                    $wc.Headers.Add("User-Agent", "Skydiving/$cur")
-                    $wc.DownloadFile($asset.browser_download_url, $zipPath)
-                    $pBar.Value = 70
-                    $pLbl.Text = T "正在解压校验…" "Extracting & verifying…"
-                    [System.Windows.Forms.Application]::DoEvents()
-                    $extDir = Join-Path $tmpDir "extracted"
-                    Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
-                    $pBar.Value = 100
-                    $pLbl.Text = T "下载完成，已打开目录。" "Downloaded and verified."
-                    [System.Windows.Forms.Application]::DoEvents()
-                    Start-Process "explorer.exe" $extDir
+                if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                    if ($asset) {
+                        $pLbl.Text = T "正在下载 $tag…" "Downloading $tag…"
+                        $pBar.Style = "Blocks"
+                        $pBar.Value = 0
+                        $pForm.Show()
+                        [System.Windows.Forms.Application]::DoEvents()
+                        $tmpDir = Join-Path $env:TEMP ("skydiving_upd_" + [guid]::NewGuid().ToString("N"))
+                        New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+                        $zipPath = Join-Path $tmpDir "Skydiving-Windows.zip"
+                        $wc = New-Object System.Net.WebClient
+                        $wc.Headers.Add("User-Agent", "Skydiving/$cur")
+                        $wc.DownloadFile($asset.browser_download_url, $zipPath)
+                        $pBar.Value = 70
+                        $pLbl.Text = T "正在解压校验…" "Extracting & verifying…"
+                        [System.Windows.Forms.Application]::DoEvents()
+                        $extDir = Join-Path $tmpDir "extracted"
+                        Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
+                        $pBar.Value = 100
+                        $pLbl.Text = T "下载完成，已打开目录。" "Downloaded and verified."
+                        [System.Windows.Forms.Application]::DoEvents()
+                        Start-Process "explorer.exe" $extDir
+                    } else {
+                        Start-Process $releaseUrl
+                    }
                 }
                 $pForm.Close()
             } catch {
@@ -447,8 +731,18 @@ try {
 
         $miRoute = $menu.Items.Add((T "接管流量（管理员授权）…" "Enable Routing (Admin)…"))
         $miRoute.Add_Click({
-            $argsList = "-m skydiving --config `"$ConfigPath`" routes apply --apply"
-            Start-Process -FilePath "python" -ArgumentList $argsList -WorkingDirectory $DataDir -Verb RunAs
+            try {
+                $routeArgs = @("-m", "skydiving") + (Get-ConfigArgs) + @("routes", "--platform", "win32", "apply", "--apply")
+                $rc = Invoke-ElevatedPython -PyArgs $routeArgs
+                & $updateStatusItem
+                if ($rc -eq 0) {
+                    $notify.ShowBalloonTip(3000, "Skydiving", (T "已启用 Windows 流量接管（Hosts + 443 端口转发 + 防火墙 + DNS 刷新）。" "Windows traffic routing enabled (hosts + port 443 portproxy + firewall + DNS flush)."), [System.Windows.Forms.ToolTipIcon]::Info)
+                } else {
+                    [System.Windows.Forms.MessageBox]::Show((T "接管流量未完成（退出码 $rc）。" "Enable routing failed (exit $rc)."), "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                }
+            } catch {
+                [System.Windows.Forms.MessageBox]::Show((T "接管流量已取消或失败：$($_.Exception.Message)" "Enable routing cancelled or failed: $($_.Exception.Message)"), "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            }
         })
         $miCa = $menu.Items.Add((T "生成本地 CA 证书" "Generate Local CA Cert"))
         $miCa.Add_Click({
@@ -479,6 +773,25 @@ try {
         $menu.Items.Add("-") | Out-Null
         $miExit = $menu.Items.Add((T "退出" "Quit"))
         $miExit.Add_Click({
+            $hadService = ($script:SvcProc -and -not $script:SvcProc.HasExited) -or (Test-ServiceHealthy)
+            $hadRoutes = Test-HostsRouted
+            if ($hadService -or $hadRoutes) {
+                $ans = [System.Windows.Forms.MessageBox]::Show(
+                    (T "退出前是否停止 Skydiving 服务并回滚 Windows 路由与 Hosts？" "Stop Skydiving service and roll back Windows routes/hosts before quitting?"),
+                    "Skydiving",
+                    [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+                    [System.Windows.Forms.MessageBoxIcon]::Question
+                )
+                if ($ans -eq [System.Windows.Forms.DialogResult]::Cancel) {
+                    return
+                }
+                if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                    try { [void](Stop-SkydivingService) } catch {}
+                } elseif ($script:SvcProc -and -not $script:SvcProc.HasExited) {
+                    try { $script:SvcProc.Kill() } catch {}
+                    $script:SvcProc = $null
+                }
+            }
             $notify.Visible = $false
             $notify.Dispose()
             [System.Windows.Forms.Application]::Exit()

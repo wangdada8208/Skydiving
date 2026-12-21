@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-export PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
-cd "$ROOT_DIR"
-echo "Starting Skydiving (close this window or press Ctrl+C to stop & auto-rollback hosts)..."
-exec python3 -m skydiving up --apply
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+echo "[Deprecated] Start_Skydiving.command is now a compatibility wrapper. Use scripts/Skydiving.command instead."
+exec "$SCRIPT_DIR/Skydiving.command" "$@"

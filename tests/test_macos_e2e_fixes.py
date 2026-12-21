@@ -958,9 +958,11 @@ class TestMacOSCATrustAndVerification(unittest.TestCase):
         self.assertIn("reply(toApplicationShouldTerminate:", src)
         # External server process cleanup
         self.assertIn("stopExternalServeProcessesSync", src)
-        # Async Quick Settings + shared rollback delegate
-        self.assertIn("setControlsBusy", src)
-        self.assertIn("onRollbackRequested", src)
+        # Streamlined Wave 3 menubar: dynamic icon/tooltip, plain-language errors, retired native settings form
+        self.assertIn("updateStatusBarAppearance", src)
+        self.assertIn("showErrorAlert", src)
+        self.assertNotIn("SettingsWindowController", src)
+        self.assertNotIn("kVoicePresetKeys", src)
         # Hardened update swap script
         self.assertIn("set -eu", src)
         self.assertIn("BACKUP_APP", src)

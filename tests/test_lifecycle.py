@@ -71,13 +71,15 @@ class TestLifecycleOneClick(unittest.TestCase):
 
     def test_launcher_scripts_exist_and_permissions(self) -> None:
         sdir = Path(__file__).resolve().parents[1] / "scripts"
-        for name in ("Start_Skydiving.command", "Stop_Skydiving.command"):
+        for name in ("Skydiving.command", "Start_Skydiving.command", "Stop_Skydiving.command", "Skydiving_Tray.command"):
             p = sdir / name
             self.assertTrue(p.is_file(), name)
             self.assertTrue(os.access(p, os.X_OK), f"{name} must be executable")
+        primary_cmd = (sdir / "Skydiving.cmd").read_text(encoding="utf-8")
         start_cmd = (sdir / "Start_Skydiving.cmd").read_text(encoding="utf-8")
         stop_cmd = (sdir / "Stop_Skydiving.cmd").read_text(encoding="utf-8")
-        self.assertIn("up --apply", start_cmd)
+        self.assertIn("-m skydiving ui", primary_cmd)
+        self.assertIn("Skydiving.cmd", start_cmd)
         self.assertIn("down --apply", stop_cmd)
 
 

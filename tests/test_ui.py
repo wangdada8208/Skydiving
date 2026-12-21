@@ -166,24 +166,25 @@ class TestControlPanelUI(unittest.TestCase):
 
     def test_tray_and_menubar_scripts_structure(self) -> None:
         sdir = Path(__file__).resolve().parents[1] / "scripts"
-        ps1 = (sdir / "Skydiving_Tray.ps1").read_text(encoding="utf-8")
+        ps1 = (sdir / "Skydiving_Tray.ps1").read_text(encoding="utf-8-sig")
         swift = (sdir / "skydiving_menubar.swift").read_text(encoding="utf-8")
-        # Windows tray keeps native dialog and must not call undefined Invoke-SkydivingPy
-        self.assertNotIn("http://127.0.0.1:8765/ui", ps1)
+        # Both trays retire duplicated native settings forms and open the Web Control Panel (/ui?lang=...)
+        self.assertNotIn("Show-SettingsDialog", ps1)
+        self.assertNotIn("$VoicePresetKeys", ps1)
+        self.assertNotIn("Build-VoicePresetUrl", ps1)
         self.assertNotIn("Invoke-SkydivingPy", ps1)
-        self.assertIn("Invoke-PyJson", ps1)
-        # macOS menu bar promotes the full Web Control Panel (/ui) while keeping safe native quick settings
+        self.assertIn("/ui?lang=", ps1)
+        self.assertIn("#ops", ps1)
         self.assertIn("http://127.0.0.1:\\(port)/ui", swift)
+        self.assertIn("?lang=\\(lang)", swift)
         self.assertIn("openControlPanel", swift)
-        # Native Settings window + bilingual labels + language switcher
-        for label in ("Settings", "设置", "Stop & Rollback", "停止并回滚", "Check for Updates", "检查更新", "Language"):
+        self.assertNotIn("SettingsWindowController", swift)
+        self.assertNotIn("kVoicePresetKeys", swift)
+        self.assertNotIn("buildPresetURL", swift)
+        # Bilingual labels + language switcher in both trays
+        for label in ("Open Control Panel", "打开控制面板", "Check for Updates", "检查更新", "Language", "Advanced", "高级"):
             self.assertIn(label, ps1)
             self.assertIn(label, swift)
-        self.assertIn("NSWindow", swift)
-        self.assertIn("NSSecureTextField", swift)
-        self.assertIn("isReleasedWhenClosed = false", swift)
-        self.assertIn("NSText.paste", swift)
-        self.assertIn("NSApp.mainMenu", swift)
         self.assertIn("NSMenuDelegate", swift)
         self.assertIn("forwarder start", swift)
         self.assertIn("forwarder stop", swift)
@@ -203,11 +204,10 @@ class TestControlPanelUI(unittest.TestCase):
         self.assertIn("ownershipRepairShellSnippet", swift)
         self.assertIn("SKYDIVING_REAL_USER", swift)
         self.assertIn("/usr/sbin/chown -R", swift)
-        self.assertIn("realtime_preset", swift)
-        self.assertIn("realtime_key_source", swift)
         self.assertTrue((sdir / "Skydiving_Tray.ps1").read_bytes().startswith(b"\xef\xbb\xbf"))
         self.assertIn("System.Windows.Forms.Form", ps1)
-        self.assertIn("UseSystemPasswordChar", ps1)
+        self.assertIn("[powershell]::Create()", ps1)
+        self.assertIn("BeginInvoke()", ps1)
         self.assertEqual(ps1.count("{"), ps1.count("}"))
         self.assertEqual(swift.count("{"), swift.count("}"))
         self.assertTrue((sdir / "Start_Tray.cmd").is_file())

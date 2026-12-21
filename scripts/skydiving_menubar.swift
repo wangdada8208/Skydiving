@@ -1,27 +1,6 @@
 import AppKit
 import Foundation
 
-private let kProviders: [(name: String, baseURL: String, keyEnv: String)] = [
-    ("custom", "https://api.example.com/v1", "SKYDIVING_API_KEY"),
-    ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY"),
-    ("anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
-    ("gemini", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
-    ("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
-    ("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY"),
-    ("kimi", "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY"),
-    ("ollama", "http://127.0.0.1:11434", ""),
-]
-
-private let kVoicePresetKeys: [String] = [
-    "custom",
-    "skybridge_agent",
-    "openai_realtime",
-    "openai_compat",
-    "gemini_live",
-    "bailian_cn",
-    "bailian_intl",
-]
-
 private struct RuntimeStatusSnapshot {
     var httpPort: Int = 8765
     var splitTLSPort: Int = 8443
@@ -298,610 +277,6 @@ private func runPythonScriptJSON(
     }
 }
 
-final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NSComboBoxDelegate {
-    let window: NSWindow
-    private let appRoot: String
-    private var lang: String
-    private let onStatusChange: (String) -> Void
-    private let onOpenWebUI: () -> Void
-    private let onRollbackRequested: (@escaping (Bool, String) -> Void) -> Void
-
-    // Preserve fields managed primarily in the Web Control Panel so quick save never clobbers them.
-    private var loadedVoicePreset: String = "custom"
-    private var loadedVoiceTransport: String = "auto"
-    private var loadedVoiceHost: String = ""
-    private var loadedVoiceKeySource: String = "auto"
-    private var voicePresetModified: Bool = false
-
-    private let lblTip = NSTextField(labelWithString: "")
-    private let btnOpenWeb = NSButton()
-    private let lblProvider = NSTextField(labelWithString: "")
-    private let lblBaseURL = NSTextField(labelWithString: "")
-    private let lblPrimary = NSTextField(labelWithString: "")
-    private let lblApiKey = NSTextField(labelWithString: "")
-    private let lblKeyHint = NSTextField(labelWithString: "")
-    private let lblSecondary = NSTextField(labelWithString: "")
-    private let lblVoiceMode = NSTextField(labelWithString: "")
-    private let lblVoicePreset = NSTextField(labelWithString: "")
-    private let lblRealtimeHost = NSTextField(labelWithString: "")
-    private let lblVoiceModel = NSTextField(labelWithString: "")
-    private let lblRealtimeURL = NSTextField(labelWithString: "")
-    private let lblRealtimeKey = NSTextField(labelWithString: "")
-    private let lblRealtimeKeyHint = NSTextField(labelWithString: "")
-
-    private let popProvider = NSPopUpButton()
-    private let txtBaseURL = NSTextField()
-    private let txtPrimary = NSTextField()
-    private let txtApiKey = NSSecureTextField()
-    private let chkDual = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let txtSecondary = NSTextField()
-    private let popVoiceMode = NSPopUpButton()
-    private let popVoicePreset = NSPopUpButton()
-    private let txtRealtimeHost = NSTextField()
-    private let cmbVoiceModel = NSComboBox()
-    private let txtRealtimeURL = NSTextField()
-    private let txtRealtimeKey = NSSecureTextField()
-
-    private let btnSave = NSButton()
-    private let btnDoctor = NSButton()
-    private let btnRollback = NSButton()
-    private let txtOutput = NSTextView()
-
-    init(
-        appRoot: String,
-        lang: String,
-        onStatusChange: @escaping (String) -> Void,
-        onOpenWebUI: @escaping () -> Void,
-        onRollbackRequested: @escaping (@escaping (Bool, String) -> Void) -> Void
-    ) {
-        self.appRoot = appRoot
-        self.lang = lang
-        self.onStatusChange = onStatusChange
-        self.onOpenWebUI = onOpenWebUI
-        self.onRollbackRequested = onRollbackRequested
-
-        let rect = NSRect(x: 0, y: 0, width: 560, height: 760)
-        self.window = NSWindow(
-            contentRect: rect,
-            styleMask: [.titled, .closable, .miniaturizable],
-            backing: .buffered,
-            defer: false
-        )
-        super.init()
-        self.window.isReleasedWhenClosed = false
-        self.window.center()
-        self.window.delegate = self
-
-        buildUI()
-        applyLanguage(lang)
-        loadCurrentState()
-    }
-
-    private func t(_ zh: String, _ en: String) -> String {
-        return lang == "zh" ? zh : en
-    }
-
-    private func buildUI() {
-        guard let content = window.contentView else { return }
-
-        lblTip.textColor = .secondaryLabelColor
-        lblTip.font = NSFont.systemFont(ofSize: 11.5)
-        lblTip.lineBreakMode = .byWordWrapping
-        lblTip.maximumNumberOfLines = 2
-        btnOpenWeb.bezelStyle = .rounded
-        btnOpenWeb.target = self
-        btnOpenWeb.action = #selector(openWebClicked)
-
-        popProvider.addItems(withTitles: kProviders.map { $0.name })
-        popProvider.target = self
-        popProvider.action = #selector(providerChanged)
-
-        chkDual.target = self
-        chkDual.action = #selector(dualToggled)
-
-        for tf in [txtBaseURL, txtPrimary, txtApiKey, txtSecondary, txtRealtimeHost, txtRealtimeURL, txtRealtimeKey] {
-            tf.isEditable = true
-            tf.isSelectable = true
-        }
-        popVoiceMode.addItems(withTitles: ["auto", "webrtc_upstream", "off"])
-        popVoicePreset.target = self
-        popVoicePreset.action = #selector(voicePresetChanged)
-        txtRealtimeHost.target = self
-        txtRealtimeHost.action = #selector(updateRealtimeURLPreview)
-        txtRealtimeHost.delegate = self
-        cmbVoiceModel.isEditable = true
-        cmbVoiceModel.isSelectable = true
-        cmbVoiceModel.usesDataSource = false
-        cmbVoiceModel.addItems(withObjectValues: [
-            "gpt-realtime",
-            "gpt-4o-realtime-preview",
-            "qwen3.8-omni-flash-realtime",
-            "qwen3.5-omni-plus-realtime",
-            "qwen-omni-turbo-realtime",
-            "gemini-live-1",
-            "gemini-2.5-flash-native-audio-preview-09-2025",
-        ])
-        cmbVoiceModel.delegate = self
-        cmbVoiceModel.target = self
-        cmbVoiceModel.action = #selector(updateRealtimeURLPreview)
-        txtRealtimeURL.placeholderString = "https://your-realtime-server.example/realtime/sd"
-        lblRealtimeKeyHint.textColor = .secondaryLabelColor
-        lblRealtimeKeyHint.font = NSFont.systemFont(ofSize: 11)
-        txtBaseURL.placeholderString = "https://api.example.com/v1"
-        txtPrimary.placeholderString = "your-primary-model"
-        txtSecondary.placeholderString = "your-secondary-model"
-        lblKeyHint.textColor = .secondaryLabelColor
-        lblKeyHint.font = NSFont.systemFont(ofSize: 11)
-
-        btnSave.bezelStyle = .rounded
-        btnSave.keyEquivalent = "\r"
-        btnSave.target = self
-        btnSave.action = #selector(saveClicked)
-
-        btnDoctor.bezelStyle = .rounded
-        btnDoctor.target = self
-        btnDoctor.action = #selector(doctorClicked)
-
-        btnRollback.bezelStyle = .rounded
-        btnRollback.target = self
-        btnRollback.action = #selector(rollbackClicked)
-
-        let leftX: CGFloat = 24
-        let fieldX: CGFloat = 156
-        let fieldW: CGFloat = 376
-        var y: CGFloat = 710
-
-        lblTip.frame = NSRect(x: leftX, y: y - 4, width: 356, height: 32)
-        btnOpenWeb.frame = NSRect(x: leftX + 366, y: y, width: 142, height: 28)
-        content.addSubview(lblTip)
-        content.addSubview(btnOpenWeb)
-        y -= 44
-
-        func placeRow(_ label: NSTextField, _ control: NSView, height: CGFloat = 24) {
-            label.frame = NSRect(x: leftX, y: y + 2, width: 124, height: 20)
-            label.alignment = .right
-            control.frame = NSRect(x: fieldX, y: y, width: fieldW, height: height)
-            content.addSubview(label)
-            content.addSubview(control)
-            y -= 36
-        }
-
-        placeRow(lblProvider, popProvider)
-        placeRow(lblBaseURL, txtBaseURL)
-        placeRow(lblPrimary, txtPrimary)
-        placeRow(lblApiKey, txtApiKey)
-
-        lblKeyHint.frame = NSRect(x: fieldX, y: y + 16, width: fieldW, height: 18)
-        content.addSubview(lblKeyHint)
-        y -= 14
-
-        chkDual.frame = NSRect(x: fieldX, y: y, width: fieldW, height: 22)
-        content.addSubview(chkDual)
-        y -= 34
-
-        placeRow(lblSecondary, txtSecondary)
-
-        placeRow(lblVoiceMode, popVoiceMode)
-        placeRow(lblVoicePreset, popVoicePreset)
-        placeRow(lblRealtimeHost, txtRealtimeHost)
-        placeRow(lblVoiceModel, cmbVoiceModel)
-        placeRow(lblRealtimeURL, txtRealtimeURL)
-        placeRow(lblRealtimeKey, txtRealtimeKey)
-        lblRealtimeKeyHint.frame = NSRect(x: fieldX, y: y + 16, width: fieldW, height: 18)
-        content.addSubview(lblRealtimeKeyHint)
-        y -= 14
-
-        btnSave.frame = NSRect(x: fieldX, y: y - 4, width: 112, height: 30)
-        btnDoctor.frame = NSRect(x: fieldX + 124, y: y - 4, width: 116, height: 30)
-        btnRollback.frame = NSRect(x: fieldX + 252, y: y - 4, width: 124, height: 30)
-        content.addSubview(btnSave)
-        content.addSubview(btnDoctor)
-        content.addSubview(btnRollback)
-        y -= 22
-
-        let scroll = NSScrollView(frame: NSRect(x: leftX, y: 20, width: 512, height: max(110, y - 24)))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        txtOutput.isEditable = false
-        txtOutput.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        txtOutput.frame = NSRect(x: 0, y: 0, width: 510, height: max(110, y - 24))
-        scroll.documentView = txtOutput
-        content.addSubview(scroll)
-    }
-
-    func applyLanguage(_ newLang: String) {
-        self.lang = newLang
-        window.title = t("Skydiving 快速设置（原生弹窗）", "Skydiving Quick Settings")
-        lblTip.stringValue = t(
-            "推荐打开「控制面板」拉取模型列表、执行文本/语音连通测试与 3 步语音向导。",
-            "Use Control Panel for model fetching, text/voice tests, and the 3-step voice wizard."
-        )
-        btnOpenWeb.title = t("打开控制面板…", "Open Panel…")
-        lblProvider.stringValue = t("提供商:", "Provider:")
-        lblBaseURL.stringValue = t("Base URL:", "Base URL:")
-        lblPrimary.stringValue = t("主模型:", "Primary Model:")
-        lblApiKey.stringValue = t("API Key:", "API Key:")
-        txtApiKey.placeholderString = t("输入新密钥以保存/更新（留空保持不变）", "Enter new key to update (blank keeps current)")
-        chkDual.title = t("启用可选双模型路由（Secondary）", "Enable optional dual-model routing (Secondary)")
-        lblSecondary.stringValue = t("副模型:", "Secondary Model:")
-        lblVoiceMode.stringValue = t("语音模式:", "Voice Mode:")
-        lblVoicePreset.stringValue = t("语音服务:", "Voice Preset:")
-        let prevIdx = popVoicePreset.indexOfSelectedItem
-        popVoicePreset.removeAllItems()
-        popVoicePreset.addItems(withTitles: [
-            t("自定义端点 URL", "Custom Endpoint URL"),
-            "OpenAI Realtime",
-            t("OpenAI 兼容中转", "OpenAI Compatible Relay"),
-            "Gemini Live",
-            t("阿里云百炼（北京）", "Alibaba Cloud Bailian (Beijing)"),
-            t("阿里云百炼（新加坡）", "Alibaba Cloud Bailian (Singapore)"),
-        ])
-        if prevIdx >= 0 && prevIdx < popVoicePreset.numberOfItems {
-            popVoicePreset.selectItem(at: prevIdx)
-        }
-        lblRealtimeHost.stringValue = t("业务空间/Host:", "Workspace / Host:")
-        txtRealtimeHost.placeholderString = t("域名或业务空间 ID", "Host or workspace ID")
-        lblVoiceModel.stringValue = t("语音模型:", "Voice Model:")
-        cmbVoiceModel.placeholderString = t("选择或输入模型 ID", "Pick or type model ID")
-        lblRealtimeURL.stringValue = t("实时语音 URL:", "Realtime URL:")
-        lblRealtimeKey.stringValue = t("实时语音密钥:", "Realtime Key:")
-        txtRealtimeKey.placeholderString = t("可选；留空保持不变", "Optional; blank keeps current")
-        btnSave.title = t("保存设置", "Save Settings")
-        btnDoctor.title = t("环境体检", "Run Doctor")
-        btnRollback.title = t("回滚 Hosts", "Rollback Hosts")
-        if txtOutput.string.isEmpty {
-            txtOutput.string = t("就绪。所有 API Key 仅以 0600 权限保存在本地 .env，绝不回显明文；保存不会冲掉控制面板中的语音高级字段。", "Ready. API keys are stored locally in .env (0600) and never echoed; quick save preserves all Control Panel voice fields.")
-        }
-    }
-
-    func show() {
-        loadCurrentState()
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    func runDoctorAndShow() {
-        show()
-        doctorClicked()
-    }
-
-    @objc private func openWebClicked() {
-        onOpenWebUI()
-    }
-
-    private func setControlsBusy(_ busy: Bool) {
-        btnSave.isEnabled = !busy
-        btnDoctor.isEnabled = !busy
-        btnRollback.isEnabled = !busy
-    }
-
-    private func loadCurrentState() {
-        let paths = resolveUserConfigPaths(appRoot: appRoot)
-        let root = appRoot
-        setControlsBusy(true)
-        let pyScript = """
-        import json, sys
-        from pathlib import Path
-        from skydiving.config import load_config
-        from skydiving.ui import build_ui_state
-        req = json.loads(sys.stdin.read())
-        cp = Path(req["config_path"])
-        ep = Path(req["env_path"])
-        cfg = load_config(cp if cp.is_file() else None)
-        st = build_ui_state(cfg, env_path=ep, trace_stats={}, pool_stats={}, route_status={})
-        print(json.dumps(st, ensure_ascii=False))
-        """
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (code, out) = runPythonScriptJSON(
-                appRoot: root,
-                envPath: paths.envPath,
-                script: pyScript,
-                stdinPayload: ["config_path": paths.configPath, "env_path": paths.envPath]
-            )
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.setControlsBusy(false)
-                guard code == 0,
-                      let data = out.data(using: .utf8),
-                      let st = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    return
-                }
-                if let prov = st["provider"] as? String {
-                    self.popProvider.selectItem(withTitle: prov)
-                }
-                self.txtBaseURL.stringValue = (st["base_url"] as? String) ?? ""
-                self.txtPrimary.stringValue = (st["primary_model"] as? String) ?? ""
-                let dual = (st["dual_model_enabled"] as? Bool) ?? false
-                self.chkDual.state = dual ? .on : .off
-                self.txtSecondary.stringValue = (st["secondary_model"] as? String) ?? ""
-                self.txtSecondary.isEnabled = dual
-
-                let envName = (st["api_key_env"] as? String) ?? ""
-                let keySet = (st["api_key_set"] as? Bool) ?? false
-                let hint = (st["api_key_hint"] as? String) ?? ""
-                if envName.isEmpty {
-                    self.lblKeyHint.stringValue = self.t("当前提供商无需 API Key", "No API key required for this provider")
-                } else if keySet {
-                    self.lblKeyHint.stringValue = self.t("已配置 (\(envName): \(hint.isEmpty ? "****" : hint))", "Configured (\(envName): \(hint.isEmpty ? "****" : hint))")
-                } else {
-                    self.lblKeyHint.stringValue = self.t("未配置 (\(envName))", "Not set (\(envName))")
-                }
-
-                let vm = (st["voice_mode"] as? String) ?? "auto"
-                if self.popVoiceMode.itemTitles.contains(vm) {
-                    self.popVoiceMode.selectItem(withTitle: vm)
-                }
-                self.txtRealtimeURL.stringValue = (st["realtime_upstream_url"] as? String) ?? ""
-                let parsed = st["realtime_parsed"] as? [String: Any]
-                let pKey = ((st["realtime_preset"] as? String) ?? ((parsed?["preset"] as? String) ?? "custom")).lowercased()
-                let pHost = (st["realtime_host"] as? String) ?? ((parsed?["host"] as? String) ?? "")
-                let pModel = (st["realtime_model"] as? String) ?? ((parsed?["model"] as? String) ?? "")
-                let pTransport = (st["realtime_transport"] as? String) ?? "auto"
-                let pKeySource = (st["realtime_key_source"] as? String) ?? "auto"
-
-                self.loadedVoicePreset = pKey.isEmpty ? "custom" : pKey
-                self.loadedVoiceTransport = pTransport.isEmpty ? "auto" : pTransport
-                self.loadedVoiceHost = pHost
-                self.loadedVoiceKeySource = pKeySource.isEmpty ? "auto" : pKeySource
-                self.voicePresetModified = false
-
-                let presetIdx = kVoicePresetKeys.firstIndex(of: self.loadedVoicePreset) ?? 0
-                self.popVoicePreset.selectItem(at: presetIdx)
-                self.txtRealtimeHost.stringValue = pHost
-                self.cmbVoiceModel.stringValue = pModel
-                let isCustom = (presetIdx == 0)
-                self.txtRealtimeHost.isEnabled = !isCustom
-                self.cmbVoiceModel.isEnabled = true
-                self.txtRealtimeURL.isEditable = isCustom
-                let rtEnv = (st["realtime_api_key_env"] as? String) ?? "SKYDIVING_REALTIME_API_KEY"
-                let rtSet = (st["realtime_api_key_set"] as? Bool) ?? false
-                let rtHint = (st["realtime_api_key_hint"] as? String) ?? ""
-                if rtSet {
-                    self.lblRealtimeKeyHint.stringValue = self.t("已配置 (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint)) · 来源: \(pKeySource)", "Configured (\(rtEnv): \(rtHint.isEmpty ? "****" : rtHint)) · source: \(pKeySource)")
-                } else {
-                    self.lblRealtimeKeyHint.stringValue = self.t("未单独配置 (\(rtEnv)) · 当前来源: \(pKeySource)", "Not set (\(rtEnv)) · source: \(pKeySource)")
-                }
-            }
-        }
-    }
-
-    @objc private func providerChanged() {
-        let name = popProvider.titleOfSelectedItem ?? "custom"
-        if let info = kProviders.first(where: { $0.name == name }) {
-            txtBaseURL.stringValue = info.baseURL
-        }
-    }
-
-    @objc private func dualToggled() {
-        txtSecondary.isEnabled = (chkDual.state == .on)
-    }
-
-    private func selectedVoicePresetKey() -> String {
-        let idx = popVoicePreset.indexOfSelectedItem
-        if idx >= 0 && idx < kVoicePresetKeys.count {
-            return kVoicePresetKeys[idx]
-        }
-        return "custom"
-    }
-
-    private func stripHostOnly(_ rawInput: String) -> String {
-        var raw = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        for pfx in ["https://", "http://", "wss://", "ws://"] {
-            if raw.lowercased().hasPrefix(pfx) {
-                raw = String(raw.dropFirst(pfx.count))
-            }
-        }
-        if let slash = raw.firstIndex(of: "/") { raw = String(raw[..<slash]) }
-        if let q = raw.firstIndex(of: "?") { raw = String(raw[..<q]) }
-        while raw.hasSuffix(".") { raw.removeLast() }
-        return raw
-    }
-
-    private func buildPresetURL(preset: String, hostOrID: String, model: String, transport: String) -> String {
-        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let enc = m.addingPercentEncoding(withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))) ?? m
-        if preset == "bailian_cn" || preset == "bailian_intl" {
-            let region = (preset == "bailian_cn") ? "cn-beijing" : "ap-southeast-1"
-            let raw = stripHostOnly(hostOrID)
-            if raw.isEmpty { return "" }
-            let host = raw.lowercased().contains(".maas.aliyuncs.com") ? raw : "\(raw).\(region).maas.aliyuncs.com"
-            return m.isEmpty ? "https://\(host)/api/v1/webrtc/realtime" : "https://\(host)/api/v1/webrtc/realtime?model=\(enc)"
-        }
-        if preset == "openai_realtime" {
-            let host = stripHostOnly(hostOrID).isEmpty ? "api.openai.com" : stripHostOnly(hostOrID)
-            let scheme = (transport == "websocket") ? "wss" : "https"
-            return m.isEmpty ? "\(scheme)://\(host)/v1/realtime" : "\(scheme)://\(host)/v1/realtime?model=\(enc)"
-        }
-        if preset == "gemini_live" {
-            let host = stripHostOnly(hostOrID).isEmpty ? "generativelanguage.googleapis.com" : stripHostOnly(hostOrID)
-            return "wss://\(host)/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-        }
-        if preset == "openai_compat" {
-            var raw = hostOrID.trimmingCharacters(in: .whitespacesAndNewlines)
-            while raw.hasSuffix("/") { raw.removeLast() }
-            if raw.isEmpty { return "" }
-            if !raw.contains("://") {
-                raw = ((transport == "websocket") ? "wss://" : "https://") + raw
-            }
-            guard var comps = URLComponents(string: raw), let host = comps.host, !host.isEmpty else {
-                return ""
-            }
-            let origScheme = (comps.scheme ?? "https").lowercased()
-            if transport == "websocket" {
-                comps.scheme = (origScheme == "http" || origScheme == "ws") ? "ws" : "wss"
-            } else {
-                comps.scheme = (origScheme == "http" || origScheme == "ws") ? "http" : "https"
-            }
-            var path = comps.path
-            while path.hasSuffix("/") { path.removeLast() }
-            for suffix in ["/chat/completions", "/completions", "/responses", "/models", "/realtime/sd", "/realtime"] {
-                if path.lowercased().hasSuffix(suffix) {
-                    path = String(path.dropLast(suffix.count))
-                    while path.hasSuffix("/") { path.removeLast() }
-                    break
-                }
-            }
-            if path.isEmpty { path = "/v1" }
-            comps.path = path + "/realtime"
-            comps.query = m.isEmpty ? nil : "model=\(enc)"
-            return comps.string ?? ""
-        }
-        return txtRealtimeURL.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    @objc private func voicePresetChanged() {
-        voicePresetModified = true
-        let key = selectedVoicePresetKey()
-        let isCustom = (key == "custom")
-        txtRealtimeHost.isEnabled = !isCustom
-        cmbVoiceModel.isEnabled = true
-        txtRealtimeURL.isEditable = isCustom
-        if (key == "bailian_cn" || key == "bailian_intl") && cmbVoiceModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            cmbVoiceModel.stringValue = "qwen3.8-omni-flash-realtime"
-        } else if key == "openai_realtime" && txtRealtimeHost.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            txtRealtimeHost.stringValue = "api.openai.com"
-        } else if key == "gemini_live" && txtRealtimeHost.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            txtRealtimeHost.stringValue = "generativelanguage.googleapis.com"
-        }
-        updateRealtimeURLPreview()
-    }
-
-    @objc private func updateRealtimeURLPreview() {
-        let key = selectedVoicePresetKey()
-        if key == "custom" { return }
-        let effTransport = (key == loadedVoicePreset) ? loadedVoiceTransport : (key == "gemini_live" ? "websocket" : "webrtc")
-        txtRealtimeURL.stringValue = buildPresetURL(
-            preset: key,
-            hostOrID: txtRealtimeHost.stringValue,
-            model: cmbVoiceModel.stringValue,
-            transport: effTransport
-        )
-    }
-
-    func controlTextDidChange(_ obj: Notification) {
-        if let tf = obj.object as? NSControl, (tf === txtRealtimeHost || tf === cmbVoiceModel) {
-            voicePresetModified = true
-            updateRealtimeURLPreview()
-        }
-    }
-
-    func comboBoxSelectionDidChange(_ notification: Notification) {
-        if let cb = notification.object as? NSComboBox, cb === cmbVoiceModel {
-            voicePresetModified = true
-            DispatchQueue.main.async { [weak self] in
-                self?.updateRealtimeURLPreview()
-            }
-        }
-    }
-
-    @objc private func saveClicked() {
-        let paths = resolveUserConfigPaths(appRoot: appRoot)
-        let selPreset = voicePresetModified ? selectedVoicePresetKey() : loadedVoicePreset
-        let selTransport = voicePresetModified
-            ? ((selPreset == loadedVoicePreset) ? loadedVoiceTransport : (selPreset == "gemini_live" ? "websocket" : (selPreset == "custom" ? "auto" : "webrtc")))
-            : loadedVoiceTransport
-        let selHost = (selPreset == "custom")
-            ? ""
-            : txtRealtimeHost.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        var payload: [String: Any] = [
-            "config_path": paths.configPath,
-            "env_path": paths.envPath,
-            "provider": popProvider.titleOfSelectedItem ?? "custom",
-            "base_url": txtBaseURL.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            "primary_model": txtPrimary.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            "dual_model_enabled": (chkDual.state == .on),
-            "secondary_model": txtSecondary.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            "voice_mode": popVoiceMode.titleOfSelectedItem ?? "auto",
-            "realtime_preset": selPreset,
-            "realtime_transport": selTransport,
-            "realtime_host": selHost,
-            "realtime_key_source": loadedVoiceKeySource,
-            "realtime_upstream_url": txtRealtimeURL.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            "realtime_model": cmbVoiceModel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-        ]
-        let newKey = txtApiKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !newKey.isEmpty { payload["api_key"] = newKey }
-        let newRtKey = txtRealtimeKey.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !newRtKey.isEmpty { payload["realtime_api_key"] = newRtKey }
-
-        let pyScript = """
-        import json, sys
-        from pathlib import Path
-        from skydiving.config import load_config
-        from skydiving.ui import apply_ui_config_update, build_ui_state
-        req = json.loads(sys.stdin.read())
-        cp = Path(req.pop("config_path"))
-        ep = Path(req.pop("env_path"))
-        cfg = load_config(cp if cp.is_file() else None)
-        warns = apply_ui_config_update(cfg, req, config_path=cp, env_path=ep)
-        st = build_ui_state(cfg, env_path=ep, trace_stats={}, pool_stats={}, route_status={})
-        print(json.dumps({"status": "saved", "config_path": str(cp), "api_key_set": st["api_key_set"], "api_key_hint": st["api_key_hint"], "warnings": warns}, ensure_ascii=False))
-        """
-        let root = appRoot
-        setControlsBusy(true)
-        txtOutput.string = t("正在保存配置…", "Saving settings…")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (code, out) = runPythonScriptJSON(appRoot: root, envPath: paths.envPath, script: pyScript, stdinPayload: payload)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.setControlsBusy(false)
-                self.txtApiKey.stringValue = ""
-                self.txtRealtimeKey.stringValue = ""
-                if code == 0 {
-                    logMessage("Settings saved to \(paths.configPath) (secret masked).")
-                    self.loadCurrentState()
-                    self.txtOutput.string = self.t("已保存配置并写入本地 .env（0600 权限，密钥已脱敏）。\n", "Settings saved and key written to local .env (0600, masked).\n") + out
-                    self.onStatusChange(self.t("配置已保存", "Settings saved"))
-                } else {
-                    logMessage("Settings save failed: \(out)")
-                    self.txtOutput.string = self.t("保存失败：\n", "Save failed:\n") + out
-                }
-            }
-        }
-    }
-
-    @objc private func doctorClicked() {
-        let paths = resolveUserConfigPaths(appRoot: appRoot)
-        let root = appRoot
-        let pyScript = """
-        import json, sys
-        from pathlib import Path
-        from skydiving.config import load_config
-        from skydiving.doctor import run_skydive_e2e_check
-        req = json.loads(sys.stdin.read())
-        cp = Path(req["config_path"])
-        cfg_p = cp if cp.is_file() else None
-        cfg = load_config(cfg_p)
-        print(json.dumps(run_skydive_e2e_check(cfg, config_path=cfg_p), ensure_ascii=False, indent=2))
-        """
-        setControlsBusy(true)
-        txtOutput.string = t("正在运行全链路体检…", "Running E2E diagnostics…")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (_, out) = runPythonScriptJSON(appRoot: root, envPath: paths.envPath, script: pyScript, stdinPayload: ["config_path": paths.configPath])
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.setControlsBusy(false)
-                self.txtOutput.string = out
-            }
-        }
-    }
-
-    @objc private func rollbackClicked() {
-        setControlsBusy(true)
-        txtOutput.string = t("正在请求管理员权限以停止 443 转发、回滚 /etc/hosts 并刷新 DNS…", "Requesting admin privileges to stop port 443 forwarder, roll back /etc/hosts, and flush DNS…")
-        onRollbackRequested { [weak self] ok, out in
-            guard let self = self else { return }
-            self.setControlsBusy(false)
-            if ok {
-                self.txtOutput.string = self.t("已完成回滚（443 转发已停止、/etc/hosts 已还原、DNS 已刷新）。\n", "Rollback completed (forwarder stopped, /etc/hosts restored, DNS flushed).\n") + out
-                self.onStatusChange(self.t("已执行回滚", "Rollback executed"))
-            } else {
-                self.txtOutput.string = self.t("回滚未完成或已取消：\n", "Rollback failed or cancelled:\n") + out
-            }
-        }
-    }
-}
-
 final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var statusLine: NSMenuItem!
@@ -910,6 +285,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var statusCALine: NSMenuItem!
     private var statusHostsLine: NSMenuItem!
     private var statusModelsLine: NSMenuItem!
+    private var primaryToggleItem: NSMenuItem!
     private var startMenuItem: NSMenuItem!
     private var stopMenuItem: NSMenuItem!
 
@@ -919,7 +295,6 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var snapshot = RuntimeStatusSnapshot()
     private var serverProcess: Process?
     private var serverLogHandle: FileHandle?
-    private var settingsController: SettingsWindowController?
     private var updateProgressController: UpdateProgressWindowController?
     private var activeDownloader: AppUpdateDownloader?
     private var lang: String
@@ -936,22 +311,11 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.3.14). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.3.15). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
-        if let button = item.button {
-            if #available(macOS 11.0, *),
-               let img = NSImage(systemSymbolName: "airplane.circle", accessibilityDescription: "Skydiving") {
-                img.isTemplate = true
-                button.image = img
-                button.imagePosition = .imageLeading
-                button.title = " SD"
-            } else {
-                button.title = "SD"
-            }
-            button.toolTip = "Skydiving"
-        }
+        updateStatusBarAppearance()
 
         setupMainMenu()
         rebuildMenu()
@@ -1024,44 +388,71 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         let menu = NSMenu()
         menu.delegate = self
 
+        // 1. Plain-language status summary
         let line = makeInfoItem(currentStatusTitle())
         self.statusLine = line
         menu.addItem(line)
+
+        // 2. Active model summary
+        self.statusModelsLine = makeInfoItem("")
+        menu.addItem(statusModelsLine)
+
+        // 3. Separator
+        menu.addItem(NSMenuItem.separator())
+
+        // 4. Primary context-aware Connect / Disconnect toggle
+        let toggleItem = NSMenuItem(
+            title: t("连接并接管流量…", "Connect & Route Traffic…"),
+            action: #selector(primaryToggleClicked),
+            keyEquivalent: "s"
+        )
+        self.primaryToggleItem = toggleItem
+        menu.addItem(toggleItem)
+
+        // 5. Open Control Panel & Settings (Cmd+,)
+        menu.addItem(withTitle: t("打开控制面板与设置…", "Open Control Panel & Settings…"), action: #selector(openControlPanel), keyEquivalent: ",")
+
+        // 6. Run Health Check -> opens Web Control Panel #ops tab
+        menu.addItem(withTitle: t("运行健康检查", "Run Health Check"), action: #selector(runDoctor), keyEquivalent: "d")
+
+        // 7. Separator
+        menu.addItem(NSMenuItem.separator())
+
+        // 8. Nested Advanced submenu (telemetry, manual actions, updates, language, logs)
+        let advMenuItem = NSMenuItem(title: t("高级", "Advanced"), action: nil, keyEquivalent: "")
+        let advSub = NSMenu()
 
         self.statusServiceLine = makeInfoItem("")
         self.statusForwarderLine = makeInfoItem("")
         self.statusCALine = makeInfoItem("")
         self.statusHostsLine = makeInfoItem("")
-        self.statusModelsLine = makeInfoItem("")
-        menu.addItem(statusServiceLine)
-        menu.addItem(statusForwarderLine)
-        menu.addItem(statusCALine)
-        menu.addItem(statusHostsLine)
-        menu.addItem(statusModelsLine)
+        advSub.addItem(statusServiceLine)
+        advSub.addItem(statusForwarderLine)
+        advSub.addItem(statusCALine)
+        advSub.addItem(statusHostsLine)
+        advSub.addItem(NSMenuItem.separator())
 
-        menu.addItem(NSMenuItem.separator())
-
-        menu.addItem(withTitle: t("打开控制面板（模型 / 语音 / 连通测试）…", "Open Control Panel (Models / Voice / Tests)…"), action: #selector(openControlPanel), keyEquivalent: "o")
-        menu.addItem(withTitle: t("一键接管流量（信任 CA + Hosts + 443 转发）…", "Enable Routing (Trust CA + Hosts + :443)…"), action: #selector(enableRoutingAdmin), keyEquivalent: "")
-        menu.addItem(withTitle: t("生成并信任本地 CA 证书…", "Generate & Trust Local CA Cert…"), action: #selector(generateAndTrustCA), keyEquivalent: "")
-
-        menu.addItem(NSMenuItem.separator())
-
-        let sItem = NSMenuItem(title: t("启动服务", "Start Service"), action: #selector(startServiceClicked), keyEquivalent: "s")
+        let sItem = NSMenuItem(title: t("仅启动本地服务", "Start Local Service Only"), action: #selector(startServiceClicked), keyEquivalent: "")
         sItem.isEnabled = !isServiceRunning
+        sItem.target = self
         self.startMenuItem = sItem
-        menu.addItem(sItem)
+        advSub.addItem(sItem)
 
         let xItem = NSMenuItem(title: t("停止并回滚", "Stop & Rollback"), action: #selector(stopService), keyEquivalent: "x")
         xItem.isEnabled = isServiceRunning || snapshot.hostsRouted || snapshot.forwarderRunning
+        xItem.target = self
         self.stopMenuItem = xItem
-        menu.addItem(xItem)
+        advSub.addItem(xItem)
 
-        menu.addItem(NSMenuItem.separator())
+        let caItem = NSMenuItem(title: t("生成并信任本地 CA 证书…", "Generate & Trust Local CA Cert…"), action: #selector(generateAndTrustCA), keyEquivalent: "")
+        caItem.target = self
+        advSub.addItem(caItem)
 
-        menu.addItem(withTitle: t("快速设置（原生弹窗）…", "Quick Settings (Native)…"), action: #selector(openSettings), keyEquivalent: ",")
-        menu.addItem(withTitle: t("全链路体检", "Doctor & E2E Check"), action: #selector(runDoctor), keyEquivalent: "d")
-        menu.addItem(withTitle: t("检查更新", "Check for Updates"), action: #selector(checkUpdates), keyEquivalent: "u")
+        advSub.addItem(NSMenuItem.separator())
+
+        let updItem = NSMenuItem(title: t("检查更新", "Check for Updates"), action: #selector(checkUpdates), keyEquivalent: "u")
+        updItem.target = self
+        advSub.addItem(updItem)
 
         let langMenuItem = NSMenuItem(title: t("语言 / Language", "Language / 语言"), action: nil, keyEquivalent: "")
         let langSub = NSMenu()
@@ -1074,11 +465,25 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         langSub.addItem(zhItem)
         langSub.addItem(enItem)
         langMenuItem.submenu = langSub
-        menu.addItem(langMenuItem)
+        advSub.addItem(langMenuItem)
 
-        menu.addItem(withTitle: t("查看服务日志", "Open Service Log"), action: #selector(openServiceLog), keyEquivalent: "")
-        menu.addItem(withTitle: t("查看菜单栏日志", "Open Menu Bar Log"), action: #selector(openLog), keyEquivalent: "l")
+        advSub.addItem(NSMenuItem.separator())
+
+        let svcLogItem = NSMenuItem(title: t("查看服务日志", "Open Service Log"), action: #selector(openServiceLog), keyEquivalent: "")
+        svcLogItem.target = self
+        advSub.addItem(svcLogItem)
+
+        let mbLogItem = NSMenuItem(title: t("查看菜单栏日志", "Open Menu Bar Log"), action: #selector(openLog), keyEquivalent: "l")
+        mbLogItem.target = self
+        advSub.addItem(mbLogItem)
+
+        advMenuItem.submenu = advSub
+        menu.addItem(advMenuItem)
+
+        // 9. Separator
         menu.addItem(NSMenuItem.separator())
+
+        // 10. Quit
         menu.addItem(withTitle: t("退出", "Quit"), action: #selector(quitApp), keyEquivalent: "q")
 
         menu.items.forEach { if $0.action != nil { $0.target = self } }
@@ -1108,7 +513,30 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             return .terminateNow
         }
 
-        statusLine?.title = t("状态：退出前正在清理路由…", "Status: Cleaning up routes before quitting…")
+        NSApp.activate(ignoringOtherApps: true)
+        let confirm = NSAlert()
+        confirm.messageText = t("退出前恢复网络设置？", "Restore Network Settings Before Quitting?")
+        confirm.informativeText = t(
+            "Skydiving 当前正在接管网络流量。恢复网络设置需要输入一次管理员密码，以确保退出后 chatgpt.com 仍可正常访问。",
+            "Skydiving is currently routing traffic. Restoring network settings requires your administrator password so chatgpt.com remains reachable after quitting."
+        )
+        confirm.alertStyle = .informational
+        confirm.addButton(withTitle: t("恢复网络并退出", "Restore Network & Quit"))
+        confirm.addButton(withTitle: t("取消", "Cancel"))
+        confirm.addButton(withTitle: t("直接退出", "Quit Without Restoring"))
+        let choice = confirm.runModal()
+        if choice == .alertSecondButtonReturn {
+            return .terminateCancel
+        }
+        if choice == .alertThirdButtonReturn {
+            let port = snapshot.httpPort
+            stopManagedServerProcessSync()
+            stopExternalServeProcessesSync(port: port)
+            isTerminatingAfterCleanup = true
+            return .terminateNow
+        }
+
+        statusLine?.title = t("状态：正在恢复网络设置…", "Status: Restoring network settings…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else {
                 DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
@@ -1127,19 +555,23 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 logMessage("Quit teardown failed/cancelled (code=\(code)): \(output)")
                 NSApp.activate(ignoringOtherApps: true)
                 let alert = NSAlert()
-                alert.messageText = self.t("退出前清理路由未完成", "Route Cleanup Not Completed")
+                alert.messageText = self.t("网络设置尚未恢复", "Network Settings Not Restored")
                 alert.informativeText = self.t(
-                    "检测到 /etc/hosts 接管或 443 端口转发仍处于启用状态。若此时强制退出，可能导致 chatgpt.com 无法访问。\n\n\(output)",
-                    "/etc/hosts routing or the port 443 forwarder is still active. Quitting now may leave chatgpt.com unreachable.\n\n\(output)"
+                    "管理员授权已取消或清理未完成。若直接退出，可能导致 chatgpt.com 暂时无法访问；详细日志已写入菜单栏日志。",
+                    "Administrator authorization was cancelled or cleanup did not finish. Quitting now may leave chatgpt.com unreachable. Full details were saved to the log."
                 )
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: self.t("取消退出", "Cancel Quit"))
                 alert.addButton(withTitle: self.t("仍然退出", "Quit Anyway"))
+                alert.addButton(withTitle: self.t("查看日志", "Open Log"))
                 let resp = alert.runModal()
                 if resp == .alertSecondButtonReturn {
                     self.isTerminatingAfterCleanup = true
                     NSApp.reply(toApplicationShouldTerminate: true)
                 } else {
+                    if resp == .alertThirdButtonReturn {
+                        self.openLog()
+                    }
                     self.refreshStatusAsync()
                     NSApp.reply(toApplicationShouldTerminate: false)
                 }
@@ -1163,6 +595,28 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             alert.alertStyle = .informational
             alert.addButton(withTitle: "OK")
             alert.runModal()
+        }
+    }
+
+    private func showErrorAlert(title: String, message: String, offerRollback: Bool = false) {
+        logMessage("ERROR ALERT: \(title) — \(message)")
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = message
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: self.t("查看日志", "Open Log"))
+            if offerRollback {
+                alert.addButton(withTitle: self.t("回滚路由", "Rollback Routes"))
+            }
+            let resp = alert.runModal()
+            if resp == .alertSecondButtonReturn {
+                self.openServiceLog()
+            } else if offerRollback && resp == .alertThirdButtonReturn {
+                self.stopService()
+            }
         }
     }
 
@@ -1300,27 +754,72 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func currentStatusTitle() -> String {
         let readyAll = isServiceRunning && snapshot.splitTLSOpen && snapshot.forwarderPortOpen && snapshot.caTrusted && snapshot.hostsRouted
         if readyAll {
-            return t("状态：运行中 · 全链路已就绪", "Status: Running · Full chain ready")
+            return t("状态：已连接", "Status: Connected")
         }
         if isServiceRunning && snapshot.hostsRouted {
-            return t("状态：运行中 · 接管尚未完整", "Status: Running · Setup incomplete")
+            return t("状态：已启动（配置尚未完整）", "Status: Running (Setup Incomplete)")
         }
         if isServiceRunning {
-            return t("状态：本地服务运行中（未接管流量）", "Status: Local service running (not routed)")
+            return t("状态：本地服务运行中", "Status: Local Service Running")
         }
         if snapshot.hostsRouted || snapshot.forwarderRunning {
-            return t("状态：已停止（存在接管残留，请点停止并回滚）", "Status: Stopped (routing active)")
+            return t("状态：已停止（网络接管仍开启）", "Status: Stopped (Routing Still Active)")
         }
         return t("状态：已停止", "Status: Stopped")
     }
 
+    private func updateStatusBarAppearance() {
+        guard let button = statusItem?.button else { return }
+        let readyAll = isServiceRunning && snapshot.splitTLSOpen && snapshot.forwarderPortOpen && snapshot.caTrusted && snapshot.hostsRouted
+        let routingStale = !isServiceRunning && (snapshot.hostsRouted || snapshot.forwarderRunning)
+        let setupIncomplete = isServiceRunning && snapshot.hostsRouted && !readyAll
+
+        let symbolName: String
+        let titleText: String
+        let tip: String
+
+        if readyAll {
+            symbolName = "airplane.circle.fill"
+            titleText = " SD"
+            tip = t("Skydiving — 已连接", "Skydiving — Connected")
+        } else if routingStale {
+            symbolName = "exclamationmark.triangle.fill"
+            titleText = " SD!"
+            tip = t("Skydiving — 服务已停止，网络接管仍开启", "Skydiving — Stopped (routing active)")
+        } else if setupIncomplete {
+            symbolName = "exclamationmark.triangle"
+            titleText = " SD"
+            tip = t("Skydiving — 接管配置尚未完整", "Skydiving — Setup incomplete")
+        } else if isServiceRunning {
+            symbolName = "airplane.circle"
+            titleText = " SD"
+            tip = t("Skydiving — 本地服务运行中", "Skydiving — Local service running")
+        } else {
+            symbolName = "airplane.circle"
+            titleText = " SD"
+            tip = t("Skydiving — 已停止", "Skydiving — Stopped")
+        }
+
+        if #available(macOS 11.0, *),
+           let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: tip) {
+            img.isTemplate = true
+            button.image = img
+            button.imagePosition = .imageLeading
+            button.title = titleText
+        } else {
+            button.title = titleText.trimmingCharacters(in: .whitespaces)
+        }
+        button.toolTip = tip
+    }
+
     private func applySnapshotToUI() {
         statusLine?.title = currentStatusTitle()
+        updateStatusBarAppearance()
 
         let svcState = isServiceRunning
             ? (snapshot.splitTLSOpen ? t("运行中", "On") : t("仅HTTP(8443未开)", "HTTP only"))
             : t("已停止", "Off")
-        statusServiceLine?.title = "  · " + t("服务 :\(snapshot.httpPort) / Split-TLS :\(snapshot.splitTLSPort)：\(svcState)", "Service :\(snapshot.httpPort) / TLS :\(snapshot.splitTLSPort): \(svcState)")
+        statusServiceLine?.title = t("服务 :\(snapshot.httpPort) / Split-TLS :\(snapshot.splitTLSPort)：\(svcState)", "Service :\(snapshot.httpPort) / TLS :\(snapshot.splitTLSPort): \(svcState)")
 
         let fwdState: String
         if snapshot.forwarderPortOpen && snapshot.forwarderRunning {
@@ -1330,7 +829,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         } else {
             fwdState = t("未启动", "Stopped")
         }
-        statusForwarderLine?.title = "  · " + t("443 转发：\(fwdState)", "Port 443 forward: \(fwdState)")
+        statusForwarderLine?.title = t("443 转发：\(fwdState)", "Port 443 forward: \(fwdState)")
 
         let caState: String
         if !snapshot.caExists {
@@ -1340,10 +839,10 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         } else {
             caState = t("未信任", "Untrusted")
         }
-        statusCALine?.title = "  · " + t("CA 信任：\(caState)", "CA trust: \(caState)")
+        statusCALine?.title = t("CA 信任：\(caState)", "CA trust: \(caState)")
 
         let hState = snapshot.hostsRouted ? t("已启用 (\(snapshot.primaryHost))", "Active (\(snapshot.primaryHost))") : t("未启用", "Inactive")
-        statusHostsLine?.title = "  · " + t("Hosts 接管：\(hState)", "Hosts route: \(hState)")
+        statusHostsLine?.title = t("Hosts 接管：\(hState)", "Hosts route: \(hState)")
 
         let pModel = snapshot.primaryModel.isEmpty ? "-" : snapshot.primaryModel
         let vText: String
@@ -1354,10 +853,26 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         } else {
             vText = t("未配置", "unset")
         }
-        statusModelsLine?.title = "  · " + t("文本：\(pModel) · 语音：\(vText)", "Text: \(pModel) · Voice: \(vText)")
+        statusModelsLine?.title = t("模型：\(pModel) · 语音：\(vText)", "Model: \(pModel) · Voice: \(vText)")
+
+        let canDisconnect = isServiceRunning || snapshot.hostsRouted || snapshot.forwarderRunning
+        if canDisconnect {
+            primaryToggleItem?.title = t("断开连接并恢复网络", "Disconnect & Restore Network")
+        } else {
+            primaryToggleItem?.title = t("连接并接管流量…", "Connect & Route Traffic…")
+        }
 
         startMenuItem?.isEnabled = !isServiceRunning
-        stopMenuItem?.isEnabled = isServiceRunning || snapshot.hostsRouted || snapshot.forwarderRunning
+        stopMenuItem?.isEnabled = canDisconnect
+    }
+
+    @objc private func primaryToggleClicked() {
+        let canDisconnect = isServiceRunning || snapshot.hostsRouted || snapshot.forwarderRunning
+        if canDisconnect {
+            stopService()
+        } else {
+            enableRoutingAdmin()
+        }
     }
 
     private func setRunningUI(_ running: Bool, customTitle: String? = nil) {
@@ -1598,59 +1113,33 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         return (false, out.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private func openControlPanelURL(port: Int) {
-        if let u = URL(string: "http://127.0.0.1:\(port)/ui") {
+    private func openControlPanelURL(port: Int, tab: String? = nil) {
+        let base = "http://127.0.0.1:\(port)/ui"
+        let suffix = "?lang=\(lang)" + (tab.map { "#\($0)" } ?? "")
+        if let u = URL(string: base + suffix) {
             NSWorkspace.shared.open(u)
         }
     }
 
-    @objc private func openControlPanel() {
+    private func openControlPanel(tab: String?) {
         let port = snapshot.httpPort
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             if self.checkHealthz(port: port) {
                 DispatchQueue.main.async {
                     self.setRunningUI(true)
-                    self.openControlPanelURL(port: port)
+                    self.openControlPanelURL(port: port, tab: tab)
                 }
                 return
             }
             DispatchQueue.main.async {
-                self.startService(thenOpenUI: true)
+                self.startService(thenOpenUI: true, targetTab: tab)
             }
         }
     }
 
-    private func ensureSettingsController() -> SettingsWindowController {
-        if let sc = settingsController {
-            sc.applyLanguage(lang)
-            return sc
-        }
-        let sc = SettingsWindowController(
-            appRoot: rootDir,
-            lang: lang,
-            onStatusChange: { [weak self] msg in
-                guard let self = self else { return }
-                self.statusLine?.title = self.t("状态：", "Status: ") + msg
-                self.refreshStatusAsync()
-            },
-            onOpenWebUI: { [weak self] in
-                self?.openControlPanel()
-            },
-            onRollbackRequested: { [weak self] completion in
-                guard let self = self else {
-                    completion(false, "App unavailable")
-                    return
-                }
-                self.performElevatedRollbackAsync(completion: completion)
-            }
-        )
-        settingsController = sc
-        return sc
-    }
-
-    @objc private func openSettings() {
-        ensureSettingsController().show()
+    @objc private func openControlPanel() {
+        openControlPanel(tab: nil)
     }
 
     @objc private func generateAndTrustCA() {
@@ -1662,7 +1151,10 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 logMessage("ca-init failed: \(initOut)")
                 DispatchQueue.main.async {
                     self.applySnapshotToUI()
-                    self.showAlert(title: self.t("生成 CA 证书失败", "CA Generation Failed"), message: initOut)
+                    self.showErrorAlert(
+                        title: self.t("生成本地证书失败", "Certificate Generation Failed"),
+                        message: self.t("无法生成本地安全证书，请查看日志了解详情。", "Could not generate the local security certificate. Open the log for details.")
+                    )
                 }
                 return
             }
@@ -1670,7 +1162,10 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             guard let snap = self.loadSnapshotFromPython(), !snap.caCertPath.isEmpty else {
                 DispatchQueue.main.async {
                     self.refreshStatusAsync()
-                    self.showAlert(title: self.t("读取证书路径失败", "Failed Reading Cert Paths"), message: initOut)
+                    self.showErrorAlert(
+                        title: self.t("读取证书信息失败", "Failed Reading Certificate"),
+                        message: self.t("本地证书已生成，但未能读取配置路径，请查看日志。", "The certificate was generated but configuration paths could not be loaded. Check the log.")
+                    )
                 }
                 return
             }
@@ -1681,10 +1176,10 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 DispatchQueue.main.async {
                     self.refreshStatusAsync()
                     self.showAlert(
-                        title: self.t("本地 CA 已就绪并受系统信任", "Local CA Ready & Trusted"),
+                        title: self.t("本地证书已受信任", "Local Certificate Trusted"),
                         message: self.t(
-                            "CA 证书：\(snap.caCertPath)\n域名叶子证书（\(snap.primaryHost)）已通过 macOS 系统 SSL 信任校验。",
-                            "CA: \(snap.caCertPath)\nLeaf cert for \(snap.primaryHost) passed macOS SSL trust verification."
+                            "本地安全证书已就绪，并通过了 macOS 钥匙串信任校验。",
+                            "The local security certificate is ready and trusted by macOS Keychain."
                         )
                     )
                 }
@@ -1696,10 +1191,10 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.refreshStatusAsync()
                 if res.trustCode == 0 && res.verifyCode == 0 {
                     self.showAlert(
-                        title: self.t("本地 CA 已导入并受系统信任", "Local CA Trusted"),
+                        title: self.t("本地证书已信任", "Local Certificate Trusted"),
                         message: self.t(
-                            "已将 \(snap.caCertPath) 导入当前用户登录钥匙串（\(res.keychain)），并且 \(snap.primaryHost) 叶子证书已通过 SSL 信任校验。",
-                            "Imported \(snap.caCertPath) into your login keychain (\(res.keychain)). Leaf cert for \(snap.primaryHost) passed SSL verification."
+                            "已将本地安全证书导入当前用户钥匙串，并完成信任校验。",
+                            "Imported the local security certificate into your login keychain and verified trust."
                         )
                     )
                 } else {
@@ -1797,9 +1292,12 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 logMessage("Enable routing failed/cancelled (code=\(code)): \(output)")
                 DispatchQueue.main.async {
                     self.refreshStatusAsync()
-                    self.showAlert(
-                        title: self.t("接管流量未完成", "Routing Not Enabled"),
-                        message: output.isEmpty ? self.t("已取消或授权失败。", "Cancelled or authorization failed.") : output
+                    self.showErrorAlert(
+                        title: self.t("连接未完成", "Connection Not Enabled"),
+                        message: self.t(
+                            "管理员授权已取消或网络接管未完成。详细日志已记录，可点击下方按钮查看日志。",
+                            "Administrator authorization was cancelled or routing setup did not finish. Open the log for technical details."
+                        )
                     )
                 }
                 return
@@ -1861,7 +1359,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         startService(thenOpenUI: false)
     }
 
-    private func startService(thenOpenUI: Bool, onHealthy: (() -> Void)? = nil) {
+    private func startService(thenOpenUI: Bool, targetTab: String? = nil, onHealthy: (() -> Void)? = nil) {
         let port = snapshot.httpPort
         if let proc = serverProcess, proc.isRunning {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1870,12 +1368,12 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 DispatchQueue.main.async {
                     if ok {
                         self.setRunningUI(true)
-                        if thenOpenUI { self.openControlPanelURL(port: port) }
+                        if thenOpenUI { self.openControlPanelURL(port: port, tab: targetTab) }
                         onHealthy?()
                     } else {
                         logMessage("Existing serverProcess pid=\(proc.processIdentifier) is unhealthy; terminating and restarting.")
                         self.stopManagedServerProcessSync()
-                        self.startService(thenOpenUI: thenOpenUI, onHealthy: onHealthy)
+                        self.startService(thenOpenUI: thenOpenUI, targetTab: targetTab, onHealthy: onHealthy)
                     }
                 }
             }
@@ -1955,19 +1453,24 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                         self.setRunningUI(true)
                         logMessage("Service healthy on http://127.0.0.1:\(targetPort)/healthz")
                         self.refreshStatusAsync()
-                        if thenOpenUI { self.openControlPanelURL(port: targetPort) }
+                        if thenOpenUI { self.openControlPanelURL(port: targetPort, tab: targetTab) }
                         onHealthy?()
                     }
                     return
                 }
                 if !task.isRunning {
                     let tail = self.tailServiceLog(lines: 12)
+                    logMessage("Service exited early during startup:\n\(tail)")
                     DispatchQueue.main.async {
                         self.serverProcess = nil
                         self.setRunningUI(false, customTitle: self.t("状态：启动失败", "Status: Start failed"))
-                        self.showAlert(
-                            title: self.t("Skydiving 启动失败", "Skydiving Failed to Start"),
-                            message: tail.isEmpty ? self.t("进程已退出，请查看 ~/Library/Logs/Skydiving/service.log。", "Process exited early. Check ~/Library/Logs/Skydiving/service.log.") : tail
+                        self.showErrorAlert(
+                            title: self.t("本地服务启动失败", "Local Service Failed to Start"),
+                            message: self.t(
+                                "本地控制服务未能正常启动（可能是端口被占用或配置存在错误）。请查看服务日志或尝试回滚路由。",
+                                "The local Skydiving service exited unexpectedly (the port may be in use or the config has an error). Open the service log or roll back active routes."
+                            ),
+                            offerRollback: true
                         )
                     }
                     return
@@ -1975,6 +1478,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 Thread.sleep(forTimeInterval: 0.25)
             }
             let tail = self.tailServiceLog(lines: 12)
+            logMessage("Service startup timed out after 8s:\n\(tail)")
             if task.isRunning {
                 let hungPid = task.processIdentifier
                 task.terminate()
@@ -1995,9 +1499,13 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                     self.serverLogHandle = nil
                 }
                 self.setRunningUI(false, customTitle: self.t("状态：启动超时", "Status: Start timed out"))
-                self.showAlert(
-                    title: self.t("启动超时", "Start Timed Out"),
-                    message: tail.isEmpty ? self.t("8 秒内未响应 /healthz，请查看 ~/Library/Logs/Skydiving/service.log。", "No /healthz response within 8s. Check ~/Library/Logs/Skydiving/service.log.") : tail
+                self.showErrorAlert(
+                    title: self.t("本地服务启动超时", "Local Service Timed Out"),
+                    message: self.t(
+                        "8 秒内未收到本地服务响应。请查看服务日志排查原因，或点击回滚路由恢复网络。",
+                        "The local service did not respond within 8 seconds. Open the service log to inspect the error or roll back active routes."
+                    ),
+                    offerRollback: true
                 )
             }
         }
@@ -2119,7 +1627,13 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             if code != 0 {
                 logMessage("Admin rollback failed/cancelled (code=\(code)): \(output)")
                 DispatchQueue.main.async {
-                    self.showAlert(title: self.t("回滚未完成", "Rollback Failed"), message: output)
+                    self.showErrorAlert(
+                        title: self.t("恢复网络未完成", "Network Restore Incomplete"),
+                        message: self.t(
+                            "管理员授权已取消或回滚未能完成。详细错误信息已保存至日志。",
+                            "Administrator authorization was cancelled or rollback failed. Check the log for details."
+                        )
+                    )
                 }
             }
             DispatchQueue.main.async {
@@ -2131,14 +1645,14 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func runDoctor() {
-        ensureSettingsController().runDoctorAndShow()
+        openControlPanel(tab: "ops")
     }
 
     private func currentVersion() -> String {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.3.14"
+        return "0.3.15"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {
@@ -2331,7 +1845,6 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         saveLanguage("zh")
         setupMainMenu()
         rebuildMenu()
-        settingsController?.applyLanguage("zh")
     }
 
     @objc private func switchToEn() {
@@ -2339,7 +1852,6 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         saveLanguage("en")
         setupMainMenu()
         rebuildMenu()
-        settingsController?.applyLanguage("en")
     }
 
     @objc private func openServiceLog() {

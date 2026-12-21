@@ -1318,9 +1318,161 @@ UI_HTML = r"""<!doctype html>
     animation: panelReveal 180ms cubic-bezier(0.2, 0, 0, 1);
   }
 
+  /* Tab dirty indicator badge */
+  .tab-dirty-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--warn);
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    animation: badgePop 160ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .tab-dirty-badge[hidden] { display: none !important; }
+
+  /* Button loading state & solid danger button */
+  .btn.danger-solid {
+    background: var(--danger);
+    color: #ffffff;
+    border-color: var(--danger);
+  }
+  .btn.danger-solid:hover:not(:disabled) {
+    filter: brightness(0.92);
+    background: var(--danger);
+    border-color: var(--danger);
+  }
+  .btn.ghost-discard {
+    color: var(--muted);
+    background: var(--surface-2);
+    border-color: var(--border);
+  }
+  .btn.ghost-discard:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+  .btn.is-loading::before {
+    content: "";
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 2px solid currentColor;
+    border-top-color: transparent;
+    display: inline-block;
+    animation: btnSpin 0.65s linear infinite;
+    flex-shrink: 0;
+  }
+
+  /* Confirmation Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(15, 23, 42, 0.45);
+    backdrop-filter: blur(2px);
+    animation: modalBackdropIn 150ms ease-out;
+  }
+  .modal-backdrop[hidden] { display: none !important; }
+  .modal-card {
+    width: 100%;
+    max-width: 440px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 22px 24px;
+    box-shadow: var(--shadow-md);
+    display: grid;
+    gap: 12px;
+    animation: modalCardIn 180ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .modal-card h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+    line-height: 1.35;
+  }
+  .modal-card p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--muted);
+    line-height: 1.6;
+  }
+  .modal-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 8px;
+  }
+
+  /* Unified Ops tab status strip & banners */
+  .ops-status-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .ops-banner {
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    display: grid;
+    gap: 3px;
+    font-size: 13px;
+    animation: panelReveal 180ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .ops-banner[hidden] { display: none !important; }
+  .ops-banner.ok { border-color: var(--ok-border); background: var(--ok-bg); color: var(--ok); }
+  .ops-banner.warn { border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn); }
+  .ops-banner.danger { border-color: var(--danger-border); background: var(--danger-bg); color: var(--danger); }
+  .ops-banner.info { border-color: var(--info-border); background: var(--info-bg); color: var(--info); }
+  .ops-banner b { font-size: 13.5px; }
+  .ops-banner span { font-size: 12.5px; color: var(--text); }
+  .ops-tech-meta {
+    display: grid;
+    gap: 8px;
+    margin-bottom: 10px;
+    font-family: inherit;
+    color: var(--text);
+  }
+  .ops-tech-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .ops-tech-row b { color: var(--text); font-family: var(--mono); }
+
   @keyframes panelReveal {
     from { opacity: 0; transform: translateY(-4px); }
     to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes badgePop {
+    from { opacity: 0; transform: scale(0.85); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  @keyframes modalBackdropIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes modalCardIn {
+    from { opacity: 0; transform: translateY(6px) scale(0.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes btnSpin {
+    to { transform: rotate(360deg); }
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -1333,7 +1485,7 @@ UI_HTML = r"""<!doctype html>
   }
 
   @media (max-width: 720px) {
-    .grid-2, .choice-grid, .steps { grid-template-columns: 1fr; }
+    .grid-2, .choice-grid, .steps, .ops-status-strip { grid-template-columns: 1fr; }
     .provider-grid { grid-template-columns: 1fr 1fr; }
     .preset-grid { grid-template-columns: 1fr 1fr; }
     .stats-grid { grid-template-columns: 1fr 1fr; }
@@ -1375,9 +1527,17 @@ UI_HTML = r"""<!doctype html>
   </header>
 
   <nav class="tabs" role="tablist" aria-label="功能导航">
-    <button class="tab-btn" role="tab" id="tab-text" aria-controls="panel-text" aria-selected="true" type="button">文本模型</button>
-    <button class="tab-btn" role="tab" id="tab-voice" aria-controls="panel-voice" aria-selected="false" type="button">语音模型</button>
-    <button class="tab-btn" role="tab" id="tab-ops" aria-controls="panel-ops" aria-selected="false" type="button">状态与运维</button>
+    <button class="tab-btn" role="tab" id="tab-text" aria-controls="panel-text" aria-selected="true" type="button">
+      <span>文本模型</span>
+      <span class="tab-dirty-badge" id="dirtyBadgeText" hidden>未保存</span>
+    </button>
+    <button class="tab-btn" role="tab" id="tab-voice" aria-controls="panel-voice" aria-selected="false" type="button">
+      <span>语音模型</span>
+      <span class="tab-dirty-badge" id="dirtyBadgeVoice" hidden>未保存</span>
+    </button>
+    <button class="tab-btn" role="tab" id="tab-ops" aria-controls="panel-ops" aria-selected="false" type="button">
+      <span>状态与运维</span>
+    </button>
   </nav>
 
   <!-- TAB 1: TEXT MODELS -->
@@ -1517,6 +1677,7 @@ UI_HTML = r"""<!doctype html>
       <div class="actions">
         <button class="btn primary" id="saveBtn" type="button">保存并热生效</button>
         <button class="btn" id="testTextBtn" type="button">测试文本模型</button>
+        <button class="btn ghost-discard" id="discardTextBtn" type="button" hidden>放弃修改</button>
         <span class="spacer"></span>
         <span class="field-sub">与「语音连通测试」相互独立</span>
       </div>
@@ -1642,6 +1803,7 @@ UI_HTML = r"""<!doctype html>
         <button class="btn primary" id="saveVoiceBtn" type="button">保存语音设置</button>
         <button class="btn" id="testVoiceBtn" type="button">测试语音连接</button>
         <button class="btn" id="setupBridgeBtn" type="button" hidden>启用内置语音桥接</button>
+        <button class="btn ghost-discard" id="discardVoiceBtn" type="button" hidden>放弃修改</button>
         <span class="spacer"></span>
         <span class="field-sub" id="voiceSaveHint">保存后自动热生效</span>
       </div>
@@ -1655,50 +1817,75 @@ UI_HTML = r"""<!doctype html>
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>Skydive 全链路实测体检</h2>
-          <p>逐跳实测本地 CA、系统信任、叶子证书、Hosts 接管、443 转发、Split-TLS、真实上游 DNS 绕过与模型配置。</p>
+          <h2>连接健康检查</h2>
+          <p>一键检查本地证书、流量接管、代理连通性与模型配置，并按当前系统给出修复建议。</p>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="pill" id="e2eOverallPill"><span class="dot"></span><span>尚未实测</span></span>
-          <button class="btn primary sm" id="e2eCheckBtn" type="button">一键实测全链路</button>
+          <span class="pill" id="e2eOverallPill"><span class="dot"></span><span>尚未检查</span></span>
+          <button class="btn primary sm" id="e2eCheckBtn" type="button">一键健康检查</button>
         </div>
       </div>
+
+      <div class="ops-status-strip">
+        <div class="stat"><span>主文本模型</span><b id="statPrimary">-</b></div>
+        <div class="stat"><span>语音模式状态</span><b id="statVoice">-</b></div>
+        <div class="stat"><span>流量接管状态</span><b id="statRoute">-</b></div>
+      </div>
+
+      <div class="ops-banner" id="opsHealthBanner" hidden></div>
+
       <div class="e2e-list" id="e2eList">
-        <div class="hint-line">点击右上角「一键实测全链路」，逐项定位断链环节。</div>
+        <div class="hint-line">点击右上角「一键健康检查」，系统将自动排查每一项配置并给出中文修复指引。</div>
       </div>
     </div>
 
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>运行状态与诊断工具</h2>
-          <p>查看代理连接池、Hosts 接管状态与生效配置文件位置。</p>
+          <h2>维护与版本更新</h2>
+          <p>刷新当前运行状态、安全还原 Hosts 接管，或检查并更新 Skydiving 版本。</p>
         </div>
         <button class="btn sm" id="refreshStateBtn" type="button">刷新状态</button>
       </div>
 
-      <div class="stats-grid">
-        <div class="stat"><span>当前主模型</span><b id="statPrimary">-</b></div>
-        <div class="stat"><span>语音端点状态</span><b id="statVoice">-</b></div>
-        <div class="stat"><span>连接池复用</span><b id="statPoolHits">-</b></div>
-        <div class="stat"><span>Hosts 接管状态</span><b id="statRoute">-</b></div>
-      </div>
-
-      <div class="hint-line" id="pathsHint">配置文件：-</div>
-
-      <div class="actions">
-        <button class="btn" id="doctorBtn" type="button">运行体检诊断</button>
+      <div class="actions" style="border-top:none;padding-top:0;">
         <button class="btn danger" id="rollbackBtn" type="button">回滚 Hosts</button>
         <button class="btn" id="checkUpdateBtn" type="button">检查更新</button>
         <button class="btn" id="updateBtn" type="button">一键更新</button>
         <span class="spacer"></span>
-        <button class="btn sm" id="copyLogBtn" type="button">复制输出</button>
+        <span class="field-sub" id="updateStatus">版本检查：未执行</span>
       </div>
 
-      <div class="hint-line" id="updateStatus">版本检查：未执行</div>
-      <pre id="output">等待操作...</pre>
+      <div class="ops-banner" id="opsActionBanner" hidden></div>
     </div>
+
+    <details class="tech-drawer" id="opsTechDetails">
+      <summary>技术详情与原始诊断日志</summary>
+      <div class="tech-drawer-body">
+        <div class="ops-tech-meta">
+          <div class="ops-tech-row">
+            <span id="pathsHint">配置文件：-</span>
+          </div>
+          <div class="ops-tech-row">
+            <span>连接池复用次数：<b id="statPoolHits">0</b></span>
+            <button class="btn sm" id="copyLogBtn" type="button">复制诊断 JSON</button>
+          </div>
+        </div>
+        <pre id="output">尚未执行诊断或维护操作。</pre>
+      </div>
+    </details>
   </section>
+</div>
+
+<div class="modal-backdrop" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle" aria-describedby="confirmModalDesc" hidden>
+  <div class="modal-card">
+    <h3 id="confirmModalTitle">确认操作</h3>
+    <p id="confirmModalDesc"></p>
+    <div class="modal-actions">
+      <button class="btn" id="confirmModalCancel" type="button">取消</button>
+      <button class="btn danger-solid" id="confirmModalOk" type="button">确认</button>
+    </div>
+  </div>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -1746,6 +1933,143 @@ let activeVoiceTransport = "auto";
 let activeKeySource = "primary";
 let lastFetchedModels = { primary: [], secondary: [], voice: [] };
 let toastTimer = null;
+let dirtyTabs = { text: false, voice: false };
+let serverSnapshot = { text: null, voice: null };
+let activeModalResolver = null;
+let lastFocusedBeforeModal = null;
+
+function withButtonLoading(btn, loadingLabel, asyncFn, onRestore) {
+  if (!btn) return Promise.resolve();
+  const origText = btn.textContent;
+  btn.disabled = true;
+  btn.classList.add("is-loading");
+  if (loadingLabel) btn.textContent = loadingLabel;
+  return Promise.resolve()
+    .then(asyncFn)
+    .finally(() => {
+      btn.classList.remove("is-loading");
+      btn.textContent = origText;
+      if (typeof onRestore === "function") onRestore();
+      else btn.disabled = false;
+    });
+}
+
+function confirmAction({ title, message, confirmLabel = "确认", cancelLabel = "取消", danger = true }) {
+  const modal = $("confirmModal");
+  const titleEl = $("confirmModalTitle");
+  const descEl = $("confirmModalDesc");
+  const okBtn = $("confirmModalOk");
+  const cancelBtn = $("confirmModalCancel");
+  if (activeModalResolver) {
+    activeModalResolver(false);
+    activeModalResolver = null;
+  }
+  lastFocusedBeforeModal = document.activeElement;
+  titleEl.textContent = title || "确认操作";
+  descEl.textContent = message || "";
+  okBtn.textContent = confirmLabel;
+  cancelBtn.textContent = cancelLabel;
+  okBtn.className = "btn " + (danger ? "danger-solid" : "primary");
+  modal.hidden = false;
+  requestAnimationFrame(() => {
+    (danger ? cancelBtn : okBtn).focus();
+  });
+  return new Promise(resolve => {
+    activeModalResolver = resolve;
+  });
+}
+
+function closeConfirmModal(accepted) {
+  const modal = $("confirmModal");
+  if (modal.hidden) return;
+  modal.hidden = true;
+  const resolver = activeModalResolver;
+  activeModalResolver = null;
+  if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
+    try { lastFocusedBeforeModal.focus(); } catch {}
+  }
+  lastFocusedBeforeModal = null;
+  if (resolver) resolver(!!accepted);
+}
+
+$("confirmModalCancel").addEventListener("click", () => closeConfirmModal(false));
+$("confirmModalOk").addEventListener("click", () => closeConfirmModal(true));
+$("confirmModal").addEventListener("click", e => {
+  if (e.target === $("confirmModal")) closeConfirmModal(false);
+});
+document.addEventListener("keydown", e => {
+  const modal = $("confirmModal");
+  if (!modal || modal.hidden) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    closeConfirmModal(false);
+  } else if (e.key === "Enter") {
+    if (document.activeElement === $("confirmModalCancel")) return;
+    e.preventDefault();
+    closeConfirmModal(true);
+  } else if (e.key === "Tab") {
+    const focusables = [$("confirmModalCancel"), $("confirmModalOk")];
+    const idx = focusables.indexOf(document.activeElement);
+    e.preventDefault();
+    focusables[(idx === 0 ? 1 : 0)].focus();
+  }
+});
+
+function getTextFormValues() {
+  return {
+    provider: $("provider").value || "",
+    baseUrl: ($("baseUrl").value || "").trim(),
+    primaryModel: ($("primaryModel").value || "").trim(),
+    primaryThinking: $("primaryThinking").value || "",
+    apiKey: ($("apiKey").value || "").trim(),
+    dualEnabled: !!$("dualEnabled").checked,
+    secondaryProvider: $("secondaryProvider").value || "",
+    secondaryBaseUrl: ($("secondaryBaseUrl").value || "").trim(),
+    secondaryModel: ($("secondaryModel").value || "").trim(),
+    secondaryThinking: $("secondaryThinking").value || "",
+    secondaryApiKey: ($("secondaryApiKey").value || "").trim(),
+  };
+}
+
+function getVoiceFormValues() {
+  return {
+    voiceMode: activeVoiceMode || "off",
+    preset: activeVoicePreset || "custom",
+    transport: activeVoiceTransport || "auto",
+    host: ($("voiceHost").value || "").trim(),
+    model: ($("voiceModel").value || "").trim(),
+    url: ($("voiceUrl").value || "").trim(),
+    keySource: activeKeySource || "primary",
+    apiKey: ($("voiceApiKey").value || "").trim(),
+  };
+}
+
+function shallowEqualObj(a, b) {
+  if (!a || !b) return true;
+  const keys = Object.keys(a);
+  for (const k of keys) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function syncDirtyState() {
+  const textDirty = serverSnapshot.text ? !shallowEqualObj(getTextFormValues(), serverSnapshot.text) : false;
+  const voiceDirty = serverSnapshot.voice ? !shallowEqualObj(getVoiceFormValues(), serverSnapshot.voice) : false;
+  dirtyTabs.text = textDirty;
+  dirtyTabs.voice = voiceDirty;
+  $("dirtyBadgeText").hidden = !textDirty;
+  $("dirtyBadgeVoice").hidden = !voiceDirty;
+  $("discardTextBtn").hidden = !textDirty;
+  $("discardVoiceBtn").hidden = !voiceDirty;
+}
+
+window.addEventListener("beforeunload", e => {
+  if (dirtyTabs.text || dirtyTabs.voice) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
 
 function isPlaceholderModelVal(val) {
   const s = (val || "").trim().toLowerCase();
@@ -1983,6 +2307,7 @@ function renderModelChips(name) {
         providerModelDrafts[$("provider").value] = mid;
       }
       renderModelChips($("provider").value);
+      syncDirtyState();
     });
     wrap.appendChild(chip);
   });
@@ -2049,6 +2374,7 @@ function selectTextProvider(name, userTriggered) {
   renderModelChips(name);
   updateFetchPrimaryButtonState();
   updateVoiceKeySourceUI();
+  if (userTriggered) syncDirtyState();
 }
 
 function updateKeyHintForProvider(name) {
@@ -2288,6 +2614,7 @@ function renderVoiceTransports(meta) {
       activeVoiceTransport = tr;
       renderVoiceTransports(meta);
       updateVoiceUrlDisplay();
+      syncDirtyState();
     });
     seg.appendChild(b);
   });
@@ -2348,6 +2675,7 @@ function selectVoicePreset(presetId, userTriggered) {
     ["openai_realtime", "openai_compat", "bailian_cn", "bailian_intl"].includes(presetId) ? " warn" : ""
   );
   updateVoiceUrlDisplay();
+  if (userTriggered) syncDirtyState();
 }
 
 function updateVoiceModeUI() {
@@ -2372,23 +2700,7 @@ function renderHeaderPills(s) {
   } else setPill($("voiceStatusPill"), "ok", `语音：${s.realtime_model || "已就绪"}`);
 }
 
-function renderState(s) {
-  appState = s;
-  providers = s.providers || [];
-  voicePresets = s.realtime_presets || [];
-
-  ["provider", "secondaryProvider"].forEach(id => {
-    const sel = $(id);
-    if (!sel.options.length) {
-      providers.forEach(p => {
-        const o = document.createElement("option");
-        o.value = p.name;
-        o.textContent = `${p.name} · ${KIND_LABELS[p.kind] || p.kind}`;
-        sel.appendChild(o);
-      });
-    }
-  });
-
+function renderTextPanel(s) {
   const isFreshPlaceholder = (
     s.provider === "custom"
     && isPlaceholderUrlVal(s.base_url)
@@ -2413,6 +2725,7 @@ function renderState(s) {
     }
   }
   $("primaryThinking").value = s.primary_thinking_level || "";
+  $("apiKey").value = "";
   $("dualEnabled").checked = !!s.dual_model_enabled;
   $("secondaryWrap").hidden = !s.dual_model_enabled;
   activeSecondaryProvider = s.secondary_provider || initialProvider;
@@ -2423,10 +2736,13 @@ function renderState(s) {
     secondaryModelDrafts[activeSecondaryProvider] = s.secondary_model || "";
   }
   $("secondaryThinking").value = s.secondary_thinking_level || "";
+  $("secondaryApiKey").value = "";
   selectTextProvider(initialProvider, false);
   updateSecondaryKeyHint();
+  serverSnapshot.text = getTextFormValues();
+}
 
-  // Voice
+function renderVoicePanel(s) {
   activeVoiceMode = s.voice_mode || "auto";
   activeVoicePreset = s.realtime_preset || "custom";
   activeVoiceTransport = s.realtime_transport || "auto";
@@ -2437,6 +2753,7 @@ function renderState(s) {
   $("voiceHost").value = s.realtime_host || "";
   $("voiceModel").value = s.realtime_model || "";
   $("voiceUrl").value = s.realtime_upstream_url || "";
+  $("voiceApiKey").value = "";
   const pm = getPresetMeta(activeVoicePreset);
   if (!lastFetchedModels.voice.length && pm.models) {
     lastFetchedModels.voice = pm.models.map(id => ({ id, label: id, category: "voice", owned_by: "preset" }));
@@ -2444,17 +2761,58 @@ function renderState(s) {
   selectVoicePreset(activeVoicePreset, false);
   updateVoiceModeUI();
   updateVoiceKeySourceUI();
+  serverSnapshot.voice = getVoiceFormValues();
+}
 
-  // Ops
-  $("statPrimary").textContent = s.primary_model || "-";
+function renderOpsPanel(s) {
+  const modelLabel = (s.primary_model && !isPlaceholderModelVal(s.primary_model))
+    ? `${s.provider} / ${s.primary_model}`
+    : (s.api_key_set ? `${s.provider}（待选模型）` : "尚未完成配置");
+  $("statPrimary").textContent = modelLabel;
   $("statPrimary").title = `${s.provider} / ${s.primary_model || "-"}`;
-  $("statVoice").textContent = s.voice_mode === "off" ? "已关闭" : (s.realtime_upstream_url ? (s.realtime_model || "已配置端点") : "未配置");
-  $("statVoice").title = s.realtime_upstream_url || "";
-  $("statPoolHits").textContent = String((s.connection_pool && s.connection_pool.pool_hits) ?? 0);
-  $("statRoute").textContent = (s.routing && s.routing.has_managed_block) ? "已接管" : ((s.routing && s.routing.journal_state) || "未接管");
-  $("pathsHint").textContent = `配置文件：${s.config_path || "-"} ｜ 密钥文件：${s.env_path || "-"}`;
 
+  let voiceLabel = "未配置";
+  if (s.voice_mode === "off") voiceLabel = "仅文本模式（已关闭）";
+  else if (s.realtime_upstream_url) voiceLabel = s.realtime_model ? `已启用 · ${s.realtime_model}` : "已启用语音端点";
+  $("statVoice").textContent = voiceLabel;
+  $("statVoice").title = s.realtime_upstream_url || "";
+
+  const routeActive = !!(s.routing && s.routing.has_managed_block);
+  $("statRoute").textContent = routeActive ? "已开启本地接管" : "未接管（常规状态）";
+  $("statPoolHits").textContent = String((s.connection_pool && s.connection_pool.pool_hits) ?? 0);
+  $("pathsHint").textContent = `配置文件：${s.config_path || "-"} ｜ 密钥文件：${s.env_path || "-"}`;
+}
+
+function renderState(s, scope = "all") {
+  appState = s;
+  providers = s.providers || [];
+  voicePresets = s.realtime_presets || [];
+
+  ["provider", "secondaryProvider"].forEach(id => {
+    const sel = $(id);
+    if (!sel.options.length) {
+      providers.forEach(p => {
+        const o = document.createElement("option");
+        o.value = p.name;
+        o.textContent = `${p.name} · ${KIND_LABELS[p.kind] || p.kind}`;
+        sel.appendChild(o);
+      });
+    }
+  });
+
+  if (scope === "all" || scope === "text") {
+    renderTextPanel(s);
+  }
+  if (scope === "all" || scope === "voice") {
+    renderVoicePanel(s);
+  }
+  if (scope === "clean") {
+    if (!dirtyTabs.text) renderTextPanel(s);
+    if (!dirtyTabs.voice) renderVoicePanel(s);
+  }
+  renderOpsPanel(s);
   renderHeaderPills(s);
+  syncDirtyState();
 }
 
 /* Searchable Combobox Controller */
@@ -2651,6 +3009,7 @@ $("toggleBaseUrlBtn").addEventListener("click", () => {
 $("baseUrl").addEventListener("input", () => {
   providerBaseDrafts[$("provider").value] = $("baseUrl").value;
   updateBaseUrlPreview();
+  syncDirtyState();
 });
 $("primaryModel").addEventListener("input", () => {
   const cur = $("primaryModel").value.trim();
@@ -2658,9 +3017,12 @@ $("primaryModel").addEventListener("input", () => {
     providerModelDrafts[$("provider").value] = cur;
   }
   renderModelChips($("provider").value);
+  syncDirtyState();
 });
+$("primaryThinking").addEventListener("change", () => syncDirtyState());
 $("apiKey").addEventListener("input", () => {
   updateFetchPrimaryButtonState();
+  syncDirtyState();
 });
 $("secondaryProvider").addEventListener("change", () => {
   const prevSec = activeSecondaryProvider;
@@ -2682,15 +3044,21 @@ $("secondaryProvider").addEventListener("change", () => {
     $("secondaryModel").value = (p && nextSec !== "custom") ? (p.default_model || "") : "";
   }
   updateSecondaryKeyHint();
+  syncDirtyState();
 });
+$("secondaryBaseUrl").addEventListener("input", () => syncDirtyState());
+$("secondaryThinking").addEventListener("change", () => syncDirtyState());
+$("secondaryApiKey").addEventListener("input", () => syncDirtyState());
 $("secondaryModel").addEventListener("input", () => {
   const cur = $("secondaryModel").value.trim();
   if (!isPlaceholderModelVal(cur) || $("secondaryProvider").value === "custom") {
     secondaryModelDrafts[$("secondaryProvider").value] = cur;
   }
+  syncDirtyState();
 });
 $("dualEnabled").addEventListener("change", () => {
   $("secondaryWrap").hidden = !$("dualEnabled").checked;
+  syncDirtyState();
 });
 $("toggleKeyBtn").addEventListener("click", () => {
   const inp = $("apiKey");
@@ -2699,58 +3067,80 @@ $("toggleKeyBtn").addEventListener("click", () => {
   $("toggleKeyBtn").textContent = show ? "隐藏" : "显示";
 });
 $("clearKeyBtn").addEventListener("click", async () => {
-  try {
-    const d = await api("/skydiving/ui/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: $("provider").value, clear_api_key: true }),
-    });
-    $("apiKey").value = "";
-    renderState(d);
-    showToast("已清除当前服务商密钥");
-  } catch (e) { showToast("清除失败: " + e.message); }
+  const prov = $("provider").value;
+  const ok = await confirmAction({
+    title: "确认清除当前服务商 API Key？",
+    message: "清除后将从本地 .env 移除该服务商密钥，其他标签页中未保存的修改不会被覆盖。",
+    confirmLabel: "确认清除",
+    cancelLabel: "取消",
+    danger: true,
+  });
+  if (!ok) return;
+  await withButtonLoading($("clearKeyBtn"), "清除中…", async () => {
+    try {
+      const d = await api("/skydiving/ui/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: prov, clear_api_key: true }),
+      });
+      appState = d;
+      providers = d.providers || [];
+      $("apiKey").value = "";
+      updateKeyHintForProvider($("provider").value);
+      updateFetchPrimaryButtonState();
+      updateVoiceKeySourceUI();
+      renderOpsPanel(d);
+      renderHeaderPills(d);
+      syncDirtyState();
+      showToast("已清除当前服务商密钥");
+    } catch (e) { showToast("清除失败: " + e.message); }
+  }, () => updateKeyHintForProvider($("provider").value));
+});
+$("discardTextBtn").addEventListener("click", () => {
+  if (!appState) return;
+  renderTextPanel(appState);
+  syncDirtyState();
+  showToast("已放弃文本模型页的未保存修改");
 });
 
 async function fetchModelsFor(role) {
   const isSec = role === "secondary";
   const btn = $(isSec ? "fetchSecondaryBtn" : "fetchPrimaryBtn");
   const countEl = $(isSec ? "secondaryModelsCount" : "primaryModelsCount");
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "拉取中…";
-  try {
-    const payload = isSec
-      ? {
-          role: "secondary",
-          provider: $("secondaryProvider").value,
-          base_url: $("secondaryBaseUrl").value.trim(),
-          api_key: isMaskedValue($("secondaryApiKey").value) ? "" : $("secondaryApiKey").value.trim(),
-        }
-      : {
-          role: "primary",
-          provider: $("provider").value,
-          base_url: $("baseUrl").value.trim(),
-          api_key: isMaskedValue($("apiKey").value) ? "" : $("apiKey").value.trim(),
-        };
-    const d = await api("/skydiving/ui/api/models", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    lastFetchedModels[role] = d.models || [];
-    countEl.textContent = `已拉取 ${d.count} 个模型（${d.latency_ms} ms）`;
-    showToast(`已拉取 ${d.count} 个模型`);
-    (isSec ? secondaryCombo : primaryCombo).openAndShow();
-  } catch (e) {
-    const p = e.payload || {};
-    countEl.textContent = `拉取失败：${p.error || e.message}`;
-    if (!isSec) renderResultCard("textResult", { ok: false, status_code: p.status_code, endpoint: p.source_url, message: p.error || e.message, hint: p.hint, raw_detail: p.raw_detail }, "模型列表拉取失败");
-    showToast("拉取模型失败");
-  } finally {
-    btn.textContent = orig;
+  await withButtonLoading(btn, "拉取中…", async () => {
+    try {
+      const payload = isSec
+        ? {
+            role: "secondary",
+            provider: $("secondaryProvider").value,
+            base_url: $("secondaryBaseUrl").value.trim(),
+            api_key: isMaskedValue($("secondaryApiKey").value) ? "" : $("secondaryApiKey").value.trim(),
+          }
+        : {
+            role: "primary",
+            provider: $("provider").value,
+            base_url: $("baseUrl").value.trim(),
+            api_key: isMaskedValue($("apiKey").value) ? "" : $("apiKey").value.trim(),
+          };
+      const d = await api("/skydiving/ui/api/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      lastFetchedModels[role] = d.models || [];
+      countEl.textContent = `已拉取 ${d.count} 个模型（${d.latency_ms} ms）`;
+      showToast(`已拉取 ${d.count} 个模型`);
+      (isSec ? secondaryCombo : primaryCombo).openAndShow();
+    } catch (e) {
+      const p = e.payload || {};
+      countEl.textContent = `拉取失败：${p.error || e.message}`;
+      if (!isSec) renderResultCard("textResult", { ok: false, status_code: p.status_code, endpoint: p.source_url, message: p.error || e.message, hint: p.hint, raw_detail: p.raw_detail }, "模型列表拉取失败");
+      showToast("拉取模型失败");
+    }
+  }, () => {
     if (isSec) btn.disabled = false;
     else updateFetchPrimaryButtonState();
-  }
+  });
 }
 $("fetchPrimaryBtn").addEventListener("click", () => fetchModelsFor("primary"));
 $("fetchSecondaryBtn").addEventListener("click", () => fetchModelsFor("secondary"));
@@ -2762,64 +3152,55 @@ $("saveBtn").addEventListener("click", async () => {
     renderResultCard("textResult", { ok: false, message: "检测到脱敏星号字符串，已阻止覆盖原有真实密钥。", hint: "请保持密钥框留空（保留原密钥），或粘贴完整的新密钥。" }, "阻止覆盖");
     return;
   }
-  const btn = $("saveBtn");
-  btn.disabled = true;
-  try {
-    const s = await api("/skydiving/ui/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        provider: $("provider").value,
-        base_url: $("baseUrl").value.trim(),
-        primary_model: $("primaryModel").value.trim(),
-        primary_thinking_level: $("primaryThinking").value,
-        api_key: rawKey,
-        dual_model_enabled: $("dualEnabled").checked,
-        secondary_provider: $("secondaryProvider").value,
-        secondary_base_url: $("secondaryBaseUrl").value.trim(),
-        secondary_model: $("secondaryModel").value.trim(),
-        secondary_thinking_level: $("secondaryThinking").value,
-        secondary_api_key: rawSecKey,
-      }),
-    });
-    $("apiKey").value = "";
-    $("secondaryApiKey").value = "";
-    renderState(s);
-    const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join("；") : "配置已写入配置文件与 .env，并立即热生效。";
-    renderResultCard("textResult", { ok: true, message: "文本模型配置已保存", hint: warnText }, "已保存");
-    showToast("已保存并热生效");
-  } catch (e) {
-    renderResultCard("textResult", { ok: false, message: "保存失败：" + e.message, hint: "请检查 Base URL、模型 ID 和思考档位是否合法。" }, "保存失败");
-  } finally {
-    btn.disabled = false;
-  }
+  await withButtonLoading($("saveBtn"), "保存中…", async () => {
+    try {
+      const s = await api("/skydiving/ui/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: $("provider").value,
+          base_url: $("baseUrl").value.trim(),
+          primary_model: $("primaryModel").value.trim(),
+          primary_thinking_level: $("primaryThinking").value,
+          api_key: rawKey,
+          dual_model_enabled: $("dualEnabled").checked,
+          secondary_provider: $("secondaryProvider").value,
+          secondary_base_url: $("secondaryBaseUrl").value.trim(),
+          secondary_model: $("secondaryModel").value.trim(),
+          secondary_thinking_level: $("secondaryThinking").value,
+          secondary_api_key: rawSecKey,
+        }),
+      });
+      renderState(s, "text");
+      const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join("；") : "配置已写入配置文件与 .env，并立即热生效。";
+      renderResultCard("textResult", { ok: true, message: "文本模型配置已保存", hint: warnText }, "已保存");
+      showToast("已保存并热生效");
+    } catch (e) {
+      renderResultCard("textResult", { ok: false, message: "保存失败：" + e.message, hint: "请检查 Base URL、模型 ID 和思考档位是否合法。" }, "保存失败");
+    }
+  });
 });
 
 $("testTextBtn").addEventListener("click", async () => {
-  const btn = $("testTextBtn");
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "测试中…";
-  try {
-    const res = await api("/skydiving/ui/api/test-model", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        provider: $("provider").value,
-        base_url: $("baseUrl").value.trim(),
-        model: $("primaryModel").value.trim(),
-        thinking_level: $("primaryThinking").value,
-        api_key: isMaskedValue($("apiKey").value) ? "" : $("apiKey").value.trim(),
-      }),
-    });
-    renderResultCard("textResult", res, "文本模型测试");
-    showToast(res.ok ? "文本模型连通成功" : "文本模型连接失败");
-  } catch (e) {
-    renderResultCard("textResult", { ok: false, message: "测试请求失败：" + e.message }, "测试失败");
-  } finally {
-    btn.disabled = false;
-    btn.textContent = orig;
-  }
+  await withButtonLoading($("testTextBtn"), "测试中…", async () => {
+    try {
+      const res = await api("/skydiving/ui/api/test-model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: $("provider").value,
+          base_url: $("baseUrl").value.trim(),
+          model: $("primaryModel").value.trim(),
+          thinking_level: $("primaryThinking").value,
+          api_key: isMaskedValue($("apiKey").value) ? "" : $("apiKey").value.trim(),
+        }),
+      });
+      renderResultCard("textResult", res, "文本模型测试");
+      showToast(res.ok ? "文本模型连通成功" : "文本模型连接失败");
+    } catch (e) {
+      renderResultCard("textResult", { ok: false, message: "测试请求失败：" + e.message }, "测试失败");
+    }
+  });
 });
 
 /* Voice model events */
@@ -2827,12 +3208,14 @@ document.querySelectorAll("[data-voice-mode]").forEach(btn => {
   btn.addEventListener("click", () => {
     activeVoiceMode = btn.dataset.voiceMode;
     updateVoiceModeUI();
+    syncDirtyState();
   });
 });
 document.querySelectorAll("[data-key-source]").forEach(btn => {
   btn.addEventListener("click", () => {
     activeKeySource = btn.dataset.keySource;
     updateVoiceKeySourceUI();
+    syncDirtyState();
   });
 });
 $("voiceHost").addEventListener("input", () => {
@@ -2841,6 +3224,7 @@ $("voiceHost").addEventListener("input", () => {
     host: $("voiceHost").value.trim(),
   };
   updateVoiceUrlDisplay();
+  syncDirtyState();
 });
 $("voiceModel").addEventListener("input", () => {
   voicePresetDrafts[activeVoicePreset] = {
@@ -2848,6 +3232,7 @@ $("voiceModel").addEventListener("input", () => {
     model: $("voiceModel").value.trim(),
   };
   updateVoiceUrlDisplay();
+  syncDirtyState();
 });
 $("voiceUrl").addEventListener("input", () => {
   if (activeVoicePreset === "custom") {
@@ -2856,8 +3241,10 @@ $("voiceUrl").addEventListener("input", () => {
       url: $("voiceUrl").value.trim(),
     };
     updateVoiceUrlDisplay();
+    syncDirtyState();
   }
 });
+$("voiceApiKey").addEventListener("input", () => syncDirtyState());
 $("toggleVoiceKeyBtn").addEventListener("click", () => {
   const inp = $("voiceApiKey");
   const show = inp.type === "password";
@@ -2865,16 +3252,37 @@ $("toggleVoiceKeyBtn").addEventListener("click", () => {
   $("toggleVoiceKeyBtn").textContent = show ? "隐藏" : "显示";
 });
 $("clearVoiceKeyBtn").addEventListener("click", async () => {
-  try {
-    const d = await api("/skydiving/ui/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear_realtime_api_key: true }),
-    });
-    $("voiceApiKey").value = "";
-    renderState(d);
-    showToast("已清除独立语音密钥");
-  } catch (e) { showToast("清除失败: " + e.message); }
+  const ok = await confirmAction({
+    title: "确认清除独立语音 API Key？",
+    message: "清除后将从本地 .env 移除独立语音密钥，不会影响主文本模型及其他标签页中未保存的修改。",
+    confirmLabel: "确认清除",
+    cancelLabel: "取消",
+    danger: true,
+  });
+  if (!ok) return;
+  await withButtonLoading($("clearVoiceKeyBtn"), "清除中…", async () => {
+    try {
+      const d = await api("/skydiving/ui/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_realtime_api_key: true }),
+      });
+      appState = d;
+      providers = d.providers || [];
+      $("voiceApiKey").value = "";
+      updateVoiceKeySourceUI();
+      renderOpsPanel(d);
+      renderHeaderPills(d);
+      syncDirtyState();
+      showToast("已清除独立语音密钥");
+    } catch (e) { showToast("清除失败: " + e.message); }
+  });
+});
+$("discardVoiceBtn").addEventListener("click", () => {
+  if (!appState) return;
+  renderVoicePanel(appState);
+  syncDirtyState();
+  showToast("已放弃语音模型页的未保存修改");
 });
 $("copyVoiceUrlBtn").addEventListener("click", async () => {
   const txt = $("voiceUrl").value.trim();
@@ -2886,36 +3294,31 @@ $("copyVoiceUrlBtn").addEventListener("click", async () => {
 });
 
 $("fetchVoiceBtn").addEventListener("click", async () => {
-  const btn = $("fetchVoiceBtn");
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "拉取中…";
-  try {
-    const d = await api("/skydiving/ui/api/voice-models", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        preset: activeVoicePreset,
-        host: $("voiceHost").value.trim(),
-        upstream_url: $("voiceUrl").value.trim(),
-        key_source: activeKeySource,
-        api_key: isMaskedValue($("voiceApiKey").value) ? "" : $("voiceApiKey").value.trim(),
-      }),
-    });
-    lastFetchedModels.voice = d.models || [];
-    $("voiceModelsCount").textContent = d.source === "online"
-      ? `已在线拉取 ${d.count} 个模型（语音模型已置顶，${d.latency_ms} ms）`
-      : `已展示 ${d.count} 个推荐语音模型（${d.note || "可手填任意 ID"}）`;
-    showToast(d.source === "online" ? `已拉取 ${d.count} 个模型` : "已加载预设语音模型");
-    voiceCombo.openAndShow();
-  } catch (e) {
-    const p = e.payload || {};
-    $("voiceModelsCount").textContent = `拉取失败：${p.error || e.message}`;
-    renderResultCard("voiceResult", { ok: false, protocol: "模型列表", endpoint: p.source_url, status_code: p.status_code, message: p.error || e.message, hint: p.hint, raw_detail: p.raw_detail }, "语音模型拉取失败");
-  } finally {
-    btn.disabled = false;
-    btn.textContent = orig;
-  }
+  await withButtonLoading($("fetchVoiceBtn"), "拉取中…", async () => {
+    try {
+      const d = await api("/skydiving/ui/api/voice-models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          preset: activeVoicePreset,
+          host: $("voiceHost").value.trim(),
+          upstream_url: $("voiceUrl").value.trim(),
+          key_source: activeKeySource,
+          api_key: isMaskedValue($("voiceApiKey").value) ? "" : $("voiceApiKey").value.trim(),
+        }),
+      });
+      lastFetchedModels.voice = d.models || [];
+      $("voiceModelsCount").textContent = d.source === "online"
+        ? `已在线拉取 ${d.count} 个模型（语音模型已置顶，${d.latency_ms} ms）`
+        : `已展示 ${d.count} 个推荐语音模型（${d.note || "可手填任意 ID"}）`;
+      showToast(d.source === "online" ? `已拉取 ${d.count} 个模型` : "已加载预设语音模型");
+      voiceCombo.openAndShow();
+    } catch (e) {
+      const p = e.payload || {};
+      $("voiceModelsCount").textContent = `拉取失败：${p.error || e.message}`;
+      renderResultCard("voiceResult", { ok: false, protocol: "模型列表", endpoint: p.source_url, status_code: p.status_code, message: p.error || e.message, hint: p.hint, raw_detail: p.raw_detail }, "语音模型拉取失败");
+    }
+  });
 });
 
 $("saveVoiceBtn").addEventListener("click", async () => {
@@ -2924,100 +3327,114 @@ $("saveVoiceBtn").addEventListener("click", async () => {
     renderResultCard("voiceResult", { ok: false, message: "检测到脱敏星号字符串，已阻止覆盖独立语音密钥。", hint: "留空即可保持现有密钥不变。" }, "阻止覆盖");
     return;
   }
-  const btn = $("saveVoiceBtn");
-  btn.disabled = true;
-  try {
-    const s = await api("/skydiving/ui/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        voice_mode: activeVoiceMode,
-        realtime_preset: activeVoicePreset,
-        realtime_transport: activeVoiceTransport,
-        realtime_host: cleanPastedUrl($("voiceHost").value),
-        realtime_model: cleanPastedModel($("voiceModel").value),
-        realtime_upstream_url: cleanPastedUrl($("voiceUrl").value),
-        realtime_key_source: activeKeySource,
-        realtime_api_key: activeKeySource === "custom" ? rawRtKey : "",
-      }),
-    });
-    $("voiceApiKey").value = "";
-    renderState(s);
-    const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join("；") : "语音设置已保存并热重载至 Split-TLS 代理。";
-    renderResultCard("voiceResult", { ok: true, message: "语音模型配置已保存", hint: warnText }, "已保存");
-    showToast("语音设置已保存并热生效");
-  } catch (e) {
-    renderResultCard("voiceResult", { ok: false, message: "保存失败：" + e.message, hint: "请确认语音端点 URL 以 https://、http://、wss:// 或 ws:// 开头。" }, "保存失败");
-  } finally {
-    btn.disabled = false;
-  }
+  await withButtonLoading($("saveVoiceBtn"), "保存中…", async () => {
+    try {
+      const s = await api("/skydiving/ui/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          voice_mode: activeVoiceMode,
+          realtime_preset: activeVoicePreset,
+          realtime_transport: activeVoiceTransport,
+          realtime_host: cleanPastedUrl($("voiceHost").value),
+          realtime_model: cleanPastedModel($("voiceModel").value),
+          realtime_upstream_url: cleanPastedUrl($("voiceUrl").value),
+          realtime_key_source: activeKeySource,
+          realtime_api_key: activeKeySource === "custom" ? rawRtKey : "",
+        }),
+      });
+      renderState(s, "voice");
+      const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join("；") : "语音设置已保存并热重载至 Split-TLS 代理。";
+      renderResultCard("voiceResult", { ok: true, message: "语音模型配置已保存", hint: warnText }, "已保存");
+      showToast("语音设置已保存并热生效");
+    } catch (e) {
+      renderResultCard("voiceResult", { ok: false, message: "保存失败：" + e.message, hint: "请确认语音端点 URL 以 https://、http://、wss:// 或 ws:// 开头。" }, "保存失败");
+    }
+  });
 });
 
 if ($("setupBridgeBtn")) {
   $("setupBridgeBtn").addEventListener("click", async () => {
-    const btn = $("setupBridgeBtn");
-    const orig = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "安装 aiortc 中…";
-    try {
-      const res = await api("/skydiving/ui/api/bridge-setup", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      if (res.ok) {
-        const s = await api("/skydiving/ui/api/state");
-        renderState(s);
-        renderResultCard("voiceResult", { ok: true, message: `内置语音桥接已就绪（aiortc ${res.aiortc_version || ""}）`, hint: `隔离环境：${res.venv_dir || ""}` }, "桥接安装成功");
-        showToast("内置语音桥接已启用");
-      } else {
-        renderResultCard("voiceResult", { ok: false, message: res.error || "安装失败" }, "桥接安装失败");
+    await withButtonLoading($("setupBridgeBtn"), "安装语音桥接中…", async () => {
+      try {
+        const res = await api("/skydiving/ui/api/bridge-setup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        if (res.ok) {
+          const s = await api("/skydiving/ui/api/state");
+          appState = s;
+          providers = s.providers || [];
+          updateVoiceUrlDisplay();
+          renderOpsPanel(s);
+          renderHeaderPills(s);
+          renderResultCard("voiceResult", { ok: true, message: `内置语音桥接已就绪（aiortc ${res.aiortc_version || ""}）`, hint: `隔离环境：${res.venv_dir || ""}` }, "桥接安装成功");
+          showToast("内置语音桥接已启用");
+        } else {
+          renderResultCard("voiceResult", { ok: false, message: res.error || "安装失败" }, "桥接安装失败");
+        }
+      } catch (e) {
+        renderResultCard("voiceResult", { ok: false, message: "安装请求失败：" + e.message }, "桥接安装失败");
       }
-    } catch (e) {
-      renderResultCard("voiceResult", { ok: false, message: "安装请求失败：" + e.message }, "桥接安装失败");
-    } finally {
-      btn.disabled = false;
-      btn.textContent = orig;
-    }
+    });
   });
 }
 
 $("testVoiceBtn").addEventListener("click", async () => {
-  const btn = $("testVoiceBtn");
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "测试中…";
-  try {
-    const res = await api("/skydiving/ui/api/test-voice", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        voice_mode: activeVoiceMode,
-        upstream_url: $("voiceUrl").value.trim(),
-        model: $("voiceModel").value.trim(),
-        key_source: activeKeySource,
-        api_key: (activeKeySource === "custom" && !isMaskedValue($("voiceApiKey").value)) ? $("voiceApiKey").value.trim() : "",
-      }),
-    });
-    renderResultCard("voiceResult", res, "语音连接测试");
-    showToast(res.ok ? "语音连接测试通过" : "语音连接测试失败");
-  } catch (e) {
-    renderResultCard("voiceResult", { ok: false, message: "测试请求失败：" + e.message }, "测试失败");
-  } finally {
-    btn.disabled = false;
-    btn.textContent = orig;
-  }
+  await withButtonLoading($("testVoiceBtn"), "测试中…", async () => {
+    try {
+      const res = await api("/skydiving/ui/api/test-voice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          voice_mode: activeVoiceMode,
+          upstream_url: $("voiceUrl").value.trim(),
+          model: $("voiceModel").value.trim(),
+          key_source: activeKeySource,
+          api_key: (activeKeySource === "custom" && !isMaskedValue($("voiceApiKey").value)) ? $("voiceApiKey").value.trim() : "",
+        }),
+      });
+      renderResultCard("voiceResult", res, "语音连接测试");
+      showToast(res.ok ? "语音连接测试通过" : "语音连接测试失败");
+    } catch (e) {
+      renderResultCard("voiceResult", { ok: false, message: "测试请求失败：" + e.message }, "测试失败");
+    }
+  });
 });
 
 /* Ops events */
+function setOpsBanner(elId, tone, title, desc) {
+  const el = $(elId);
+  if (!el) return;
+  el.hidden = false;
+  el.className = "ops-banner " + (tone || "info");
+  el.textContent = "";
+  const b = document.createElement("b");
+  b.textContent = title;
+  el.appendChild(b);
+  if (desc) {
+    const sp = document.createElement("span");
+    sp.textContent = desc;
+    el.appendChild(sp);
+  }
+}
+
 function renderE2EResult(d) {
   const list = $("e2eList");
   list.textContent = "";
   const sum = d.summary || { pass: 0, warn: 0, fail: 0, total: 0 };
   const pill = $("e2eOverallPill");
-  if (d.overall === "pass") setPill(pill, "ok", `全部通过 (${sum.pass}/${sum.total})`);
-  else if (d.overall === "warn") setPill(pill, "warn", `存在提示 (${sum.pass}通过 · ${sum.warn}提示)`);
-  else setPill(pill, "danger", `发现阻断 (${sum.fail}失败 · ${sum.warn}提示)`);
+  if (d.overall === "pass") {
+    setPill(pill, "ok", `全部通过 (${sum.pass}/${sum.total})`);
+    setOpsBanner("opsHealthBanner", "ok", "全部检查通过，连接链路正常", `共检查 ${sum.total} 项，所有环节均已就绪。`);
+  } else if (d.overall === "warn") {
+    setPill(pill, "warn", `基本就绪 (${sum.warn} 项提示)`);
+    setOpsBanner("opsHealthBanner", "warn", "基本就绪，存在少量可选提示", `${sum.pass} 项通过，${sum.warn} 项提示，可按下方建议按需优化。`);
+  } else {
+    setPill(pill, "danger", `需修复 (${sum.fail} 项未通过)`);
+    setOpsBanner("opsHealthBanner", "danger", `发现 ${sum.fail} 项需要修复`, `${sum.pass} 项通过，${sum.warn} 项提示，${sum.fail} 项未就绪；请按下方建议逐项处理。`);
+  }
 
   (d.checks || []).forEach(ch => {
     const st = ch.status === "pass" ? "pass" : (ch.status === "warn" ? "warn" : "fail");
@@ -3026,7 +3443,7 @@ function renderE2EResult(d) {
 
     const badge = document.createElement("span");
     badge.className = "pill " + (st === "pass" ? "ok" : (st === "warn" ? "warn" : "danger"));
-    badge.textContent = st === "pass" ? "通过" : (st === "warn" ? "提示" : "失败");
+    badge.textContent = st === "pass" ? "通过" : (st === "warn" ? "提示" : "需修复");
 
     const body = document.createElement("div");
     body.className = "e2e-body";
@@ -3041,16 +3458,10 @@ function renderE2EResult(d) {
     summary.textContent = ch.summary || "";
     body.appendChild(summary);
 
-    if (ch.detail) {
-      const det = document.createElement("div");
-      det.className = "e2e-detail";
-      det.textContent = ch.detail;
-      body.appendChild(det);
-    }
     if (ch.hint && st !== "pass") {
       const hint = document.createElement("div");
       hint.className = "e2e-hint";
-      hint.textContent = "建议：" + ch.hint;
+      hint.textContent = "修复建议：" + ch.hint;
       body.appendChild(hint);
     }
 
@@ -3061,74 +3472,131 @@ function renderE2EResult(d) {
 }
 
 $("e2eCheckBtn").addEventListener("click", async () => {
-  const btn = $("e2eCheckBtn");
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "实测中…";
-  try {
-    const d = await api("/skydiving/ui/api/e2e-check", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    renderE2EResult(d);
-    $("output").textContent = JSON.stringify(d, null, 2);
-    showToast(d.overall === "pass" ? "全链路实测全部通过" : (d.overall === "warn" ? "全链路存在待确认提示" : "发现未打通环节，请按提示修复"));
-  } catch (e) {
-    setPill($("e2eOverallPill"), "danger", "实测失败");
-    $("output").textContent = "全链路实测失败: " + e.message;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = orig;
-  }
+  await withButtonLoading($("e2eCheckBtn"), "检查中…", async () => {
+    try {
+      const d = await api("/skydiving/ui/api/e2e-check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      renderE2EResult(d);
+      $("output").textContent = JSON.stringify(d, null, 2);
+      showToast(d.overall === "pass" ? "健康检查全部通过" : (d.overall === "warn" ? "检查完成，存在少量提示" : "发现未就绪环节，请按建议修复"));
+    } catch (e) {
+      setPill($("e2eOverallPill"), "danger", "检查失败");
+      setOpsBanner("opsHealthBanner", "danger", "健康检查执行失败", e.message);
+      $("output").textContent = "健康检查失败: " + e.message;
+      showToast("健康检查失败");
+    }
+  });
 });
 
-$("refreshStateBtn").addEventListener("click", () => {
-  api("/skydiving/ui/api/state").then(s => { renderState(s); showToast("状态已刷新"); }).catch(e => { $("output").textContent = e.message; });
+$("refreshStateBtn").addEventListener("click", async () => {
+  await withButtonLoading($("refreshStateBtn"), "刷新中…", async () => {
+    try {
+      const s = await api("/skydiving/ui/api/state");
+      renderState(s, "clean");
+      showToast((dirtyTabs.text || dirtyTabs.voice) ? "状态已刷新（已保留未保存的编辑）" : "状态已刷新");
+    } catch (e) {
+      $("output").textContent = "刷新状态失败: " + e.message;
+      showToast("刷新失败: " + e.message);
+    }
+  });
 });
-$("doctorBtn").addEventListener("click", async () => {
-  try {
-    const d = await api("/skydiving/ui/api/doctor", { method: "POST" });
-    $("output").textContent = JSON.stringify(d, null, 2);
-  } catch (e) { $("output").textContent = "诊断失败: " + e.message; }
-});
+
 $("rollbackBtn").addEventListener("click", async () => {
-  try {
-    const d = await api("/skydiving/ui/api/rollback", { method: "POST" });
-    $("output").textContent = JSON.stringify(d, null, 2);
-    api("/skydiving/ui/api/state").then(renderState).catch(() => {});
-  } catch (e) { $("output").textContent = "回滚失败: " + e.message; }
+  const ok = await confirmAction({
+    title: "确认回滚 Hosts 接管？",
+    message: "回滚将恢复系统 Hosts 文件至接管前快照，并停止本地域名接管。未保存的模型表单编辑不会被覆盖。",
+    confirmLabel: "确认回滚",
+    cancelLabel: "取消",
+    danger: true,
+  });
+  if (!ok) return;
+  await withButtonLoading($("rollbackBtn"), "回滚中…", async () => {
+    try {
+      const d = await api("/skydiving/ui/api/rollback", { method: "POST" });
+      $("output").textContent = JSON.stringify(d, null, 2);
+      const statusTxt = d.status || "已完成";
+      setOpsBanner("opsActionBanner", "ok", "Hosts 回滚已完成", `执行结果：${statusTxt}。如需重新接管流量，请再次启动 Skydiving。`);
+      showToast("Hosts 回滚已完成");
+      api("/skydiving/ui/api/state").then(s => renderState(s, "clean")).catch(() => {});
+    } catch (e) {
+      setOpsBanner("opsActionBanner", "danger", "Hosts 回滚失败", e.message);
+      $("output").textContent = "回滚失败: " + e.message;
+      showToast("回滚失败: " + e.message);
+    }
+  });
 });
+
 $("checkUpdateBtn").addEventListener("click", async () => {
-  try {
-    const d = await api("/skydiving/ui/api/update");
-    $("updateStatus").textContent = d.update_available
-      ? `发现新版本：v${d.latest_version}（当前 v${d.current_version}）`
-      : (d.status === "ok" ? `已是最新版本：v${d.current_version}` : `检查失败：${d.error || d.status}`);
-    $("output").textContent = JSON.stringify(d, null, 2);
-  } catch (e) { $("output").textContent = "检查更新失败: " + e.message; }
+  await withButtonLoading($("checkUpdateBtn"), "检查中…", async () => {
+    try {
+      const d = await api("/skydiving/ui/api/update");
+      $("output").textContent = JSON.stringify(d, null, 2);
+      if (d.update_available) {
+        $("updateStatus").textContent = `发现新版本：v${d.latest_version}（当前 v${d.current_version}）`;
+        setOpsBanner("opsActionBanner", "info", `发现新版本 v${d.latest_version}`, `当前版本 v${d.current_version}，可点击「一键更新」升级。`);
+        showToast(`发现新版本 v${d.latest_version}`);
+      } else if (d.status === "ok") {
+        $("updateStatus").textContent = `已是最新版本：v${d.current_version}`;
+        setOpsBanner("opsActionBanner", "ok", `已是最新版本 v${d.current_version}`, "当前无需更新。");
+        showToast("已是最新版本");
+      } else {
+        $("updateStatus").textContent = `检查失败：${d.error || d.status}`;
+        setOpsBanner("opsActionBanner", "warn", "未能完成版本检查", d.error || d.status || "请检查网络连接后重试。");
+        showToast("检查更新失败");
+      }
+    } catch (e) {
+      setOpsBanner("opsActionBanner", "danger", "检查更新失败", e.message);
+      $("output").textContent = "检查更新失败: " + e.message;
+      showToast("检查更新失败");
+    }
+  });
 });
+
 $("updateBtn").addEventListener("click", async () => {
-  try {
-    const d = await api("/skydiving/ui/api/update", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ dry_run: false }),
-    });
-    $("updateStatus").textContent = d.status === "updated"
-      ? `已更新至 v${d.updated_to}，请重启 Skydiving`
-      : `更新状态：${d.status}`;
-    $("output").textContent = JSON.stringify(d, null, 2);
-  } catch (e) { $("output").textContent = "更新失败: " + e.message; }
+  const ok = await confirmAction({
+    title: "确认执行一键更新？",
+    message: "将下载并应用最新版本的 Skydiving，更新完成后需要重启服务才能生效。",
+    confirmLabel: "确认更新",
+    cancelLabel: "取消",
+    danger: false,
+  });
+  if (!ok) return;
+  await withButtonLoading($("updateBtn"), "更新中…", async () => {
+    try {
+      const d = await api("/skydiving/ui/api/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: false }),
+      });
+      $("output").textContent = JSON.stringify(d, null, 2);
+      if (d.status === "updated") {
+        $("updateStatus").textContent = `已更新至 v${d.updated_to}，请重启 Skydiving`;
+        setOpsBanner("opsActionBanner", "ok", `已更新至 v${d.updated_to}`, "请重启 Skydiving 服务以启用新版本。");
+        showToast(`已更新至 v${d.updated_to}`);
+      } else {
+        $("updateStatus").textContent = `更新状态：${d.status}`;
+        setOpsBanner("opsActionBanner", "info", "更新执行完成", `状态：${d.status || "已完成"}`);
+        showToast(`更新状态：${d.status || "已完成"}`);
+      }
+    } catch (e) {
+      setOpsBanner("opsActionBanner", "danger", "更新失败", e.message);
+      $("output").textContent = "更新失败: " + e.message;
+      showToast("更新失败");
+    }
+  });
 });
+
 $("copyLogBtn").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText($("output").textContent);
-    showToast("已复制诊断输出");
+    showToast("已复制诊断 JSON");
   } catch { showToast("无法自动复制"); }
 });
 
-api("/skydiving/ui/api/state").then(renderState).catch(e => {
+api("/skydiving/ui/api/state").then(s => renderState(s, "all")).catch(e => {
   $("output").textContent = "读取状态失败: " + e.message;
 });
 </script>

@@ -418,6 +418,127 @@ class TestTraceServerDoctor(unittest.TestCase):
                 up_srv.shutdown()
                 up_srv.server_close()
 
+    def test_e2e_check_platform_remediation_and_plain_presenter(self) -> None:
+        from skydiving.doctor import (
+            format_doctor_text,
+            format_e2e_check_text,
+            present_doctor,
+            present_e2e_check,
+            run_skydive_e2e_check,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SkydivingConfig()
+            cfg.server.host = "127.0.0.1"
+            cfg.server.port = 18765
+            cfg.routing.state_dir = str(Path(tmp) / "state")
+            cfg.routing.hosts_file = str(Path(tmp) / "hosts")
+            cfg.trace.dir = str(Path(tmp) / "traces")
+            cfg.dual_model.primary.provider = "openai"
+            cfg.dual_model.primary.model = "gpt-4o"
+
+            macos_only_terms = ("菜单栏", "钥匙串", "~/Library/Logs", "lsof")
+            for plat in ("win32", "linux"):
+                res = run_skydive_e2e_check(cfg, env={}, platform_name=plat)
+                self.assertEqual(len(res["checks"]), 9)
+                for chk in res["checks"]:
+                    combined = " ".join(str(chk.get(k, "")) for k in ("title", "summary", "hint"))
+                    for term in macos_only_terms:
+                        self.assertNotIn(
+                            term,
+                            combined,
+                            f"macOS-only term {term!r} leaked on {plat} check {chk.get('id')}: {combined}",
+                        )
+                presented = present_e2e_check(res)
+                self.assertIn("headline", presented)
+                self.assertEqual(len(presented["checks"]), 9)
+                text = format_e2e_check_text(res)
+                self.assertIn("Skydiving 全链路健康检查", text)
+                for term in macos_only_terms:
+                    self.assertNotIn(term, text)
+
+            # Secret redaction in plain-language formatters
+            fake_doc = run_doctor(cfg, env={})
+            fake_doc["warnings"] = ["bad key sk-secretvalue9876543210abcdef"]
+            doc_pres = present_doctor(fake_doc)
+            self.assertNotIn("sk-secretvalue9876543210abcdef", json.dumps(doc_pres))
+            doc_text = format_doctor_text(fake_doc)
+            self.assertNotIn("sk-secretvalue9876543210abcdef", doc_text)
+            self.assertIn("Skydiving", doc_text)
+
+    def test_cli_help_plain_output_and_json_flag(self) -> None:
+        import contextlib
+        import io
+        from skydiving.cli import build_parser, main as cli_main
+
+        help_text = build_parser().format_help()
+        expected_cmds = (
+            "up", "down", "doctor", "e2e-check", "config", "ca-commands",
+            "ca-init", "ca-trust", "forwarder", "route-task", "routes",
+            "trace", "serve", "update", "bridge-setup", "ui",
+        )
+        for cmd in expected_cmds:
+            self.assertIn(cmd, help_text)
+            # Each subcommand line in help should have a description after its name
+            matching = [ln for ln in help_text.splitlines() if ln.strip().startswith(cmd + " ")]
+            self.assertTrue(matching, f"subcommand {cmd!r} missing help description in CLI help")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "skydiving.toml"
+            cfg_path.write_text(
+                '[server]\nhost = "127.0.0.1"\nport = 18766\n'
+                '[dual_model.primary]\nprovider = "openai"\nmodel = "gpt-4o"\n',
+                encoding="utf-8",
+            )
+
+            # doctor default -> plain text (not JSON)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli_main(["--config", str(cfg_path), "doctor"])
+            out_plain = buf.getvalue()
+            self.assertIn("Skydiving", out_plain)
+            with self.assertRaises(json.JSONDecodeError):
+                json.loads(out_plain)
+
+            # --json works both before and after subcommand
+            for argv in (
+                ["--config", str(cfg_path), "--json", "doctor"],
+                ["--config", str(cfg_path), "doctor", "--json"],
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    cli_main(argv)
+                parsed = json.loads(buf.getvalue())
+                self.assertIn("status", parsed)
+                self.assertIn("dual_model", parsed)
+
+            # e2e-check plain vs --json
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli_main(["--config", str(cfg_path), "e2e-check"])
+            self.assertIn("Skydiving 全链路健康检查", buf.getvalue())
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli_main(["--config", str(cfg_path), "e2e-check", "--json"])
+            parsed_e2e = json.loads(buf.getvalue())
+            self.assertEqual(len(parsed_e2e["checks"]), 9)
+
+            # up / down dry-run notice without --apply
+            for sub in ("up", "down"):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    cli_main(["--config", str(cfg_path), sub])
+                dry_text = buf.getvalue()
+                self.assertIn("Dry-Run", dry_text)
+                self.assertIn("--apply", dry_text)
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    cli_main(["--config", str(cfg_path), sub, "--json"])
+                dry_json = json.loads(buf.getvalue())
+                self.assertEqual(dry_json["mode"], "dry_run")
+
 
 if __name__ == "__main__":
     unittest.main()

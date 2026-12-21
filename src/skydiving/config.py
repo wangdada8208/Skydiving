@@ -34,14 +34,25 @@ DEFAULT_MAX_OUTPUT_TOKENS = 16_384
 
 _PROVIDER_SPECS: tuple[tuple[str, str, str, str, str, bool], ...] = (
     ("custom", "openai_compatible", "https://api.example.com/v1", "SKYDIVING_API_KEY", DEFAULT_PRIMARY_MODEL, False),
-    ("openai", "openai_compatible", "https://api.openai.com/v1", "OPENAI_API_KEY", "", False),
-    ("anthropic", "anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "", False),
-    ("gemini", "gemini_interactions", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY", "", True),
-    ("deepseek", "openai_compatible", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "", False),
-    ("qwen", "openai_compatible", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "", False),
-    ("kimi", "openai_compatible", "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY", "", False),
-    ("ollama", "ollama", "http://127.0.0.1:11434", "", "", False),
+    ("openai", "openai_compatible", "https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-5.4", False),
+    ("anthropic", "anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "claude-sonnet-4-5", False),
+    ("gemini", "gemini_interactions", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY", "gemini-2.5-pro", True),
+    ("deepseek", "openai_compatible", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-chat", False),
+    ("qwen", "openai_compatible", "https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "qwen-plus", False),
+    ("kimi", "openai_compatible", "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY", "kimi-k2-0711-preview", False),
+    ("ollama", "ollama", "http://127.0.0.1:11434", "", "qwen2.5:7b", False),
 )
+
+PROVIDER_MODEL_SUGGESTIONS: dict[str, tuple[str, ...]] = {
+    "openai": ("gpt-5.4", "gpt-5.4-mini", "gpt-5-nano"),
+    "anthropic": ("claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"),
+    "gemini": ("gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"),
+    "deepseek": ("deepseek-chat", "deepseek-reasoner"),
+    "qwen": ("qwen-plus", "qwen-max", "qwen-turbo"),
+    "kimi": ("kimi-k2-0711-preview", "moonshot-v1-8k", "moonshot-v1-32k"),
+    "ollama": ("qwen2.5:7b", "llama3.2", "deepseek-r1:8b"),
+    "custom": (),
+}
 
 SUPPORTED_PROVIDER_KINDS: tuple[str, ...] = ("gemini_interactions", "openai_compatible", "anthropic", "ollama")
 SUPPORTED_VOICE_MODES: tuple[str, ...] = ("off", "auto", "webrtc_upstream")
@@ -50,9 +61,14 @@ SUPPORTED_REALTIME_KEY_SOURCES: tuple[str, ...] = ("auto", "primary", "custom")
 SUPPORTED_REALTIME_DIALECTS: tuple[str, ...] = ("auto", "openai_webrtc", "bailian_webrtc", "passthrough")
 
 _PLACEHOLDER_SECRET_RE = re.compile(
-    r"^(?:your_[a-z0-9_]+_here|your-[a-z0-9-]+|<[^>]+>|replace[-_]?me|changeme|placeholder|sk-your-[a-z0-9_-]*)$",
+    r"^(?:your_[a-z0-9_]+_here|your-[a-z0-9-]+|<[^>]+>|(?:sk-)?replace[-_]?me|changeme|sk-changeme[a-z0-9_-]*|(?:sk-)?placeholder[a-z0-9_-]*|sk-your-[a-z0-9_-]*|sk-x{4,})$",
     re.IGNORECASE,
 )
+_PLACEHOLDER_MODEL_RE = re.compile(
+    r"^(?:your[-_](?:primary|secondary)?[-_]?model(?:[-_]id)?|<[^>]+>|replace[-_]?me|placeholder|changeme)$",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_HOSTS = frozenset({"api.example.com", "example.com", "example.org", "example.net"})
 _MASKED_SECRET_RE = re.compile(r"(?:\*{3,}|•{3,}|\.{3,}\*{2,}|^\[REDACTED\]$)", re.IGNORECASE)
 
 
@@ -66,6 +82,29 @@ def is_placeholder_secret(value: str) -> bool:
     if not val:
         return True
     return _PLACEHOLDER_SECRET_RE.match(val) is not None
+
+
+def is_placeholder_url(value: str) -> bool:
+    """Return True if URL is empty or points to an example/placeholder host."""
+    val = clean_url_input(value)
+    if not val:
+        return True
+    host = (urlparse(val).hostname or "").strip().lower()
+    if not host:
+        return True
+    if host in _PLACEHOLDER_HOSTS:
+        return True
+    if "replace-me" in host or "replace_me" in host or host.startswith("your-"):
+        return True
+    return False
+
+
+def is_placeholder_model(value: str) -> bool:
+    """Return True if model ID is empty or an unfilled template placeholder."""
+    val = clean_model_input(value)
+    if not val:
+        return True
+    return _PLACEHOLDER_MODEL_RE.match(val) is not None
 
 
 def is_masked_secret(value: str) -> bool:
@@ -246,7 +285,7 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
     {
         "id": "skybridge_agent",
         "label": "Skydive / SkyBridge Agent Server",
-        "subtitle": "完整兼容 skydive-events（推荐 Skydive.app）",
+        "subtitle": "连接本地或自建语音代理（推荐 Skydive.app）",
         "default_transport": "webrtc",
         "transports": ["webrtc", "http"],
         "host_label": "Agent Server 地址（默认本机 8765）",
@@ -255,17 +294,18 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": ["omni-deepseek-cascade", "skydive-agent"],
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "",
-        "skydive_compat": "推荐：采用 passthrough 方言完整透传 Skydive BootstrapOfferEnvelope JSON，原生支持 skydive-events 预协商 DataChannel (id=0) + session.created + H.264/Opus（如 OpenGCUA/SkyBridge 的 omni-deepseek-cascade）。",
+        "skydive_compat": "直接连接本地或远端兼容语音服务，无需额外安装桥接组件。",
+        "tech_detail": "采用 passthrough 方言完整透传 Skydive BootstrapOfferEnvelope JSON，原生支持 skydive-events 预协商 DataChannel (id=0) + session.created + H.264/Opus。",
         "steps": [
-            "启动兼容 Skydive 协议的 Agent Server（例如 OpenGCUA/SkyBridge 默认监听 http://127.0.0.1:8765）。",
-            "保持默认地址或填写远端 Agent Server 地址（透传完整 BootstrapOfferEnvelope，不改写为 raw SDP）。",
-            "点击「保存语音设置」与「测试语音连接」验证 Agent Server 可达性。",
+            "启动本地或远端语音代理服务（默认地址 http://127.0.0.1:8765）。",
+            "保持默认地址或填写你的服务地址。",
+            "点击「保存语音设置」与「测试语音连接」确认连接正常。",
         ],
     },
     {
         "id": "openai_realtime",
         "label": "OpenAI Realtime",
-        "subtitle": "官方实时语音（内置桥接 skydive-events）",
+        "subtitle": "官方实时语音服务",
         "default_transport": "webrtc",
         "transports": ["webrtc", "websocket"],
         "host_label": "API Host（默认官方）",
@@ -274,17 +314,18 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": ["gpt-realtime", "gpt-4o-realtime-preview", "gpt-4o-mini-realtime-preview"],
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "https://api.openai.com/v1",
-        "skydive_compat": "内置桥接：启用内置 Skydive WebRTC 桥接（aiortc）后，Skydiving 会自动将 Skydive 的 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus）与 OpenAI Realtime oai-events 双向转换，无需另装外部 SkyBridge。",
+        "skydive_compat": "开启内置语音桥接后，可直接连接 Skydive 桌面端进行实时语音对话。",
+        "tech_detail": "启用内置 Skydive WebRTC 桥接（aiortc）后，Skydiving 会自动将 Skydive 的 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus）与 OpenAI Realtime oai-events 双向转换。",
         "steps": [
-            "选择传输协议：HTTP WebRTC 或 WebSocket（推荐 WebRTC）。",
-            "密钥可复用主服务商 OPENAI_API_KEY，或切换到独立语音密钥。",
-            "确保已启用内置语音桥接（skydiving bridge-setup 或控制面板一键安装 aiortc），即可直接连接 Skydive.app。",
+            "选择传输方式（推荐使用默认实时语音传输）。",
+            "密钥可复用主服务商 OpenAI Key，或单独填写语音密钥。",
+            "如需与 Skydive 桌面端联调，请先启用内置语音桥接，再保存并测试连接。",
         ],
     },
     {
         "id": "openai_compat",
         "label": "OpenAI 兼容中转",
-        "subtitle": "兼容 /v1/realtime 的中转网关（内置桥接）",
+        "subtitle": "支持实时语音的中转网关",
         "default_transport": "webrtc",
         "transports": ["webrtc", "websocket"],
         "host_label": "中转站地址（Base URL）",
@@ -293,17 +334,18 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": ["gpt-realtime", "gpt-4o-realtime-preview", "qwen3.8-omni-flash-realtime"],
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "",
-        "skydive_compat": "会自动补全 /v1/realtime?model=...。启用内置 Skydive WebRTC 桥接（aiortc）后自动适配 skydive-events <-> oai-events，无需外部 SkyBridge。",
+        "skydive_compat": "填写中转站地址后会自动补全实时语音路径；启用内置语音桥接即可对接 Skydive。",
+        "tech_detail": "自动补全 /v1/realtime?model=...，启用内置 WebRTC 桥接（aiortc）后自动完成 skydive-events <-> oai-events 双向转换。",
         "steps": [
-            "填写中转站地址（如 https://你的中转域名/v1 或 wss://.../v1/realtime）。",
-            "如中转站和主文本模型同一家，直接选择「复用主服务商密钥」。",
-            "启用内置语音桥接（skydiving bridge-setup），点击「拉取语音模型」与「测试语音连接」。",
+            "填写中转站地址（例如 https://你的中转域名/v1）。",
+            "若与主文本模型同一服务商，可直接选择「复用主服务商密钥」。",
+            "点击「拉取语音模型」或选择模型，再测试语音连接。",
         ],
     },
     {
         "id": "gemini_live",
         "label": "Gemini Live",
-        "subtitle": "Google 实时双工语音（内置 WS->WebRTC 桥接）",
+        "subtitle": "Google 实时双工语音服务",
         "default_transport": "websocket",
         "transports": ["websocket"],
         "host_label": "API Host（默认官方）",
@@ -312,17 +354,18 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": ["gemini-live-1", "gemini-2.5-flash-native-audio-preview-09-2025", "gemini-2.0-flash-live-001"],
         "models_fetch_kind": "gemini_interactions",
         "models_fetch_base": "https://generativelanguage.googleapis.com/v1beta",
-        "skydive_compat": "Gemini Live 使用 WebSocket 协议（x-goog-api-key 鉴权，密钥绝不拼进 URL）。启用内置桥接（aiortc + websockets）后可将 Gemini Live 自动桥接为 Skydive WebRTC。",
+        "skydive_compat": "使用安全请求头鉴权（密钥不会出现在网址中），启用内置语音桥接后可接入 Skydive。",
+        "tech_detail": "Gemini Live 使用 WebSocket 协议（x-goog-api-key 鉴权），启用内置桥接（aiortc + websockets）后可将 Gemini Live 自动桥接为 Skydive WebRTC。",
         "steps": [
-            "保持默认官方 Host（或填写你的 Gemini 代理域名）。",
-            "主服务商为 Gemini 时可直接复用 GEMINI_API_KEY，否则填写独立语音密钥。",
-            "运行 skydiving bridge-setup 启用内置桥接后，即可直接连接 Skydive.app。",
+            "保持默认官方地址（或填写你的 Gemini 代理域名）。",
+            "主服务商为 Gemini 时可直接复用密钥，否则填写独立语音密钥。",
+            "启用内置语音桥接后，保存并测试语音连接即可使用。",
         ],
     },
     {
         "id": "bailian_cn",
         "label": "阿里云百炼 · 北京",
-        "subtitle": "Qwen Omni WebRTC（内置桥接 skydive-events）",
+        "subtitle": "通义千问实时语音（中国北京）",
         "default_transport": "webrtc",
         "transports": ["webrtc"],
         "host_label": "业务空间 ID 或域名",
@@ -331,17 +374,18 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": list(REALTIME_VOICE_MODEL_PRESETS),
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "skydive_compat": "内置桥接：启用内置 Skydive WebRTC 桥接（aiortc）后，Skydiving 自动在本地终结 Skydive.app（id=0 + session.created + H.264/Opus），并与阿里云百炼 Qwen Omni WebRTC（音频 + txt 数据通道）双向桥接，开箱即用无需另装外部 SkyBridge。",
+        "skydive_compat": "填写百炼北京业务空间 ID 即可自动生成接入地址，启用内置语音桥接后开箱即用。",
+        "tech_detail": "启用内置 Skydive WebRTC 桥接（aiortc）后，Skydiving 自动在本地终结 Skydive.app（id=0 + session.created + H.264/Opus），并与阿里云百炼 Qwen Omni WebRTC（音频 + txt 数据通道）双向桥接。",
         "steps": [
-            "在阿里云百炼控制台（北京地域）复制业务空间 ID（形如 llm-xxx）或完整接入域名。",
-            "选择或输入 Qwen Omni Realtime 模型，并填写百炼 API Key（可独立填写以免影响主模型）。",
-            "确保内置语音桥接已就绪（skydiving bridge-setup），启动 Skydiving 后直接打开 Skydive 语音即可。",
+            "在阿里云百炼控制台（北京地域）复制业务空间 ID（形如 llm-xxx）或完整域名。",
+            "选择或输入 Qwen Omni Realtime 模型，并填写百炼 API Key。",
+            "启用内置语音桥接后保存设置，启动 Skydiving 即可使用语音功能。",
         ],
     },
     {
         "id": "bailian_intl",
         "label": "阿里云百炼 · 新加坡",
-        "subtitle": "Qwen Omni WebRTC（内置桥接 skydive-events）",
+        "subtitle": "通义千问实时语音（新加坡）",
         "default_transport": "webrtc",
         "transports": ["webrtc"],
         "host_label": "业务空间 ID 或域名",
@@ -350,17 +394,18 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": list(REALTIME_VOICE_MODEL_PRESETS),
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-        "skydive_compat": "内置桥接：启用内置 Skydive WebRTC 桥接（aiortc）后，Skydiving 自动在本地终结 Skydive.app（id=0 + session.created + H.264/Opus），并与阿里云百炼新加坡 Qwen Omni WebRTC 双向桥接，无需另装外部 SkyBridge。",
+        "skydive_compat": "填写百炼国际站业务空间 ID 即可自动生成接入地址，启用内置语音桥接后开箱即用。",
+        "tech_detail": "启用内置 Skydive WebRTC 桥接（aiortc）后，Skydiving 自动在本地终结 Skydive.app（id=0 + session.created + H.264/Opus），并与阿里云百炼新加坡 Qwen Omni WebRTC 双向桥接。",
         "steps": [
-            "在阿里云百炼国际站（新加坡地域）复制业务空间 ID（形如 llm-xxx）或完整接入域名。",
+            "在阿里云百炼国际站（新加坡地域）复制业务空间 ID（形如 llm-xxx）或完整域名。",
             "选择或输入 Qwen Omni Realtime 模型，填写国际站 API Key。",
-            "确保内置语音桥接已就绪（skydiving bridge-setup），启动 Skydiving 后直接打开 Skydive 语音即可。",
+            "启用内置语音桥接后保存设置，启动 Skydiving 即可使用语音功能。",
         ],
     },
     {
         "id": "custom",
         "label": "自定义端点",
-        "subtitle": "直填 WebRTC HTTPS 或 WebSocket WSS",
+        "subtitle": "手动填写任意实时语音服务地址",
         "default_transport": "auto",
         "transports": ["auto", "webrtc", "websocket", "http"],
         "host_label": "",
@@ -369,10 +414,11 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": ["gpt-realtime", "qwen3.8-omni-flash-realtime"],
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "",
-        "skydive_compat": "支持任意 https://、http://、wss://、ws:// 端点；如果填的是根域名，转发时会自动补 /realtime/sd。",
+        "skydive_compat": "支持任意 https://、http://、wss://、ws:// 语音服务地址。",
+        "tech_detail": "若填写根域名，转发时会自动补 /realtime/sd；已有完整路径与 ?model=... 参数会原样保留。",
         "steps": [
             "在下方「实时语音端点 URL」中粘贴完整的 https:// 或 wss:// 地址。",
-            "按需选填或选择语音模型 ID（不再禁用输入框）。",
+            "按需选择或手填语音模型 ID。",
             "选择复用主密钥或填入独立语音密钥，点击「测试语音连接」。",
         ],
     },
@@ -649,6 +695,15 @@ class SkydivingConfig:
             raise ConfigError(f"dual_model.{slot.role}.timeout_seconds must be >= 1")
         if slot.base_url_override and not _valid_http_url(slot.base_url_override):
             raise ConfigError(f"dual_model.{slot.role}.base_url_override is invalid: {slot.base_url_override}")
+        eff_url = slot_base_url(self, slot)
+        if is_placeholder_url(eff_url):
+            warnings.append(
+                f"dual_model.{slot.role} base_url '{eff_url}' is still a placeholder URL; configure a real provider or endpoint."
+            )
+        if is_placeholder_model(slot.model):
+            warnings.append(
+                f"dual_model.{slot.role}.model '{slot.model}' is still a placeholder value; select or enter a real model ID."
+            )
         key = slot.model.strip().lower()
         allowed = MODEL_THINKING_RULES.get(key)
         if slot.thinking_level is not None:

@@ -124,11 +124,14 @@ class TestWindowsPlatform(unittest.TestCase):
 
     def test_windows_doctor_and_install_hints(self) -> None:
         cfg = SkydivingConfig()
+        cfg.dual_model.primary.provider = "openai"
+        cfg.dual_model.primary.model = "gpt-5.4"
         env = {
             "SystemRoot": r"C:\Windows",
             "LOCALAPPDATA": r"C:\Users\Alice\AppData\Local",
             "APPDATA": r"C:\Users\Alice\AppData\Roaming",
             "ProgramFiles": r"C:\Program Files",
+            "OPENAI_API_KEY": "sk-real-windows-test-key-1234",
         }
         doc = run_doctor(cfg, platform_name="win32", env=env)
         self.assertEqual(doc["status"], "ok")

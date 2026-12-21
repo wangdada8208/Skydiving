@@ -94,6 +94,31 @@ class TestTraceServerDoctor(unittest.TestCase):
             self.assertNotIn("sk-test-secret-do-not-print", str(doc))
             self.assertTrue(doc["environment"]["loaded_env_files"])
 
+    def test_doctor_fails_on_placeholders_and_missing_credentials(self) -> None:
+        from skydiving.config import load_config
+
+        example = Path(__file__).resolve().parents[1] / "config" / "skydiving.example.toml"
+        cfg_example = load_config(example, env={})
+        doc_example = run_doctor(cfg_example, env={})
+        self.assertEqual(doc_example["status"], "fail")
+        joined = " ".join(doc_example["warnings"])
+        self.assertIn("api.example.com", joined)
+        self.assertIn("your-primary-model", joined)
+        self.assertIn("SKYDIVING_API_KEY", joined)
+
+        # Placeholder API key like sk-replace-me must also fail doctor
+        cfg_oai = SkydivingConfig()
+        cfg_oai.dual_model.primary.provider = "openai"
+        cfg_oai.dual_model.primary.model = "gpt-5.4"
+        doc_ph = run_doctor(cfg_oai, env={"OPENAI_API_KEY": "sk-replace-me"})
+        self.assertEqual(doc_ph["status"], "fail")
+        self.assertTrue(doc_ph["dual_model"]["primary"]["api_key_is_placeholder"])
+
+        # Real key passes doctor with status ok
+        doc_ok = run_doctor(cfg_oai, env={"OPENAI_API_KEY": "sk-real-key-9876543210"})
+        self.assertEqual(doc_ok["status"], "ok")
+        self.assertEqual(doc_ok["warnings"], [])
+
     def test_chat_completions_protocol_adapters_sse_fallbacks_and_secondary_routing(self) -> None:
         long_reply = "LINE_" + ("X" * 320) + "_TAIL_MARKER"
         recorded: list[dict[str, object]] = []

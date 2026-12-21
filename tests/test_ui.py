@@ -45,6 +45,31 @@ class TestControlPanelUI(unittest.TestCase):
                 self.assertNotIn("cdn.", html)
                 self.assertNotIn("gemini-4-neon", html)
                 self.assertNotIn("gemini-helium", html)
+                # Wave 1 usability structure checks
+                for marker in (
+                    'id="providerPresetGrid"',
+                    'id="primaryModelChips"',
+                    'id="toggleBaseUrlBtn"',
+                    'id="baseUrlWrap"',
+                    'id="apiKeyRow"',
+                    'id="voiceConfigFields"',
+                    'id="voiceOffSummary"',
+                    'id="voiceTechDetails"',
+                    "voicePresetDrafts",
+                    "providerModelDrafts",
+                    "prefers-reduced-motion",
+                ):
+                    self.assertIn(marker, html, f"missing UI marker: {marker}")
+
+                # Verify /skydiving/ui/api/state exposes default_model and recommended_models
+                conn.request("GET", "/skydiving/ui/api/state")
+                r_st = conn.getresponse()
+                st = json.loads(r_st.read().decode("utf-8"))
+                self.assertEqual(r_st.status, 200)
+                by_name = {p["name"]: p for p in st["providers"]}
+                for pname in ("openai", "anthropic", "gemini", "deepseek", "qwen", "kimi", "ollama"):
+                    self.assertTrue(by_name[pname].get("default_model"), f"{pname} missing default_model in UI state")
+                    self.assertTrue(by_name[pname].get("recommended_models"), f"{pname} missing recommended_models in UI state")
             finally:
                 conn.close()
                 srv.shutdown()

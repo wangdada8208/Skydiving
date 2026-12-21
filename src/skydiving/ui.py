@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from .config import (
     ALL_THINKING_LEVELS,
+    PROVIDER_MODEL_SUGGESTIONS,
     REALTIME_PRESET_SPECS,
     SkydivingConfig,
     build_realtime_url,
@@ -19,7 +20,9 @@ from .config import (
     clean_secret_input,
     clean_url_input,
     is_masked_secret,
+    is_placeholder_model,
     is_placeholder_secret,
+    is_placeholder_url,
     parse_realtime_url,
     read_env_file as _read_env_file,
     slot_api_key_env,
@@ -261,6 +264,8 @@ def build_ui_state(
             "api_key_set": pset,
             "api_key_hint": phint,
             "api_key_is_placeholder": pph,
+            "default_model": p.default_model,
+            "recommended_models": list(PROVIDER_MODEL_SUGGESTIONS.get(n, ())),
         })
 
     return {
@@ -1135,8 +1140,201 @@ UI_HTML = r"""<!doctype html>
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+  /* Provider Preset Grid (Tab 1) */
+  .provider-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .provider-tile {
+    text-align: left;
+    padding: 11px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    transition: border-color 180ms cubic-bezier(0.2, 0, 0, 1), background-color 180ms cubic-bezier(0.2, 0, 0, 1), box-shadow 180ms cubic-bezier(0.2, 0, 0, 1), transform 120ms ease;
+  }
+  .provider-tile:hover { border-color: var(--border-strong); background: var(--surface-hover); }
+  .provider-tile:active { transform: translateY(1px); }
+  .provider-tile:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .provider-tile[aria-pressed="true"] {
+    background: var(--primary-soft);
+    border-color: var(--active-border);
+    color: var(--primary);
+    box-shadow: 0 0 0 1px var(--active-border);
+  }
+  .tile-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 5px;
+    line-height: 1.2;
+    flex-shrink: 0;
+  }
+  .tile-badge.rec { background: color-mix(in srgb, var(--primary) 14%, transparent); color: var(--primary); }
+  .tile-badge.local { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-border); }
+
+  /* Compact Base URL Disclosure */
+  .url-disclosure-btn {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    transition: color 160ms ease;
+  }
+  .url-disclosure-btn:hover { color: var(--primary); }
+  .url-disclosure-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 4px; }
+  .url-disclosure-btn .chev {
+    display: inline-block;
+    font-size: 12px;
+    transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .url-disclosure-btn[aria-expanded="true"] .chev { transform: rotate(180deg); }
+
+  .collapsible-box {
+    display: grid;
+    gap: 6px;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    animation: panelReveal 180ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .collapsible-box[hidden] { display: none !important; }
+
+  /* Model Suggestion Chips */
+  .model-chips-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+  .model-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .model-chip {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease, transform 120ms ease;
+  }
+  .model-chip:hover { background: var(--surface-hover); border-color: var(--border-strong); color: var(--text); }
+  .model-chip:active { transform: translateY(1px); }
+  .model-chip:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .model-chip.active {
+    background: var(--primary-soft);
+    border-color: var(--active-border);
+    color: var(--primary);
+    font-weight: 600;
+  }
+  .fetch-hint {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  /* Voice Off Summary & Collapsible Container */
+  .voice-fields {
+    display: grid;
+    gap: 16px;
+    animation: panelReveal 200ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .voice-fields[hidden] { display: none !important; }
+  .voice-off-summary {
+    padding: 14px 16px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--info-border);
+    background: var(--info-bg);
+    display: grid;
+    gap: 4px;
+    animation: panelReveal 180ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .voice-off-summary[hidden] { display: none !important; }
+  .voice-off-summary b { font-size: 13.5px; color: var(--info); }
+  .voice-off-summary p { margin: 0; font-size: 12.5px; color: var(--text); line-height: 1.5; }
+
+  /* Technical Details Drawer */
+  .tech-drawer {
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    padding: 10px 12px;
+    font-size: 12px;
+  }
+  .tech-drawer summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--muted);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    transition: color 160ms ease;
+  }
+  .tech-drawer summary::-webkit-details-marker { display: none; }
+  .tech-drawer summary::after {
+    content: "⌄";
+    font-size: 12px;
+    transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
+  }
+  .tech-drawer[open] summary::after { transform: rotate(180deg); }
+  .tech-drawer summary:hover { color: var(--text); }
+  .tech-drawer-body {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border-strong);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    word-break: break-word;
+    animation: panelReveal 180ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  @keyframes panelReveal {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
   @media (max-width: 720px) {
     .grid-2, .choice-grid, .steps { grid-template-columns: 1fr; }
+    .provider-grid { grid-template-columns: 1fr 1fr; }
     .preset-grid { grid-template-columns: 1fr 1fr; }
     .stats-grid { grid-template-columns: 1fr 1fr; }
   }
@@ -1193,46 +1391,33 @@ UI_HTML = r"""<!doctype html>
         <span class="pill info" id="providerKindPill">OpenAI 兼容</span>
       </div>
 
-      <div class="grid-2">
-        <div class="field">
-          <label class="field-label" for="provider">服务商</label>
-          <select id="provider"></select>
-        </div>
-        <div class="field">
-          <label class="field-label" for="primaryThinking">
-            <span>思考档位</span>
-            <span class="field-sub">可选</span>
+      <div class="field">
+        <label class="field-label" for="provider">服务商</label>
+        <select id="provider" hidden></select>
+        <div class="provider-grid" id="providerPresetGrid" role="group" aria-label="选择服务商"></div>
+        <button class="url-disclosure-btn" id="toggleBaseUrlBtn" type="button" aria-expanded="false" aria-controls="baseUrlWrap">
+          <span id="baseUrlToggleLabel">自定义接口地址</span>
+          <span class="chev" aria-hidden="true">⌄</span>
+        </button>
+        <div class="collapsible-box" id="baseUrlWrap" hidden>
+          <label class="field-label" for="baseUrl">
+            <span>API Base URL</span>
+            <span class="field-sub">支持自动补全版本路径</span>
           </label>
-          <select id="primaryThinking">
-            <option value="">自动（不指定）</option>
-            <option value="none">关闭思考 (none)</option>
-            <option value="minimal">minimal</option>
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
-            <option value="xhigh">xhigh</option>
-          </select>
+          <input id="baseUrl" class="mono" type="url" placeholder="https://api.openai.com/v1">
+          <div class="hint-line">
+            <span id="baseUrlPreview">实际请求：-</span>
+          </div>
         </div>
       </div>
 
-      <div class="field">
-        <label class="field-label" for="baseUrl">
-          <span>API Base URL</span>
-          <span class="field-sub">支持自动补全版本路径</span>
-        </label>
-        <input id="baseUrl" class="mono" type="url" placeholder="https://api.example.com/v1">
-        <div class="hint-line">
-          <span id="baseUrlPreview">实际请求：-</span>
-        </div>
-      </div>
-
-      <div class="field">
+      <div class="field" id="apiKeyField">
         <label class="field-label" for="apiKey">
           <span>API Key</span>
           <span class="field-sub">仅写入本地 .env（0600），绝不回显明文</span>
         </label>
-        <div class="input-row">
-          <input id="apiKey" type="password" autocomplete="new-password" placeholder="留空保持当前密钥不变；粘贴新密钥可覆盖">
+        <div class="input-row" id="apiKeyRow">
+          <input id="apiKey" type="password" autocomplete="new-password" placeholder="粘贴 API Key 后即可拉取或保存">
           <button class="btn" id="toggleKeyBtn" type="button">显示</button>
           <button class="btn danger" id="clearKeyBtn" type="button">清除</button>
         </div>
@@ -1251,6 +1436,26 @@ UI_HTML = r"""<!doctype html>
           </div>
           <button class="btn" id="fetchPrimaryBtn" type="button">拉取模型</button>
         </div>
+        <div class="model-chips-bar">
+          <div class="model-chips" id="primaryModelChips" aria-label="推荐模型"></div>
+          <span class="fetch-hint" id="fetchPrimaryHint"></span>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="primaryThinking">
+          <span>思考档位</span>
+          <span class="field-sub">可选</span>
+        </label>
+        <select id="primaryThinking">
+          <option value="">自动（不指定）</option>
+          <option value="none">关闭思考 (none)</option>
+          <option value="minimal">minimal</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+        </select>
       </div>
 
       <label class="toggle-row" for="dualEnabled">
@@ -1300,7 +1505,7 @@ UI_HTML = r"""<!doctype html>
             <button class="btn" id="fetchSecondaryBtn" type="button">拉取副模型</button>
           </div>
         </div>
-        <div class="field">
+        <div class="field" id="secondaryApiKeyWrap">
           <label class="field-label" for="secondaryApiKey">
             <span>副服务商密钥（可选）</span>
             <span class="field-sub" id="secondaryKeyHint">同服务商会自动复用密钥</span>
@@ -1325,108 +1530,120 @@ UI_HTML = r"""<!doctype html>
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>实时语音模型（Realtime / WebRTC / Live）</h2>
-          <p>按以下 3 步完成配置，面板会自动拼好端点地址并提供一键语音连通测试。</p>
+          <h2>实时语音模型（可选）</h2>
+          <p>纯文本模式下无需配置语音服务；如需实时语音对话，再切换模式并选择语音服务。</p>
         </div>
-        <span class="pill" id="voiceProtoPill">未配置</span>
-      </div>
-
-      <div class="steps" aria-label="语音配置步骤">
-        <div class="step"><span class="step-num">1</span><div><b>选语音服务</b><span>官方、兼容中转或自定义</span></div></div>
-        <div class="step"><span class="step-num">2</span><div><b>选模型与密钥</b><span>可复用主密钥或独立填写</span></div></div>
-        <div class="step"><span class="step-num">3</span><div><b>测语音连接</b><span>精准区分鉴权与端点问题</span></div></div>
+        <span class="pill" id="voiceProtoPill">仅文本模式</span>
       </div>
 
       <div class="field">
         <span class="field-label">语音模式</span>
         <div class="seg" role="group" aria-label="语音模式">
-          <button type="button" data-voice-mode="auto" aria-pressed="true">自动 (auto)</button>
+          <button type="button" data-voice-mode="auto" aria-pressed="false">自动 (auto)</button>
           <button type="button" data-voice-mode="webrtc_upstream" aria-pressed="false">强制直连 (WebRTC)</button>
-          <button type="button" data-voice-mode="off" aria-pressed="false">关闭（仅文本）</button>
+          <button type="button" data-voice-mode="off" aria-pressed="true">关闭（仅文本）</button>
         </div>
       </div>
 
-      <div class="field">
-        <span class="field-label">选择语音服务预设</span>
-        <div class="preset-grid" id="voicePresetGrid"></div>
+      <div class="voice-off-summary" id="voiceOffSummary" hidden>
+        <b>当前为纯文本模式（推荐默认）</b>
+        <p>Skydiving 将直接使用你在「文本模型」页配置的主模型和屏幕画面完成任务，无需填写语音服务商、语音端点或独立语音密钥。点击下方「保存语音设置」即可生效。</p>
       </div>
 
-      <div class="callout" id="voiceGuideBox">
-        <b id="voiceGuideTitle">配置步骤</b>
-        <ol id="voiceGuideSteps"></ol>
-        <div id="voiceCompatNote" class="field-sub"></div>
-      </div>
+      <div class="voice-fields" id="voiceConfigFields">
+        <div class="steps" aria-label="语音配置步骤">
+          <div class="step"><span class="step-num">1</span><div><b>选语音服务</b><span>官方、兼容中转或自定义</span></div></div>
+          <div class="step"><span class="step-num">2</span><div><b>选模型与密钥</b><span>可复用主密钥或独立填写</span></div></div>
+          <div class="step"><span class="step-num">3</span><div><b>测语音连接</b><span>精准区分鉴权与端点问题</span></div></div>
+        </div>
 
-      <div class="grid-2" id="voiceHostRow">
         <div class="field">
-          <label class="field-label" for="voiceHost" id="voiceHostLabel">业务空间 / Host</label>
-          <input id="voiceHost" class="mono" type="text" placeholder="api.openai.com">
+          <span class="field-label">选择语音服务预设</span>
+          <div class="preset-grid" id="voicePresetGrid"></div>
         </div>
-        <div class="field" id="voiceTransportField">
-          <span class="field-label">传输协议</span>
-          <div class="seg" id="voiceTransportSeg" role="group" aria-label="语音传输协议"></div>
-        </div>
-      </div>
 
-      <div class="field">
-        <label class="field-label" for="voiceModel">
-          <span>具体语音模型</span>
-          <span class="field-sub" id="voiceModelsCount">可从预设/在线列表选择，或手填任意 ID</span>
-        </label>
-        <div class="input-row">
-          <div class="combo" id="voiceCombo">
-            <input id="voiceModel" class="mono" type="text" autocomplete="off" placeholder="选择或输入语音模型 ID" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="voiceModelList">
-            <div class="combo-list" id="voiceModelList" role="listbox"></div>
+        <div class="callout" id="voiceGuideBox">
+          <b id="voiceGuideTitle">配置步骤</b>
+          <ol id="voiceGuideSteps"></ol>
+          <div id="voiceCompatNote" class="field-sub"></div>
+        </div>
+
+        <div class="grid-2" id="voiceHostRow">
+          <div class="field">
+            <label class="field-label" for="voiceHost" id="voiceHostLabel">业务空间 / Host</label>
+            <input id="voiceHost" class="mono" type="text" placeholder="api.openai.com">
           </div>
-          <button class="btn" id="fetchVoiceBtn" type="button">拉取语音模型</button>
+          <div class="field" id="voiceTransportField">
+            <span class="field-label">传输协议</span>
+            <div class="seg" id="voiceTransportSeg" role="group" aria-label="语音传输协议"></div>
+          </div>
         </div>
-      </div>
 
-      <div class="field">
-        <label class="field-label" for="voiceUrl">
-          <span>实时语音端点 URL</span>
-          <span class="field-sub" id="voiceUrlModeHint">根据上方预设自动生成</span>
-        </label>
-        <div class="input-row">
-          <input id="voiceUrl" class="mono" type="text" placeholder="https://api.openai.com/v1/realtime?model=gpt-realtime">
-          <button class="btn" id="copyVoiceUrlBtn" type="button">复制地址</button>
+        <div class="field">
+          <label class="field-label" for="voiceModel">
+            <span>具体语音模型</span>
+            <span class="field-sub" id="voiceModelsCount">可从预设/在线列表选择，或手填任意 ID</span>
+          </label>
+          <div class="input-row">
+            <div class="combo" id="voiceCombo">
+              <input id="voiceModel" class="mono" type="text" autocomplete="off" placeholder="选择或输入语音模型 ID" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="voiceModelList">
+              <div class="combo-list" id="voiceModelList" role="listbox"></div>
+            </div>
+            <button class="btn" id="fetchVoiceBtn" type="button">拉取语音模型</button>
+          </div>
         </div>
-        <div class="hint-line" id="voiceUrlNote"></div>
-      </div>
 
-      <div class="field">
-        <span class="field-label">语音密钥来源</span>
-        <div class="choice-grid">
-          <button class="choice-card" type="button" data-key-source="primary" aria-pressed="true">
-            <b>复用主服务商密钥</b>
-            <span id="reuseKeyDesc">与「文本模型」共用同一个 API Key</span>
-          </button>
-          <button class="choice-card" type="button" data-key-source="custom" aria-pressed="false">
-            <b>独立配置语音密钥</b>
-            <span id="customKeyDesc">单独填语音服务商 Key（不影响主模型）</span>
-          </button>
+        <div class="field">
+          <label class="field-label" for="voiceUrl">
+            <span>实时语音端点 URL</span>
+            <span class="field-sub" id="voiceUrlModeHint">根据上方预设自动生成</span>
+          </label>
+          <div class="input-row">
+            <input id="voiceUrl" class="mono" type="text" placeholder="https://api.openai.com/v1/realtime?model=gpt-realtime">
+            <button class="btn" id="copyVoiceUrlBtn" type="button">复制地址</button>
+          </div>
+          <div class="hint-line" id="voiceUrlNote"></div>
         </div>
-      </div>
 
-      <div class="field" id="voiceCustomKeyWrap" hidden>
-        <label class="field-label" for="voiceApiKey">
-          <span>独立语音 API Key</span>
-          <span class="field-sub" id="voiceKeyEnvLabel">SKYDIVING_REALTIME_API_KEY</span>
-        </label>
-        <div class="input-row">
-          <input id="voiceApiKey" type="password" autocomplete="new-password" placeholder="留空保持当前独立密钥不变">
-          <button class="btn" id="toggleVoiceKeyBtn" type="button">显示</button>
-          <button class="btn danger" id="clearVoiceKeyBtn" type="button">清除</button>
+        <div class="field">
+          <span class="field-label">语音密钥来源</span>
+          <div class="choice-grid">
+            <button class="choice-card" type="button" data-key-source="primary" aria-pressed="true">
+              <b>复用主服务商密钥</b>
+              <span id="reuseKeyDesc">与「文本模型」共用同一个 API Key</span>
+            </button>
+            <button class="choice-card" type="button" data-key-source="custom" aria-pressed="false">
+              <b>独立配置语音密钥</b>
+              <span id="customKeyDesc">单独填语音服务商 Key（不影响主模型）</span>
+            </button>
+          </div>
         </div>
-        <div class="hint-line" id="voiceKeyHint">未配置独立语音密钥</div>
+
+        <div class="field" id="voiceCustomKeyWrap" hidden>
+          <label class="field-label" for="voiceApiKey">
+            <span>独立语音 API Key</span>
+            <span class="field-sub" id="voiceKeyEnvLabel">SKYDIVING_REALTIME_API_KEY</span>
+          </label>
+          <div class="input-row">
+            <input id="voiceApiKey" type="password" autocomplete="new-password" placeholder="留空保持当前独立密钥不变">
+            <button class="btn" id="toggleVoiceKeyBtn" type="button">显示</button>
+            <button class="btn danger" id="clearVoiceKeyBtn" type="button">清除</button>
+          </div>
+          <div class="hint-line" id="voiceKeyHint">未配置独立语音密钥</div>
+        </div>
+
+        <details class="tech-drawer" id="voiceTechDetails">
+          <summary>高级诊断与协议详情</summary>
+          <div class="tech-drawer-body" id="voiceTechBody"></div>
+        </details>
       </div>
 
       <div class="actions">
         <button class="btn primary" id="saveVoiceBtn" type="button">保存语音设置</button>
         <button class="btn" id="testVoiceBtn" type="button">测试语音连接</button>
-        <button class="btn" id="setupBridgeBtn" type="button" hidden>启用内置语音桥接 (aiortc)</button>
+        <button class="btn" id="setupBridgeBtn" type="button" hidden>启用内置语音桥接</button>
         <span class="spacer"></span>
-        <span class="field-sub">保存后 Split-TLS 代理自动热重载</span>
+        <span class="field-sub" id="voiceSaveHint">保存后自动热生效</span>
       </div>
 
       <div class="result-box" id="voiceResult" hidden></div>
@@ -1501,16 +1718,50 @@ const TRANSPORT_LABELS = {
   http: "HTTP",
 };
 
+const PROVIDER_DISPLAY = {
+  openai: { label: "OpenAI", badge: "默认推荐", badgeClass: "rec" },
+  anthropic: { label: "Anthropic" },
+  gemini: { label: "Gemini" },
+  deepseek: { label: "DeepSeek" },
+  qwen: { label: "Qwen" },
+  kimi: { label: "Kimi" },
+  ollama: { label: "Ollama", badge: "本地免密钥", badgeClass: "local" },
+  custom: { label: "自定义" },
+};
+const PROVIDER_ORDER = ["openai", "anthropic", "gemini", "deepseek", "qwen", "kimi", "ollama", "custom"];
+
 let appState = null;
 let providers = [];
 let providerBaseDrafts = {};
+let providerModelDrafts = {};
+let secondaryModelDrafts = {};
+let voicePresetDrafts = {};
 let voicePresets = [];
-let activeVoiceMode = "auto";
+let activeTextProvider = "";
+let activeSecondaryProvider = "";
+let baseUrlExpanded = false;
+let activeVoiceMode = "off";
 let activeVoicePreset = "custom";
 let activeVoiceTransport = "auto";
 let activeKeySource = "primary";
 let lastFetchedModels = { primary: [], secondary: [], voice: [] };
 let toastTimer = null;
+
+function isPlaceholderModelVal(val) {
+  const s = (val || "").trim().toLowerCase();
+  return !s || /^(?:your[-_](?:primary|secondary)?[-_]?model(?:[-_]id)?|<[^>]+>|replace[-_]?me|placeholder|changeme)$/.test(s);
+}
+
+function isPlaceholderUrlVal(val) {
+  const s = (val || "").trim();
+  if (!s) return true;
+  try {
+    const h = (new URL(s).hostname || "").toLowerCase();
+    return h === "api.example.com" || h === "example.com" || h === "example.org" || h === "example.net" || h.includes("replace-me") || h.startsWith("your-");
+  } catch {
+    return true;
+  }
+}
 
 function showToast(msg) {
   const el = $("toast");
@@ -1673,22 +1924,162 @@ function setPill(el, cls, text) {
   span.textContent = text;
 }
 
+function setBaseUrlExpanded(expanded) {
+  baseUrlExpanded = !!expanded;
+  $("baseUrlWrap").hidden = !baseUrlExpanded;
+  $("toggleBaseUrlBtn").setAttribute("aria-expanded", baseUrlExpanded ? "true" : "false");
+}
+
+function updateBaseUrlToggleLabel() {
+  const cur = ($("baseUrl").value || "").trim();
+  const p = getProviderMeta($("provider").value);
+  const shown = cur || (p ? p.base_url : "");
+  $("baseUrlToggleLabel").textContent = shown ? `自定义接口地址 (${shown})` : "自定义接口地址";
+}
+
+function renderProviderPresets() {
+  const grid = $("providerPresetGrid");
+  grid.textContent = "";
+  const ordered = [
+    ...PROVIDER_ORDER.map(n => providers.find(p => p.name === n)).filter(Boolean),
+    ...providers.filter(p => !PROVIDER_ORDER.includes(p.name)),
+  ];
+  ordered.forEach(p => {
+    const meta = PROVIDER_DISPLAY[p.name] || { label: p.name };
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "provider-tile";
+    btn.dataset.provider = p.name;
+    btn.setAttribute("aria-pressed", p.name === activeTextProvider ? "true" : "false");
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = meta.label;
+    btn.appendChild(nameSpan);
+    if (meta.badge) {
+      const badge = document.createElement("span");
+      badge.className = "tile-badge " + (meta.badgeClass || "");
+      badge.textContent = meta.badge;
+      btn.appendChild(badge);
+    }
+    btn.addEventListener("click", () => selectTextProvider(p.name, true));
+    grid.appendChild(btn);
+  });
+}
+
+function renderModelChips(name) {
+  const wrap = $("primaryModelChips");
+  wrap.textContent = "";
+  const p = getProviderMeta(name);
+  const models = (p && p.recommended_models) ? p.recommended_models : [];
+  const curModel = ($("primaryModel").value || "").trim();
+  models.forEach(mid => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "model-chip" + (mid === curModel ? " active" : "");
+    chip.dataset.model = mid;
+    chip.textContent = mid;
+    chip.addEventListener("click", () => {
+      $("primaryModel").value = mid;
+      if (!isPlaceholderModelVal(mid) || $("provider").value === "custom") {
+        providerModelDrafts[$("provider").value] = mid;
+      }
+      renderModelChips($("provider").value);
+    });
+    wrap.appendChild(chip);
+  });
+}
+
+function updateFetchPrimaryButtonState() {
+  const p = getProviderMeta($("provider").value);
+  const btn = $("fetchPrimaryBtn");
+  const hint = $("fetchPrimaryHint");
+  if (!p) return;
+  const typed = ($("apiKey").value || "").trim();
+  const hasTypedKey = !!typed && !isMaskedValue(typed);
+  const needsKey = !!p.api_key_env && p.kind !== "ollama";
+  const canFetch = !needsKey || !!p.api_key_set || hasTypedKey;
+  btn.disabled = !canFetch;
+  if (!canFetch) {
+    btn.title = "填入密钥后可用";
+    hint.textContent = "填入密钥后可用";
+  } else {
+    btn.title = "";
+    hint.textContent = "";
+  }
+}
+
+function selectTextProvider(name, userTriggered) {
+  const prev = activeTextProvider;
+  if (userTriggered && prev && prev !== name) {
+    const prevModel = ($("primaryModel").value || "").trim();
+    if (prevModel && (!isPlaceholderModelVal(prevModel) || prev === "custom")) {
+      providerModelDrafts[prev] = prevModel;
+    }
+    const prevBase = ($("baseUrl").value || "").trim();
+    if (prevBase && (!isPlaceholderUrlVal(prevBase) || prev === "custom")) {
+      providerBaseDrafts[prev] = prevBase;
+    }
+  }
+  activeTextProvider = name;
+  $("provider").value = name;
+  document.querySelectorAll("#providerPresetGrid .provider-tile").forEach(el => {
+    el.setAttribute("aria-pressed", el.dataset.provider === name ? "true" : "false");
+  });
+  const p = getProviderMeta(name);
+  if (p) {
+    if (userTriggered) {
+      $("baseUrl").value = providerBaseDrafts[name] || p.base_url || "";
+      const draftModel = providerModelDrafts[name];
+      if (draftModel && (!isPlaceholderModelVal(draftModel) || name === "custom")) {
+        $("primaryModel").value = draftModel;
+      } else {
+        $("primaryModel").value = name === "custom" ? "" : (p.default_model || "");
+      }
+      lastFetchedModels.primary = [];
+      $("primaryModelsCount").textContent = "可搜索拉取结果，或手填任意模型 ID";
+    }
+    const isCustom = name === "custom";
+    const curUrl = ($("baseUrl").value || "").trim();
+    const hasCustomOverride = !isCustom && curUrl && curUrl !== (p.base_url || "");
+    setBaseUrlExpanded(isCustom || hasCustomOverride);
+    $("toggleBaseUrlBtn").hidden = isCustom;
+  }
+  updateBaseUrlToggleLabel();
+  updateBaseUrlPreview();
+  updateKeyHintForProvider(name);
+  renderModelChips(name);
+  updateFetchPrimaryButtonState();
+  updateVoiceKeySourceUI();
+}
+
 function updateKeyHintForProvider(name) {
   const p = getProviderMeta(name);
   const el = $("keyHint");
+  const row = $("apiKeyRow");
+  const keyInp = $("apiKey");
+  const toggleBtn = $("toggleKeyBtn");
+  const clearBtn = $("clearKeyBtn");
   el.className = "hint-line";
   if (!p) { el.textContent = "未检测到密钥"; return; }
-  if (!p.api_key_env) {
+  const isLocalNoKey = !p.api_key_env;
+  row.hidden = isLocalNoKey;
+  keyInp.disabled = isLocalNoKey;
+  toggleBtn.disabled = isLocalNoKey;
+  clearBtn.disabled = isLocalNoKey;
+  if (isLocalNoKey) {
+    keyInp.value = "";
     el.textContent = "当前服务商为本地模式，无需 API Key";
     el.classList.add("ok");
   } else if (p.api_key_is_placeholder) {
+    keyInp.placeholder = `粘贴 ${p.api_key_env} 后即可拉取或保存`;
     el.textContent = `检测到示例占位符 (${p.api_key_env})，请粘贴真实密钥`;
     el.classList.add("warn");
   } else if (p.api_key_set) {
+    keyInp.placeholder = `留空保持当前 ${p.api_key_env} 不变；粘贴新密钥可覆盖`;
     el.textContent = `已配置 (${p.api_key_env}: ${p.api_key_hint || "****"}) · 留空保存不会覆盖`;
     el.classList.add("ok");
   } else {
-    el.textContent = `未配置 (${p.api_key_env}) · 请粘贴真实密钥`;
+    keyInp.placeholder = `粘贴 ${p.api_key_env} 后即可拉取或保存`;
+    el.textContent = `未检测到 ${p.api_key_env}，填入密钥后自动解锁在线拉取模型`;
     el.classList.add("warn");
   }
 }
@@ -1696,8 +2087,16 @@ function updateKeyHintForProvider(name) {
 function updateSecondaryKeyHint() {
   const p = getProviderMeta($("secondaryProvider").value);
   const el = $("secondaryKeyHint");
+  const wrap = $("secondaryApiKeyWrap");
+  const inp = $("secondaryApiKey");
   if (!p) return;
-  if (!p.api_key_env) el.textContent = "无需密钥";
+  const isLocalNoKey = !p.api_key_env;
+  if (wrap) wrap.hidden = isLocalNoKey;
+  if (inp) {
+    inp.disabled = isLocalNoKey;
+    if (isLocalNoKey) inp.value = "";
+  }
+  if (isLocalNoKey) el.textContent = "无需密钥";
   else if (p.api_key_set) el.textContent = `已配置 ${p.api_key_env} (${p.api_key_hint || "****"})`;
   else el.textContent = `未配置 ${p.api_key_env}`;
 }
@@ -1706,6 +2105,7 @@ function updateBaseUrlPreview() {
   const p = getProviderMeta($("provider").value);
   const kind = p ? p.kind : "openai_compatible";
   $("providerKindPill").textContent = KIND_LABELS[kind] || kind;
+  updateBaseUrlToggleLabel();
   const full = normalizePreviewUrl($("baseUrl").value, kind);
   const el = $("baseUrlPreview");
   el.textContent = "";
@@ -1751,6 +2151,7 @@ function updateVoiceKeySourceUI() {
 }
 
 function updateVoiceUrlDisplay() {
+  const isOff = activeVoiceMode === "off";
   const isCustom = activeVoicePreset === "custom";
   $("voiceUrl").readOnly = !isCustom;
   if (!isCustom) {
@@ -1772,51 +2173,70 @@ function updateVoiceUrlDisplay() {
   const br = (appState && appState.bridge_status) ? appState.bridge_status : {};
   const brReady = !!br.available;
   const setupBtn = $("setupBridgeBtn");
-  if (setupBtn) setupBtn.hidden = brReady;
+  const meta = getPresetMeta(activeVoicePreset);
+  const techEl = $("voiceTechBody");
+  if (setupBtn) setupBtn.hidden = isOff || brReady;
+
+  if (isOff) {
+    protoPill.className = "pill";
+    protoPill.textContent = "仅文本模式";
+    note.textContent = "当前语音模式已关闭（仅使用文本模型）。";
+    if (techEl) {
+      techEl.textContent = "当前 voice_mode=off：仅使用文本模型与画面上下文，不发起实时语音信令连接。";
+    }
+    return;
+  }
+
+  const techParts = [];
+  if (meta && meta.tech_detail) techParts.push(meta.tech_detail);
+  techParts.push(`桥接状态：${brReady ? `已就绪 (${br.mode || "aiortc"} ${br.aiortc_version || ""})` : "未安装（可点击「启用内置语音桥接」或在终端运行 skydiving bridge-setup）"}`);
+  if (u) techParts.push(`当前端点：${u}`);
+  if (techEl) techEl.textContent = techParts.join("\n");
+
   if (!u) {
     protoPill.className = "pill warn";
     protoPill.textContent = "未填写端点";
-    note.textContent = activeVoiceMode === "off" ? "当前语音模式已关闭（仅使用文本模型）。" : "请填写业务空间/Host 或自定义语音端点 URL。";
+    note.textContent = "请填写上方服务地址或选择预设，面板会自动生成语音端点。";
     return;
   }
   if (/^wss?:\/\//i.test(u)) {
     if (brReady && br.websockets_available) {
       protoPill.className = "pill ok";
-      protoPill.textContent = "内置桥接就绪 (WS→WebRTC)";
-      note.textContent = "内置 Skydive WebRTC 桥接已就绪，可将 skydive-events 自动桥接到该 WebSocket 实时语音端点。";
+      protoPill.textContent = "语音桥接已就绪";
+      note.textContent = "内置语音桥接已就绪，保存后即可在 Skydive 中使用该实时语音服务。";
       note.classList.add("ok");
     } else {
       protoPill.className = "pill info";
-      protoPill.textContent = "WebSocket（待启用桥接）";
-      note.textContent = "点击下方「启用内置语音桥接 (aiortc)」或运行 skydiving bridge-setup 即可将 WebSocket 端点直接接入 Skydive。";
+      protoPill.textContent = "待启用内置语音桥接";
+      note.textContent = "点击下方「启用内置语音桥接」后，即可将该语音服务接入 Skydive 桌面端。";
       note.classList.add("warn");
     }
   } else if (/^https?:\/\//i.test(u)) {
-    const isOaiEvents = (
+    const isNeedsBridge = (
       activeVoicePreset === "openai_realtime"
       || activeVoicePreset === "openai_compat"
       || activeVoicePreset === "bailian_cn"
       || activeVoicePreset === "bailian_intl"
       || /\/(v1\/realtime|webrtc\/realtime)(\/calls)?(\?|$)/i.test(u)
     );
-    if (isOaiEvents && activeVoicePreset !== "skybridge_agent") {
+    if (isNeedsBridge && activeVoicePreset !== "skybridge_agent") {
       if (brReady) {
         protoPill.className = "pill ok";
-        protoPill.textContent = "内置桥接就绪 (skydive-events)";
-        note.textContent = `内置 Skydive WebRTC 桥接已就绪（${br.mode || "aiortc"} ${br.aiortc_version || ""}）：会自动将 Skydive 的 skydive-events 与百炼/OpenAI 实时语音双向转换，无需外部 SkyBridge。`;
+        protoPill.textContent = "语音桥接已就绪";
+        note.textContent = "内置语音桥接已就绪，保存后即可直接连接 Skydive 桌面端。";
         note.classList.add("ok");
       } else {
         protoPill.className = "pill warn";
         protoPill.textContent = "待启用内置语音桥接";
-        note.textContent = "此端点使用 oai-events，而非 Skydive 的 skydive-events。点击下方「启用内置语音桥接 (aiortc)」或运行 skydiving bridge-setup 即可开箱即用，无需外部 SkyBridge。";
+        note.textContent = "请点击下方「启用内置语音桥接」，完成准备后即可直接连接 Skydive 桌面端。";
         note.classList.add("warn");
       }
     } else {
       protoPill.className = "pill ok";
-      protoPill.textContent = activeVoicePreset === "skybridge_agent" ? "Skydive Passthrough" : "WebRTC HTTPS";
+      protoPill.textContent = activeVoicePreset === "skybridge_agent" ? "语音代理就绪" : "实时语音就绪";
       note.textContent = activeVoicePreset === "skybridge_agent"
-        ? "采用 passthrough 方言完整透传 Skydive BootstrapOfferEnvelope JSON，原生兼容 skydive-events Agent Server。"
-        : "可直接承接 Skydive /realtime/sd 与 /v1/connect 信令（已有 path 与 ?model=... 会完整保留）。";
+        ? "将直接连接该语音代理服务，保存并测试通过后即可使用。"
+        : "实时语音端点格式有效，保存并测试通过后即可使用。";
       note.classList.add("ok");
     }
   } else {
@@ -1874,6 +2294,15 @@ function renderVoiceTransports(meta) {
 }
 
 function selectVoicePreset(presetId, userTriggered) {
+  const prevPreset = activeVoicePreset;
+  if (userTriggered && prevPreset && prevPreset !== presetId) {
+    voicePresetDrafts[prevPreset] = {
+      host: ($("voiceHost").value || "").trim(),
+      model: ($("voiceModel").value || "").trim(),
+      url: ($("voiceUrl").value || "").trim(),
+      transport: activeVoiceTransport,
+    };
+  }
   activeVoicePreset = presetId;
   const meta = getPresetMeta(presetId);
   document.querySelectorAll(".preset-card").forEach(el => {
@@ -1886,29 +2315,22 @@ function selectVoicePreset(presetId, userTriggered) {
   if (!isCustom) {
     $("voiceHostLabel").textContent = meta.host_label || "Host / Base URL";
     $("voiceHost").placeholder = meta.host_placeholder || "";
-    if (userTriggered && !($("voiceHost").value || "").trim() && meta.default_host) {
-      $("voiceHost").value = meta.default_host;
-    }
-    if (userTriggered && meta.default_host && (presetId === "skybridge_agent" || presetId === "openai_realtime" || presetId === "gemini_live")) {
-      const curHost = ($("voiceHost").value || "").trim();
-      if (!curHost || presetId === "skybridge_agent" || curHost.includes("maas.aliyuncs.com") || curHost.includes("127.0.0.1:8765")) {
-        $("voiceHost").value = meta.default_host;
-      }
-    }
   }
-  renderVoiceTransports(meta);
   if (userTriggered) {
-    activeVoiceTransport = meta.default_transport || activeVoiceTransport;
-    renderVoiceTransports(meta);
+    const draft = voicePresetDrafts[presetId];
+    activeVoiceTransport = (draft && draft.transport) || meta.default_transport || (meta.transports && meta.transports[0]) || "auto";
+    if (!isCustom) {
+      $("voiceHost").value = (draft && draft.host !== undefined) ? draft.host : (meta.default_host || "");
+    } else {
+      $("voiceHost").value = "";
+      $("voiceUrl").value = (draft && draft.url !== undefined) ? draft.url : "";
+    }
     const presetModels = (meta.models || []).map(id => ({ id, label: id, category: "voice", owned_by: "preset" }));
-    if (!lastFetchedModels.voice.length || presetModels.length) {
-      lastFetchedModels.voice = presetModels;
-    }
-    if (!($("voiceModel").value || "").trim() && meta.models && meta.models.length) {
-      $("voiceModel").value = meta.models[0];
-    }
+    lastFetchedModels.voice = presetModels;
+    $("voiceModel").value = (draft && draft.model !== undefined) ? draft.model : ((meta.models && meta.models[0]) || "");
     $("voiceModelsCount").textContent = `已载入 ${presetModels.length} 个常用模型，可点击「拉取语音模型」或手填`;
   }
+  renderVoiceTransports(meta);
   // Guide box
   $("voiceGuideTitle").textContent = `${meta.label} 配置步骤`;
   const ol = $("voiceGuideSteps");
@@ -1929,9 +2351,13 @@ function selectVoicePreset(presetId, userTriggered) {
 }
 
 function updateVoiceModeUI() {
+  const isOff = activeVoiceMode === "off";
   document.querySelectorAll("[data-voice-mode]").forEach(b => {
     b.setAttribute("aria-pressed", b.dataset.voiceMode === activeVoiceMode ? "true" : "false");
   });
+  $("voiceConfigFields").hidden = isOff;
+  $("voiceOffSummary").hidden = !isOff;
+  $("testVoiceBtn").hidden = isOff;
   updateVoiceUrlDisplay();
 }
 
@@ -1963,19 +2389,41 @@ function renderState(s) {
     }
   });
 
-  $("provider").value = s.provider;
-  $("baseUrl").value = s.base_url || "";
-  providerBaseDrafts[s.provider] = s.base_url || "";
-  $("primaryModel").value = s.primary_model || "";
+  const isFreshPlaceholder = (
+    s.provider === "custom"
+    && isPlaceholderUrlVal(s.base_url)
+    && isPlaceholderModelVal(s.primary_model)
+    && !s.api_key_set
+    && !!getProviderMeta("openai")
+  );
+  const initialProvider = isFreshPlaceholder ? "openai" : s.provider;
+  const initialMeta = getProviderMeta(initialProvider);
+  activeTextProvider = initialProvider;
+  renderProviderPresets();
+  $("provider").value = initialProvider;
+  if (isFreshPlaceholder && initialMeta) {
+    $("baseUrl").value = initialMeta.base_url || "";
+    $("primaryModel").value = initialMeta.default_model || "";
+  } else {
+    $("baseUrl").value = s.base_url || "";
+    providerBaseDrafts[s.provider] = s.base_url || "";
+    $("primaryModel").value = s.primary_model || "";
+    if (!isPlaceholderModelVal(s.primary_model) || s.provider === "custom") {
+      providerModelDrafts[s.provider] = s.primary_model || "";
+    }
+  }
   $("primaryThinking").value = s.primary_thinking_level || "";
   $("dualEnabled").checked = !!s.dual_model_enabled;
   $("secondaryWrap").hidden = !s.dual_model_enabled;
-  $("secondaryProvider").value = s.secondary_provider || s.provider;
+  activeSecondaryProvider = s.secondary_provider || initialProvider;
+  $("secondaryProvider").value = activeSecondaryProvider;
   $("secondaryBaseUrl").value = s.secondary_base_url || "";
   $("secondaryModel").value = s.secondary_model || "";
+  if (!isPlaceholderModelVal(s.secondary_model) || activeSecondaryProvider === "custom") {
+    secondaryModelDrafts[activeSecondaryProvider] = s.secondary_model || "";
+  }
   $("secondaryThinking").value = s.secondary_thinking_level || "";
-  updateBaseUrlPreview();
-  updateKeyHintForProvider(s.provider);
+  selectTextProvider(initialProvider, false);
   updateSecondaryKeyHint();
 
   // Voice
@@ -2195,18 +2643,52 @@ const voiceCombo = setupCombobox("voiceModel", "voiceModelList", () => lastFetch
 
 /* Text model events */
 $("provider").addEventListener("change", () => {
-  const name = $("provider").value;
-  const p = getProviderMeta(name);
-  if (p) $("baseUrl").value = providerBaseDrafts[name] || p.base_url;
-  updateBaseUrlPreview();
-  updateKeyHintForProvider(name);
-  updateVoiceKeySourceUI();
+  selectTextProvider($("provider").value, true);
+});
+$("toggleBaseUrlBtn").addEventListener("click", () => {
+  setBaseUrlExpanded(!baseUrlExpanded);
 });
 $("baseUrl").addEventListener("input", () => {
   providerBaseDrafts[$("provider").value] = $("baseUrl").value;
   updateBaseUrlPreview();
 });
-$("secondaryProvider").addEventListener("change", updateSecondaryKeyHint);
+$("primaryModel").addEventListener("input", () => {
+  const cur = $("primaryModel").value.trim();
+  if (!isPlaceholderModelVal(cur) || $("provider").value === "custom") {
+    providerModelDrafts[$("provider").value] = cur;
+  }
+  renderModelChips($("provider").value);
+});
+$("apiKey").addEventListener("input", () => {
+  updateFetchPrimaryButtonState();
+});
+$("secondaryProvider").addEventListener("change", () => {
+  const prevSec = activeSecondaryProvider;
+  const nextSec = $("secondaryProvider").value;
+  if (prevSec && prevSec !== nextSec) {
+    const prevM = ($("secondaryModel").value || "").trim();
+    if (prevM && (!isPlaceholderModelVal(prevM) || prevSec === "custom")) {
+      secondaryModelDrafts[prevSec] = prevM;
+    }
+  }
+  activeSecondaryProvider = nextSec;
+  const p = getProviderMeta(nextSec);
+  lastFetchedModels.secondary = [];
+  $("secondaryModelsCount").textContent = "支持在线拉取或手填";
+  const draftM = secondaryModelDrafts[nextSec];
+  if (draftM && (!isPlaceholderModelVal(draftM) || nextSec === "custom")) {
+    $("secondaryModel").value = draftM;
+  } else {
+    $("secondaryModel").value = (p && nextSec !== "custom") ? (p.default_model || "") : "";
+  }
+  updateSecondaryKeyHint();
+});
+$("secondaryModel").addEventListener("input", () => {
+  const cur = $("secondaryModel").value.trim();
+  if (!isPlaceholderModelVal(cur) || $("secondaryProvider").value === "custom") {
+    secondaryModelDrafts[$("secondaryProvider").value] = cur;
+  }
+});
 $("dualEnabled").addEventListener("change", () => {
   $("secondaryWrap").hidden = !$("dualEnabled").checked;
 });
@@ -2265,8 +2747,9 @@ async function fetchModelsFor(role) {
     if (!isSec) renderResultCard("textResult", { ok: false, status_code: p.status_code, endpoint: p.source_url, message: p.error || e.message, hint: p.hint, raw_detail: p.raw_detail }, "模型列表拉取失败");
     showToast("拉取模型失败");
   } finally {
-    btn.disabled = false;
     btn.textContent = orig;
+    if (isSec) btn.disabled = false;
+    else updateFetchPrimaryButtonState();
   }
 }
 $("fetchPrimaryBtn").addEventListener("click", () => fetchModelsFor("primary"));
@@ -2352,10 +2835,28 @@ document.querySelectorAll("[data-key-source]").forEach(btn => {
     updateVoiceKeySourceUI();
   });
 });
-$("voiceHost").addEventListener("input", updateVoiceUrlDisplay);
-$("voiceModel").addEventListener("input", updateVoiceUrlDisplay);
+$("voiceHost").addEventListener("input", () => {
+  voicePresetDrafts[activeVoicePreset] = {
+    ...(voicePresetDrafts[activeVoicePreset] || {}),
+    host: $("voiceHost").value.trim(),
+  };
+  updateVoiceUrlDisplay();
+});
+$("voiceModel").addEventListener("input", () => {
+  voicePresetDrafts[activeVoicePreset] = {
+    ...(voicePresetDrafts[activeVoicePreset] || {}),
+    model: $("voiceModel").value.trim(),
+  };
+  updateVoiceUrlDisplay();
+});
 $("voiceUrl").addEventListener("input", () => {
-  if (activeVoicePreset === "custom") updateVoiceUrlDisplay();
+  if (activeVoicePreset === "custom") {
+    voicePresetDrafts[activeVoicePreset] = {
+      ...(voicePresetDrafts[activeVoicePreset] || {}),
+      url: $("voiceUrl").value.trim(),
+    };
+    updateVoiceUrlDisplay();
+  }
 });
 $("toggleVoiceKeyBtn").addEventListener("click", () => {
   const inp = $("voiceApiKey");

@@ -159,6 +159,45 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.session._emit_task_finish_if_known.assert_not_called()
         self.assertEqual(self.session._finish_store_task.call_args.kwargs["reason"], "partial")
 
+    async def test_step1_settles_past_trailing_ambient_nack_after_submit(self):
+        s = self.session
+        s._step_refresh_delay_s = 0.2
+        s._sei_packets = 1
+        s._latest_sei_capture_ntp_ms = 4_000_000_010_000
+        s._mark_post_accept_fence()
+        s._input_revision += 1
+
+        async def trailing_submit_release():
+            await asyncio.sleep(0.01)
+            # Simulate Enter keyUp / Send mouseUp ambient nack right after input.text.append
+            s.mark_nack_fence(reason="computer.input.nack")
+            await asyncio.sleep(0.01)
+            # Frame before +51ms freshness fence should not yet unblock planning
+            s._latest_sei_capture_ntp_ms = 4_000_000_010_020
+            await self.push(52)
+            await asyncio.sleep(0.01)
+            # Frame past +51ms freshness fence unblocks planning cleanly
+            s._latest_sei_capture_ntp_ms = 4_000_000_010_060
+            await self.push(56)
+
+        feeder = asyncio.create_task(trailing_submit_release())
+        planner = await self.run_task([DONE])
+        await feeder
+        self.assertEqual(planner.call_count, 1)
+        s._emit_task_finish_if_known.assert_called_once()
+        self.assertEqual(s._finish_store_task.call_args.kwargs["reason"], "completed")
+
+    async def test_static_screen_during_slow_planner_stays_current(self):
+        s = self.session
+        obs = s._observation
+        s._observation = bridge.Observation(
+            obs.frame, obs.seq, obs.captured_ms, obs.input_revision, obs.received_at - 3.5,
+        )
+        self.assertEqual(await s._check_scene(s._observation), "current")
+        planner = await self.run_task([DONE])
+        self.assertEqual(planner.call_count, 1)
+        s._emit_task_finish_if_known.assert_called_once()
+
 
 
 

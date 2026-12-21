@@ -1121,7 +1121,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    private func openControlPanel(tab: String?) {
+    private func openControlPanelWithTab(_ tab: String?) {
         let port = snapshot.httpPort
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -1139,7 +1139,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func openControlPanel() {
-        openControlPanel(tab: nil)
+        openControlPanelWithTab(nil)
     }
 
     @objc private func generateAndTrustCA() {
@@ -1645,7 +1645,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func runDoctor() {
-        openControlPanel(tab: "ops")
+        openControlPanelWithTab("ops")
     }
 
     private func currentVersion() -> String {

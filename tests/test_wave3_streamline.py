@@ -233,6 +233,28 @@ class TestWave3Streamline(unittest.TestCase):
         for retired in ("SettingsWindowController", "kVoicePresetKeys", "buildPresetURL", "kProviders"):
             self.assertNotIn(retired, swift)
 
+        # Every local #selector(foo) must resolve unambiguously to a single @objc func foo(
+        for sel in sorted(set(re.findall(r"#selector\(([^)]+)\)", swift))):
+            if "." in sel:
+                continue
+            name = sel.split("(")[0].strip()
+            all_decls = re.findall(
+                rf"^\s*(?:@objc\s+)?(?:private\s+|fileprivate\s+|internal\s+|public\s+)?func\s+{re.escape(name)}\s*\(",
+                swift,
+                re.M,
+            )
+            objc_decls = re.findall(
+                rf"^\s*@objc\s+(?:private\s+|fileprivate\s+|internal\s+|public\s+)?func\s+{re.escape(name)}\s*\(",
+                swift,
+                re.M,
+            )
+            self.assertEqual(
+                len(all_decls),
+                1,
+                f"#selector({sel}) is ambiguous or missing in skydiving_menubar.swift: found {len(all_decls)} declarations",
+            )
+            self.assertEqual(len(objc_decls), 1, f"#selector({sel}) target must be marked @objc")
+
     def test_windows_tray_non_blocking_menu_and_doctor_default_config(self) -> None:
         ps1 = (ROOT / "scripts" / "Skydiving_Tray.ps1").read_text(encoding="utf-8-sig")
         # $menu.Add_Opening must only invoke Update-MenuFromState (cached state, zero blocking I/O)

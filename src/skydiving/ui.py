@@ -52,6 +52,15 @@ def read_env_file(path: Path) -> dict[str, str]:
     return _read_env_file(path)
 
 
+def _safe_path_is_file(raw_path: str | Path | None) -> bool:
+    if not raw_path:
+        return False
+    try:
+        return Path(raw_path).expanduser().is_file()
+    except (RuntimeError, OSError):
+        return False
+
+
 def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, prefix: str = ".skydiving.") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=str(path.parent))
@@ -308,7 +317,7 @@ def build_ui_state(
         "providers": providers_list,
         "config_path": str(config_path) if config_path else "",
         "env_path": str(env_path),
-        "ca_exists": Path(cfg.routing.ca_cert_path).expanduser().is_file(),
+        "ca_exists": _safe_path_is_file(cfg.routing.ca_cert_path),
         "trace": trace_stats,
         "connection_pool": pool_stats,
         "routing": route_status,

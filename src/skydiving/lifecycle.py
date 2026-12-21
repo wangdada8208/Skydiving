@@ -849,6 +849,23 @@ def run_down(
     }
 
 
+def _safe_expanduser(raw_path: str | Path) -> Path:
+    p = Path(raw_path)
+    try:
+        return p.expanduser()
+    except (RuntimeError, OSError):
+        return p
+
+
+def _safe_path_is_file(raw_path: str | Path | None) -> bool:
+    if not raw_path:
+        return False
+    try:
+        return _safe_expanduser(raw_path).is_file()
+    except (RuntimeError, OSError):
+        return False
+
+
 def initialize_local_workspace(
     config: SkydivingConfig,
     *,
@@ -859,9 +876,9 @@ def initialize_local_workspace(
     plat = normalize_platform(platform_name)
     _, ca_str = _effective_paths(config, plat)
     resolved_cfg = ensure_config_file(config_path)
-    state_dir = Path(config.routing.state_dir).expanduser()
-    trace_dir = Path(config.trace.dir).expanduser()
-    cert_dir = Path(ca_str).expanduser().parent
+    state_dir = _safe_expanduser(config.routing.state_dir)
+    trace_dir = _safe_expanduser(config.trace.dir)
+    cert_dir = _safe_expanduser(ca_str).parent
     created: list[str] = []
     for d in (state_dir, trace_dir, cert_dir):
         if not d.exists():
@@ -889,7 +906,7 @@ def setup_ca_for_ui(
 
     plat = normalize_platform(platform_name)
     _, ca_str = _effective_paths(config, plat)
-    ca_path_obj = Path(ca_str).expanduser()
+    ca_path_obj = _safe_expanduser(ca_str)
     ca_res = ensure_local_ca(ca_path_obj, apply=True)
     primary_host = config.server.target_hosts[0] if config.server.target_hosts else "chatgpt.com"
     if ca_res.get("status") not in ("exists", "generated"):
@@ -994,7 +1011,7 @@ def start_routing_for_ui(
     """On-demand Start Routing from the Control Panel: prepare CA, start forwarder, apply hosts rules."""
     plat = normalize_platform(platform_name)
     _, ca_str = _effective_paths(config, plat)
-    ca_path_obj = Path(ca_str).expanduser()
+    ca_path_obj = _safe_expanduser(ca_str)
     ca_res = ensure_local_ca(ca_path_obj, apply=True)
     if ca_res.get("status") not in ("exists", "generated"):
         return {"ok": False, "status": "ca_failed", "error": ca_res.get("error", "CA init failed"), "ca_cert": ca_res}
@@ -1054,7 +1071,8 @@ def start_routing_for_ui(
 
     # On-demand OS elevation path for unprivileged desktop launches
     src_root = str(Path(__file__).resolve().parents[1])
-    cfg_args = ["--config", str(Path(config_path).expanduser().resolve())] if config_path and Path(config_path).expanduser().is_file() else []
+    cfg_p = _safe_expanduser(config_path) if config_path else None
+    cfg_args = ["--config", str(cfg_p.resolve())] if (cfg_p is not None and _safe_path_is_file(cfg_p)) else []
     if plat == "darwin":
         uid = os.getuid()
         gid = os.getgid()
@@ -1062,7 +1080,7 @@ def start_routing_for_ui(
         py_bin = _sh_quote(sys.executable)
         cfg_str = " ".join(_sh_quote(a) for a in cfg_args)
         cfg_part = f" {cfg_str}" if cfg_str else ""
-        state_dir = str(Path(config.routing.state_dir).expanduser().resolve())
+        state_dir = str(_safe_expanduser(config.routing.state_dir).resolve())
         ca_dir = str(ca_path_obj.resolve().parent)
         repair = f"(for _d in {_sh_quote(state_dir)} {_sh_quote(ca_dir)}; do [ -e \"$_d\" ] && /usr/sbin/chown -R {uid}:{gid} \"$_d\" 2>/dev/null || true; done)"
         cmds = [
@@ -1121,7 +1139,8 @@ def stop_routing_for_ui(
         }
 
     src_root = str(Path(__file__).resolve().parents[1])
-    cfg_args = ["--config", str(Path(config_path).expanduser().resolve())] if config_path and Path(config_path).expanduser().is_file() else []
+    cfg_p = _safe_expanduser(config_path) if config_path else None
+    cfg_args = ["--config", str(cfg_p.resolve())] if (cfg_p is not None and _safe_path_is_file(cfg_p)) else []
     if plat == "darwin":
         uid = os.getuid()
         gid = os.getgid()
@@ -1129,7 +1148,7 @@ def stop_routing_for_ui(
         py_bin = _sh_quote(sys.executable)
         cfg_str = " ".join(_sh_quote(a) for a in cfg_args)
         cfg_part = f" {cfg_str}" if cfg_str else ""
-        state_dir = str(Path(config.routing.state_dir).expanduser().resolve())
+        state_dir = str(_safe_expanduser(config.routing.state_dir).resolve())
         repair = f"([ -e {_sh_quote(state_dir)} ] && /usr/sbin/chown -R {uid}:{gid} {_sh_quote(state_dir)} 2>/dev/null || true)"
         cmds = [
             f"export SUDO_UID={uid} SUDO_GID={gid} SKYDIVING_REAL_USER={_sh_quote(real_user)} PYTHONPATH={_sh_quote(src_root)}",

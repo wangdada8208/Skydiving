@@ -192,6 +192,31 @@ class TestWave3Streamline(unittest.TestCase):
             self.assertIn("ca_exists", st)
             self.assertFalse(st["ca_exists"])
 
+    def test_build_ui_state_handles_missing_home_env_and_expanduser_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = SkydivingConfig()
+            cfg.routing.ca_cert_path = "~/.skydiving/certs/skydiving-ca.pem"
+            cfg_p = Path(td) / "skydiving.toml"
+            env_p = Path(td) / ".env"
+
+            # 1. Clearing os.environ (removes HOME / USERPROFILE as in Windows CI tests)
+            with patch.dict(os.environ, {}, clear=True):
+                st = build_ui_state(cfg, config_path=cfg_p, env_path=env_p, trace_stats={}, pool_stats={}, route_status={})
+            self.assertIn("ca_exists", st)
+            self.assertIsInstance(st["ca_exists"], bool)
+
+            # 2. Explicitly simulate Windows pathlib RuntimeError("Could not determine home directory.") for ~/ paths
+            orig_expanduser = Path.expanduser
+
+            def _win_expanduser(path_obj: Path) -> Path:
+                if str(path_obj).startswith("~"):
+                    raise RuntimeError("Could not determine home directory.")
+                return orig_expanduser(path_obj)
+
+            with patch.dict(os.environ, {}, clear=True), patch.object(Path, "expanduser", _win_expanduser):
+                st2 = build_ui_state(cfg, config_path=cfg_p, env_path=env_p, trace_stats={}, pool_stats={}, route_status={})
+            self.assertFalse(st2["ca_exists"])
+
     def test_macos_menubar_top_level_row_budget_and_bindings(self) -> None:
         swift = (ROOT / "scripts" / "skydiving_menubar.swift").read_text(encoding="utf-8")
         # Extract rebuildMenu() body and count top-level menu.addItem calls

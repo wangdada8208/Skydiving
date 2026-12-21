@@ -755,6 +755,7 @@ class TestRouteJournalAndE2ECheck(unittest.TestCase):
             cfg.server.port = 0
             cfg.server.split_tls_port = 0
             cfg.dual_model.primary.model = "my-live-model"
+            cfg.dual_model.primary.base_url_override = "https://api.openai.com/v1"
 
             bridge = SplitTLSServer(cfg, port=0, ca_cert_path=ca_p, warm_dns=False)
             tls_port = bridge.start()

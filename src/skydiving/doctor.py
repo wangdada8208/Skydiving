@@ -19,7 +19,9 @@ from .certs import inspect_ca_cert, inspect_leaf_cert, verify_cert_chain, verify
 from .config import (
     MODEL_THINKING_RULES,
     SkydivingConfig,
+    is_placeholder_model,
     is_placeholder_secret,
+    is_placeholder_url,
     load_effective_env,
     resolve_realtime_dialect,
     slot_api_key_env,
@@ -242,11 +244,14 @@ def run_skydive_e2e_check(
     p_slot = config.dual_model.primary
     p_prov = config.providers[p_slot.provider]
     p_key_env = slot_api_key_env(config, p_slot)
+    p_base_url = slot_base_url(config, p_slot)
     p_has_key = p_prov.has_api_key(env_map, override_env=p_slot.api_key_env_override)
-    if p_has_key and p_slot.model.strip() and p_slot.model != "your-primary-model":
-        _add("primary_model", "主文本模型配置", "pass", f"{p_slot.provider} / {p_slot.model}（密钥已就绪）", detail=f"base_url={slot_base_url(config, p_slot)} | env={p_key_env or '无需密钥'}")
+    if p_has_key and not is_placeholder_model(p_slot.model) and not is_placeholder_url(p_base_url):
+        _add("primary_model", "主文本模型配置", "pass", f"{p_slot.provider} / {p_slot.model}（密钥已就绪）", detail=f"base_url={p_base_url} | env={p_key_env or '无需密钥'}")
     elif not p_has_key:
         _add("primary_model", "主文本模型配置", "fail", f"{p_slot.provider} 尚未配置有效 API Key（{p_key_env}）", detail=f"model={p_slot.model}", hint="请在「文本模型」页粘贴真实 API Key 并保存，再用「测试文本模型」验证。")
+    elif is_placeholder_url(p_base_url):
+        _add("primary_model", "主文本模型配置", "fail", f"接口地址仍为占位值：{p_base_url}", detail=f"provider={p_slot.provider}", hint="请在「文本模型」页选择内置服务商或填写真实 Base URL。")
     else:
         _add("primary_model", "主文本模型配置", "warn", f"模型名仍为占位值：{p_slot.model}", detail=f"provider={p_slot.provider}", hint="请在「文本模型」页选择或输入真实模型 ID。")
 
@@ -366,16 +371,29 @@ def run_doctor(
         ]
     elif not is_mac:
         notes.append("Running on non-macOS/non-Windows host: core bridge/router/redaction/trace/route-journal work here; live ChatGPT/Skydive desktop interception requires macOS or Windows.")
+    has_blocking_issue = False
     for role, slot in (("Primary", config.dual_model.primary), ("Secondary", config.dual_model.secondary)):
         if role == "Secondary" and not config.dual_model.enabled:
             continue
         prov = config.providers[slot.provider]
         key_env = slot_api_key_env(config, slot)
+        eff_url = slot_base_url(config, slot)
         raw_val = env_map.get(key_env, "").strip() if key_env else ""
         if key_env and raw_val and is_placeholder_secret(raw_val):
-            notes.append(f"{role} provider '{slot.provider}' API key env '{key_env}' still contains a template placeholder value; replace it with a real key.")
+            msg = f"{role} provider '{slot.provider}' API key env '{key_env}' still contains a template placeholder value; replace it with a real key."
+            notes.append(msg)
+            warnings.append(msg)
+            if role == "Primary":
+                has_blocking_issue = True
         elif not prov.has_api_key(env_map, override_env=slot.api_key_env_override):
-            notes.append(f"{role} provider '{slot.provider}' API key env '{key_env}' is not set.")
+            msg = f"{role} provider '{slot.provider}' API key env '{key_env}' is not set."
+            notes.append(msg)
+            warnings.append(msg)
+            if role == "Primary":
+                has_blocking_issue = True
+        if is_placeholder_url(eff_url) or is_placeholder_model(slot.model):
+            if role == "Primary":
+                has_blocking_issue = True
 
     primary_env = slot_api_key_env(config, config.dual_model.primary)
     rt_source, rt_active_env, rt_active_val = config.realtime.active_key_info(primary_key_env=primary_env, env=env_map)
@@ -411,7 +429,7 @@ def run_doctor(
     )
 
     return {
-        "status": "warn" if warnings else "ok", "warnings": warnings, "notes": notes,
+        "status": "fail" if has_blocking_issue else ("warn" if warnings else "ok"), "warnings": warnings, "notes": notes,
         "environment": {
             "python_version": sys.version.split()[0],
             "os": {"darwin": "Darwin", "win32": "Windows", "linux": "Linux"}.get(plat, platform.system()),

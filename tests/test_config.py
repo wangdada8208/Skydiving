@@ -11,7 +11,8 @@ class TestConfig(unittest.TestCase):
     def test_default_provider_agnostic_settings(self) -> None:
         cfg = SkydivingConfig()
         warnings = cfg.validate()
-        self.assertEqual(warnings, [])
+        self.assertTrue(any("api.example.com" in w for w in warnings), warnings)
+        self.assertTrue(any("your-primary-model" in w for w in warnings), warnings)
         self.assertFalse(cfg.dual_model.enabled)
         self.assertEqual(cfg.dual_model.primary.provider, "custom")
         self.assertEqual(cfg.dual_model.primary.model, "your-primary-model")
@@ -19,6 +20,54 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.dual_model.secondary.provider, "custom")
         self.assertEqual(cfg.dual_model.secondary.model, "your-secondary-model")
         self.assertIsNone(cfg.dual_model.secondary.thinking_level)
+
+        # A real non-placeholder configuration validates with zero warnings
+        cfg.dual_model.primary.provider = "openai"
+        cfg.dual_model.primary.model = "gpt-5.4"
+        self.assertEqual(cfg.validate(), [])
+
+    def test_builtin_provider_defaults_and_example_toml(self) -> None:
+        from skydiving.config import PROVIDER_MODEL_SUGGESTIONS, default_providers
+
+        provs = default_providers()
+        for name in ("openai", "anthropic", "gemini", "deepseek", "qwen", "kimi", "ollama"):
+            self.assertTrue(provs[name].default_model, f"{name} should have a non-empty default_model")
+            self.assertTrue(PROVIDER_MODEL_SUGGESTIONS.get(name), f"{name} should have recommended model chips")
+
+        example = Path(__file__).resolve().parents[1] / "config" / "skydiving.example.toml"
+        cfg = load_config(example, env={})
+        self.assertEqual(cfg.realtime.voice_mode, "off")
+        for name in ("openai", "anthropic", "gemini", "deepseek", "qwen", "kimi", "ollama"):
+            self.assertTrue(cfg.providers[name].default_model, f"example toml {name} missing default_model")
+
+    def test_placeholder_helpers_and_plain_voice_preset_copy(self) -> None:
+        from skydiving.config import (
+            REALTIME_PRESET_SPECS,
+            is_placeholder_model,
+            is_placeholder_secret,
+            is_placeholder_url,
+        )
+
+        for bad_secret in ("", "sk-replace-me", "replace-me", "replace_me", "your_api_key_here", "<api-key>", "sk-your-key"):
+            self.assertTrue(is_placeholder_secret(bad_secret), bad_secret)
+        self.assertFalse(is_placeholder_secret("sk-proj-realkey1234567890"))
+
+        for bad_url in ("", "https://api.example.com/v1", "https://example.com/v1"):
+            self.assertTrue(is_placeholder_url(bad_url), bad_url)
+        self.assertFalse(is_placeholder_url("https://api.openai.com/v1"))
+        self.assertFalse(is_placeholder_url("http://127.0.0.1:11434"))
+
+        for bad_model in ("", "your-primary-model", "your-secondary-model", "replace-me", "placeholder"):
+            self.assertTrue(is_placeholder_model(bad_model), bad_model)
+        self.assertFalse(is_placeholder_model("gpt-5.4"))
+        self.assertFalse(is_placeholder_model("qwen2.5:7b"))
+
+        jargon = ("skydive-events", "oai-events", "BootstrapOfferEnvelope", "DataChannel id=0", "passthrough", "aiortc", "skydiving bridge-setup")
+        for spec in REALTIME_PRESET_SPECS:
+            primary_copy = " ".join([spec["subtitle"], spec["skydive_compat"], *spec["steps"]])
+            for term in jargon:
+                self.assertNotIn(term, primary_copy, f"preset {spec['id']} primary copy contains jargon '{term}'")
+            self.assertTrue(spec.get("tech_detail"), f"preset {spec['id']} should provide tech_detail for collapsed drawer")
 
     def test_optional_gemini_model_thinking_validation(self) -> None:
         cfg = SkydivingConfig()

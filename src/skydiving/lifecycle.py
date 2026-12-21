@@ -16,11 +16,12 @@ import sys
 import tempfile
 import time
 import traceback
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
 from .certs import ensure_local_ca as _ensure_local_ca_impl
-from .config import SkydivingConfig, slot_api_key_env
+from .config import SkydivingConfig, default_providers, is_placeholder_secret, slot_api_key_env
 from .forwarder import (
     _pid_alive,
     _pid_command_line,
@@ -44,21 +45,116 @@ from .split_proxy import Socks5ProxyServer, SplitTLSServer
 _BEST_EFFORT_DNS_BINS = frozenset({"resolvectl", "dscacheutil"})
 
 
-def ensure_config_file(config_path: str | None) -> str | None:
-    """Copy config/skydiving.example.toml -> config/skydiving.toml if missing."""
+_AUTO_DETECT_PROVIDER_ORDER: tuple[str, ...] = (
+    "openai",
+    "anthropic",
+    "gemini",
+    "deepseek",
+    "qwen",
+    "kimi",
+)
+
+
+def _probe_local_ollama(timeout: float = 0.25) -> str | None:
+    """Probe http://127.0.0.1:11434/api/tags within a short timeout; return first model name or None."""
+    bounded = max(0.05, min(float(timeout), 0.29))
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=bounded)
+        conn.request("GET", "/api/tags")
+        resp = conn.getresponse()
+        body = resp.read(65536)
+        if resp.status != 200:
+            return None
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+        models = payload.get("models") if isinstance(payload, dict) else None
+        if isinstance(models, list):
+            for item in models:
+                if isinstance(item, dict):
+                    name = str(item.get("name") or item.get("model") or "").strip()
+                    if name:
+                        return name
+        return default_providers()["ollama"].default_model
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def detect_available_provider(
+    env: Mapping[str, str] | None = None,
+    *,
+    probe_ollama: bool = True,
+    ollama_timeout: float = 0.25,
+) -> tuple[str, str] | None:
+    """Detect the first ready built-in provider from exported API keys or local Ollama."""
+    source_env = os.environ if env is None else env
+    provs = default_providers()
+    for name in _AUTO_DETECT_PROVIDER_ORDER:
+        p = provs.get(name)
+        if p is None or not p.api_key_env:
+            continue
+        raw = source_env.get(p.api_key_env, "").strip()
+        if raw and not is_placeholder_secret(raw):
+            return (name, p.default_model)
+    if probe_ollama:
+        ollama_model = _probe_local_ollama(timeout=ollama_timeout)
+        if ollama_model:
+            return ("ollama", ollama_model)
+    return None
+
+
+def _bootstrap_config_from_example(
+    example: Path,
+    dest: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    probe_ollama: bool = True,
+) -> None:
+    """Copy example TOML to dest, auto-selecting a detected provider/model if available (never writes API keys)."""
+    text = example.read_text(encoding="utf-8")
+    detected = detect_available_provider(env=env, probe_ollama=probe_ollama)
+    if detected is not None:
+        prov_name, model_name = detected
+        sec_re = re.compile(r"(\[dual_model\.primary\][^\[]*)", re.DOTALL)
+
+        def _patch_primary(match: re.Match[str]) -> str:
+            block = match.group(1)
+            block = re.sub(r'(?m)^provider\s*=\s*"[^"]*"', f'provider = "{prov_name}"', block, count=1)
+            if model_name:
+                escaped_model = model_name.replace("\\", "\\\\").replace('"', '\\"')
+                block = re.sub(r'(?m)^model\s*=\s*"[^"]*"', f'model = "{escaped_model}"', block, count=1)
+            return block
+
+        text = sec_re.sub(_patch_primary, text, count=1)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+
+
+def ensure_config_file(
+    config_path: str | None,
+    *,
+    env: Mapping[str, str] | None = None,
+    probe_ollama: bool = True,
+) -> str | None:
+    """Create config/skydiving.toml from skydiving.example.toml if missing, auto-detecting ready providers."""
     if config_path:
         p = Path(config_path).expanduser()
         if p.is_file():
             return str(p)
         example = p.with_name("skydiving.example.toml")
         if p.name == "skydiving.toml" and example.is_file():
-            shutil.copy2(example, p)
+            _bootstrap_config_from_example(example, p, env=env, probe_ollama=probe_ollama)
             return str(p)
         return str(p)
     default_cfg = Path("config/skydiving.toml")
     example_cfg = Path("config/skydiving.example.toml")
     if not default_cfg.is_file() and example_cfg.is_file():
-        shutil.copy2(example_cfg, default_cfg)
+        _bootstrap_config_from_example(example_cfg, default_cfg, env=env, probe_ollama=probe_ollama)
         return str(default_cfg)
     return str(default_cfg) if default_cfg.is_file() else (str(example_cfg) if example_cfg.is_file() else None)
 

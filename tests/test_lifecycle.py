@@ -489,6 +489,44 @@ class TestLifecycleOneClick(unittest.TestCase):
             ), patch.dict(sys.modules, {"pwd": fake_pwd}):
                 self.assertEqual(resolve_invoking_user_ids({"SKYDIVING_REAL_USER": "wangdada"}), (502, 20))
 
+    def test_ensure_config_file_auto_detects_exported_keys_and_ollama(self) -> None:
+        from unittest.mock import patch
+        from skydiving.config import load_config
+        from skydiving.lifecycle import detect_available_provider, ensure_config_file
+
+        example_src = Path(__file__).resolve().parents[1] / "config" / "skydiving.example.toml"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "config"
+            cfg_dir.mkdir()
+            (cfg_dir / "skydiving.example.toml").write_text(example_src.read_text(encoding="utf-8"), encoding="utf-8")
+            target = cfg_dir / "skydiving.toml"
+
+            # 1. Exported OPENAI_API_KEY auto-selects openai + gpt-5.4 without writing key to TOML
+            created = ensure_config_file(
+                str(target),
+                env={"OPENAI_API_KEY": "sk-autodetect-secret-9999"},
+                probe_ollama=False,
+            )
+            self.assertEqual(created, str(target))
+            raw_toml = target.read_text(encoding="utf-8")
+            self.assertNotIn("sk-autodetect-secret-9999", raw_toml)
+            cfg = load_config(target, env={})
+            self.assertEqual(cfg.dual_model.primary.provider, "openai")
+            self.assertEqual(cfg.dual_model.primary.model, "gpt-5.4")
+            self.assertEqual(cfg.realtime.voice_mode, "off")
+
+            # 2. Placeholder key is ignored; local Ollama fallback selects ollama + detected model
+            target.unlink()
+            with patch("skydiving.lifecycle._probe_local_ollama", return_value="llama3.2:latest"):
+                detected = detect_available_provider(env={"OPENAI_API_KEY": "sk-replace-me"}, probe_ollama=True)
+                self.assertEqual(detected, ("ollama", "llama3.2:latest"))
+                ensure_config_file(str(target), env={"OPENAI_API_KEY": "sk-replace-me"}, probe_ollama=True)
+            cfg_ol = load_config(target, env={})
+            self.assertEqual(cfg_ol.dual_model.primary.provider, "ollama")
+            self.assertEqual(cfg_ol.dual_model.primary.model, "llama3.2:latest")
+
 
 if __name__ == "__main__":
     unittest.main()

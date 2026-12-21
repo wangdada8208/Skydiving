@@ -54,7 +54,7 @@ redact_secrets = true
 
 # Optional Realtime / Voice model routing (OpenAI Realtime, compatible relay, Gemini Live, Bailian, or custom)
 [realtime]
-voice_mode = "auto"                 # auto | webrtc_upstream | off
+voice_mode = "off"                  # off | auto | webrtc_upstream
 preset = "custom"                   # skybridge_agent | openai_realtime | openai_compat | gemini_live | bailian_cn | bailian_intl | custom
 transport = "auto"                  # auto | webrtc | websocket | http
 host = ""
@@ -74,41 +74,41 @@ default_model = "your-primary-model"
 kind = "openai_compatible"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
-default_model = ""
+default_model = "gpt-5.4"
 
 [providers.anthropic]
 kind = "anthropic"
 base_url = "https://api.anthropic.com/v1"
 api_key_env = "ANTHROPIC_API_KEY"
-default_model = ""
+default_model = "claude-sonnet-4-5"
 
 [providers.gemini]
 kind = "gemini_interactions"
 base_url = "https://generativelanguage.googleapis.com/v1beta"
 api_key_env = "GEMINI_API_KEY"
-default_model = ""
+default_model = "gemini-2.5-pro"
 supports_thought_signatures = true
 
 [providers.deepseek]
 kind = "openai_compatible"
 base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"
-default_model = ""
+default_model = "deepseek-chat"
 
 [providers.qwen]
 kind = "openai_compatible"
 base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 api_key_env = "DASHSCOPE_API_KEY"
-default_model = ""
+default_model = "qwen-plus"
 
 [providers.kimi]
 kind = "openai_compatible"
 base_url = "https://api.moonshot.cn/v1"
 api_key_env = "MOONSHOT_API_KEY"
-default_model = ""
+default_model = "kimi-k2-0711-preview"
 
 [providers.ollama]
 kind = "ollama"
 base_url = "http://127.0.0.1:11434"
 api_key_env = ""
-default_model = ""
+default_model = "qwen2.5:7b"

@@ -38,6 +38,7 @@ from .platform_ops import (
 )
 from .routes import TransactionalRouteManager
 from .server import LowLatencyHTTPServer, create_server
+from .skydive_bridge import SkydiveWebRTCBridge
 from .split_proxy import Socks5ProxyServer, SplitTLSServer
 
 _BEST_EFFORT_DNS_BINS = frozenset({"resolvectl", "dscacheutil"})
@@ -106,6 +107,7 @@ class ServerStack:
         self.allow_degraded = allow_degraded
         self.log_fn = log_fn or (lambda msg: print(msg, flush=True))
         self.control_server: LowLatencyHTTPServer | None = None
+        self.skydive_bridge: SkydiveWebRTCBridge | None = None
         self.split_server: SplitTLSServer | None = None
         self.socks_server: Socks5ProxyServer | None = None
         self.control_port: int = config.server.port
@@ -131,10 +133,27 @@ class ServerStack:
         )
         self.control_port = int(self.control_server.server_address[1])
         try:
+            self.skydive_bridge = SkydiveWebRTCBridge(
+                config_path=self.config_path,
+                log_fn=self.log_fn,
+            )
+            b_caps = self.skydive_bridge.capabilities()
+            if b_caps.get("available"):
+                self.log_fn(
+                    f"[Skydive-Bridge] ready mode={b_caps['mode']} "
+                    f"aiortc={b_caps.get('aiortc_version') or '?'} "
+                    f"ws={'yes' if b_caps.get('websockets_available') else 'no'}"
+                )
+            elif cfg.realtime.voice_mode != "off" and cfg.realtime.upstream_url.strip():
+                self.log_fn(
+                    "[Skydive-Bridge] unavailable (run `skydiving bridge-setup` to enable built-in "
+                    "skydive-events <-> oai-events WebRTC bridge)"
+                )
             self.split_server = SplitTLSServer(
                 cfg,
                 host=cfg.server.host,
                 port=cfg.server.split_tls_port,
+                bridge=self.skydive_bridge,
                 reload_fn=getattr(self.control_server, "reload_config", None),
                 env_loader=getattr(self.control_server, "effective_env", None),
                 log_fn=self.log_fn,
@@ -222,6 +241,12 @@ class ServerStack:
             except Exception:
                 pass
             self.split_server = None
+        if self.skydive_bridge is not None:
+            try:
+                self.skydive_bridge.stop()
+            except Exception:
+                pass
+            self.skydive_bridge = None
         if self.control_server is not None:
             try:
                 self.control_server.server_close()

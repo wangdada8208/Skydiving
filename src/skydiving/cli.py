@@ -42,6 +42,7 @@ from .platform_ops import build_ca_trust_commands, default_ca_cert_path, default
 from .router import DualModelRouter
 from .routes import TransactionalRouteManager
 from .server import create_server
+from .skydive_bridge import probe_bridge_capabilities, setup_bridge_venv
 from .split_proxy import Socks5ProxyServer, SplitTLSServer
 from .trace import TrajectoryRecorder
 from .updater import apply_update, check_update
@@ -155,6 +156,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd = sub.add_parser("update", help="Check or apply Skydiving self-update")
     p_upd.add_argument("--check", action="store_true", help="Only check latest GitHub Release")
     p_upd.add_argument("--apply", action="store_true", help="Apply update (default is dry-run)")
+    p_br = sub.add_parser("bridge-setup", help="Check or install isolated aiortc venv for built-in Skydive WebRTC bridge")
+    p_br.add_argument("--check", action="store_true", help="Only inspect bridge capability status")
+    p_br.add_argument("--upgrade", action="store_true", help="Upgrade aiortc and websockets in the isolated venv")
     ui_p = sub.add_parser("ui", help="Start server and open local Control Panel")
     ui_p.add_argument("--host", default=None)
     ui_p.add_argument("--port", type=int, default=None)
@@ -338,6 +342,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             _out(check_update())
         else:
             _out(apply_update(dry_run=not args.apply))
+    elif cmd == "bridge-setup":
+        if args.check:
+            res = probe_bridge_capabilities(cfg_path, env=eff_env, use_cache=False)
+            _out(res)
+            return 0 if res.get("available") else 1
+        res = setup_bridge_venv(cfg_path, env=eff_env, upgrade=bool(args.upgrade))
+        _out(res)
+        return 0 if res.get("ok") else 1
     elif cmd == "serve":
         cfg.server.host = args.host or cfg.server.host
         cfg.server.port = args.port or cfg.server.port

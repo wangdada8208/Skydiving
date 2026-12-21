@@ -32,6 +32,9 @@ jobs:
         shell: bash
         run: bash -n scripts/setup.sh scripts/uninstall.sh
 
+      - name: Install PyAV for synthetic video tests
+        run: python3 -m pip install "av==19.1.0"
+
       - name: Run unit tests
         env:
           PYTHONPATH: src

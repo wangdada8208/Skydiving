@@ -2,7 +2,7 @@
 Add-Type -AssemblyName System.Drawing
 
 $ErrorActionPreference = "Stop"
-$script:TrayVersion = "0.3.11"
+$script:TrayVersion = "0.3.12"
 $script:HttpPort = 8765
 $script:SvcProc = $null
 
@@ -384,6 +384,7 @@ function Show-SettingsDialog {
         "qwen3.8-omni-flash-realtime",
         "qwen3.5-omni-plus-realtime",
         "qwen-omni-turbo-realtime",
+        "gemini-live-1",
         "gemini-2.5-flash-native-audio-preview-09-2025"
     ) | ForEach-Object { [void]$cmbVoiceModel.Items.Add($_) }
     $cmbVoiceModel.Location = New-Object System.Drawing.Point(145, 346)

@@ -15,6 +15,7 @@ from .config import (
     REALTIME_PRESET_SPECS,
     SkydivingConfig,
     build_realtime_url,
+    clean_model_input,
     clean_secret_input,
     clean_url_input,
     is_masked_secret,
@@ -24,6 +25,7 @@ from .config import (
     slot_api_key_env,
     slot_base_url,
 )
+from .skydive_bridge import probe_bridge_capabilities
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -296,6 +298,7 @@ def build_ui_state(
         "realtime_effective_key_set": bool(rt_eff_val),
         "realtime_effective_key_hint": mask_secret(rt_eff_val),
         "realtime_presets": list(REALTIME_PRESET_SPECS),
+        "bridge_status": probe_bridge_capabilities(config_path, env=env_vals),
         "thinking_levels": list(ALL_THINKING_LEVELS),
         "providers": providers_list,
         "config_path": str(config_path) if config_path else "",
@@ -391,7 +394,7 @@ def apply_ui_config_update(
     if "realtime_host" in body and cand.realtime.preset != "custom":
         cand.realtime.host = clean_url_input(str(body["realtime_host"] or ""))
     if "realtime_model" in body:
-        cand.realtime.model = clean_url_input(str(body["realtime_model"] or ""))
+        cand.realtime.model = clean_model_input(str(body["realtime_model"] or ""))
     if "realtime_key_source" in body:
         ks = str(body["realtime_key_source"] or "auto").strip().lower()
         if ks not in ("auto", "primary", "custom"):
@@ -1202,6 +1205,7 @@ UI_HTML = r"""<!doctype html>
           </label>
           <select id="primaryThinking">
             <option value="">自动（不指定）</option>
+            <option value="none">关闭思考 (none)</option>
             <option value="minimal">minimal</option>
             <option value="low">low</option>
             <option value="medium">medium</option>
@@ -1267,6 +1271,7 @@ UI_HTML = r"""<!doctype html>
             <label class="field-label" for="secondaryThinking">副模型思考档位</label>
             <select id="secondaryThinking">
               <option value="">自动（不指定）</option>
+              <option value="none">关闭思考 (none)</option>
               <option value="minimal">minimal</option>
               <option value="low">low</option>
               <option value="medium">medium</option>
@@ -1419,6 +1424,7 @@ UI_HTML = r"""<!doctype html>
       <div class="actions">
         <button class="btn primary" id="saveVoiceBtn" type="button">保存语音设置</button>
         <button class="btn" id="testVoiceBtn" type="button">测试语音连接</button>
+        <button class="btn" id="setupBridgeBtn" type="button" hidden>启用内置语音桥接 (aiortc)</button>
         <span class="spacer"></span>
         <span class="field-sub">保存后 Split-TLS 代理自动热重载</span>
       </div>
@@ -1553,18 +1559,62 @@ function normalizePreviewUrl(rawUrl, kind) {
   }
 }
 
+function cleanPastedUrl(raw) {
+  let val = (raw || "").trim();
+  for (let i = 0; i < 4; i++) {
+    const prev = val;
+    val = val.trim();
+    if (val.length >= 2 && val[0] === val[val.length - 1] && ['"', "'", "`"].includes(val[0])) {
+      val = val.slice(1, -1).trim();
+    }
+    if (val.length >= 2 && val[0] === "<" && val[val.length - 1] === ">") {
+      val = val.slice(1, -1).trim();
+    }
+    const md = val.match(/^\[([^\]]*)\]\(([^)\s]+)\)?$/);
+    if (md) {
+      val = /^(?:https?|wss?):\/\//i.test(md[2]) ? md[2].trim() : md[1].trim();
+    } else {
+      val = val.replace(/(?:\]\(|%5[dD]%28)(?:https?|wss?)(?::|%3[aA])(?:\/\/|%2[fF]%2[fF]).*$/, "").trim();
+      if (val.startsWith("[") && /^(?:https?|wss?):\/\//i.test(val.slice(1))) {
+        val = val.slice(1).replace(/\]+$/, "").trim();
+      }
+    }
+    if (val === prev) break;
+  }
+  return val;
+}
+
+function cleanPastedModel(raw) {
+  let val = (raw || "").trim();
+  for (let i = 0; i < 4; i++) {
+    const prev = val;
+    val = val.trim();
+    if (val.length >= 2 && val[0] === val[val.length - 1] && ['"', "'", "`"].includes(val[0])) {
+      val = val.slice(1, -1).trim();
+    }
+    const md = val.match(/^\[([^\]]*)\]\(([^)\s]+)\)?$/);
+    if (md) {
+      val = (md[1] && !/^(?:https?|wss?):\/\//i.test(md[1])) ? md[1].trim() : md[2].trim();
+    } else {
+      val = val.replace(/(?:\]\(|%5[dD]%28)(?:https?|wss?)(?::|%3[aA])(?:\/\/|%2[fF]%2[fF]).*$/, "").trim();
+    }
+    if (val === prev) break;
+  }
+  return val;
+}
+
 function buildRealtimePreview(preset, hostRaw, modelRaw, customUrl, transport) {
   const p = (preset || "custom").toLowerCase();
-  const m = (modelRaw || "").trim();
+  const m = cleanPastedModel(modelRaw);
   const tr = (transport || "auto").toLowerCase();
-  if (p === "custom") return (customUrl || "").trim();
+  if (p === "custom") return cleanPastedUrl(customUrl);
   if (p === "skybridge_agent") {
-    let raw = (hostRaw || "").trim().replace(/\/+$/, "") || "http://127.0.0.1:8765";
+    let raw = cleanPastedUrl(hostRaw).replace(/\/+$/, "") || "http://127.0.0.1:8765";
     if (!raw.includes("://")) raw = "http://" + raw;
     return raw;
   }
   const stripHost = r => {
-    let v = (r || "").trim();
+    let v = cleanPastedUrl(r);
     for (const pfx of ["https://", "http://", "wss://", "ws://"]) {
       if (v.toLowerCase().startsWith(pfx)) v = v.slice(pfx.length);
     }
@@ -1719,6 +1769,10 @@ function updateVoiceUrlDisplay() {
   const note = $("voiceUrlNote");
   note.className = "hint-line";
   const protoPill = $("voiceProtoPill");
+  const br = (appState && appState.bridge_status) ? appState.bridge_status : {};
+  const brReady = !!br.available;
+  const setupBtn = $("setupBridgeBtn");
+  if (setupBtn) setupBtn.hidden = brReady;
   if (!u) {
     protoPill.className = "pill warn";
     protoPill.textContent = "未填写端点";
@@ -1726,10 +1780,17 @@ function updateVoiceUrlDisplay() {
     return;
   }
   if (/^wss?:\/\//i.test(u)) {
-    protoPill.className = "pill info";
-    protoPill.textContent = "WebSocket";
-    note.textContent = "当前为 WebSocket 协议：可一键做真实 WS 握手测试；若让 Skydive 桌面端发 HTTP WebRTC 通话，需配 WebRTC 网关。";
-    note.classList.add("warn");
+    if (brReady && br.websockets_available) {
+      protoPill.className = "pill ok";
+      protoPill.textContent = "内置桥接就绪 (WS→WebRTC)";
+      note.textContent = "内置 Skydive WebRTC 桥接已就绪，可将 skydive-events 自动桥接到该 WebSocket 实时语音端点。";
+      note.classList.add("ok");
+    } else {
+      protoPill.className = "pill info";
+      protoPill.textContent = "WebSocket（待启用桥接）";
+      note.textContent = "点击下方「启用内置语音桥接 (aiortc)」或运行 skydiving bridge-setup 即可将 WebSocket 端点直接接入 Skydive。";
+      note.classList.add("warn");
+    }
   } else if (/^https?:\/\//i.test(u)) {
     const isOaiEvents = (
       activeVoicePreset === "openai_realtime"
@@ -1739,10 +1800,17 @@ function updateVoiceUrlDisplay() {
       || /\/(v1\/realtime|webrtc\/realtime)(\/calls)?(\?|$)/i.test(u)
     );
     if (isOaiEvents && activeVoicePreset !== "skybridge_agent") {
-      protoPill.className = "pill warn";
-      protoPill.textContent = "oai-events (非 skydive-events)";
-      note.textContent = "注意：此端点使用 oai-events，未实现 Skydive 所需的 skydive-events (id=0 DataChannel + session.created + H.264/Opus)，Skydive.app 在 201 Created 后会断开重试；推荐切到「Skydive / SkyBridge Agent Server」预设。";
-      note.classList.add("warn");
+      if (brReady) {
+        protoPill.className = "pill ok";
+        protoPill.textContent = "内置桥接就绪 (skydive-events)";
+        note.textContent = `内置 Skydive WebRTC 桥接已就绪（${br.mode || "aiortc"} ${br.aiortc_version || ""}）：会自动将 Skydive 的 skydive-events 与百炼/OpenAI 实时语音双向转换，无需外部 SkyBridge。`;
+        note.classList.add("ok");
+      } else {
+        protoPill.className = "pill warn";
+        protoPill.textContent = "待启用内置语音桥接";
+        note.textContent = "此端点使用 oai-events，而非 Skydive 的 skydive-events。点击下方「启用内置语音桥接 (aiortc)」或运行 skydiving bridge-setup 即可开箱即用，无需外部 SkyBridge。";
+        note.classList.add("warn");
+      }
     } else {
       protoPill.className = "pill ok";
       protoPill.textContent = activeVoicePreset === "skybridge_agent" ? "Skydive Passthrough" : "WebRTC HTTPS";
@@ -1852,8 +1920,9 @@ function selectVoicePreset(presetId, userTriggered) {
   });
   const compatEl = $("voiceCompatNote");
   compatEl.textContent = meta.skydive_compat || "";
+  const brReady = !!(appState && appState.bridge_status && appState.bridge_status.available);
   compatEl.className = "hint-line" + (
-    presetId === "skybridge_agent" ? " ok" :
+    (presetId === "skybridge_agent" || brReady) ? " ok" :
     ["openai_realtime", "openai_compat", "bailian_cn", "bailian_intl"].includes(presetId) ? " warn" : ""
   );
   updateVoiceUrlDisplay();
@@ -2364,9 +2433,9 @@ $("saveVoiceBtn").addEventListener("click", async () => {
         voice_mode: activeVoiceMode,
         realtime_preset: activeVoicePreset,
         realtime_transport: activeVoiceTransport,
-        realtime_host: $("voiceHost").value.trim(),
-        realtime_model: $("voiceModel").value.trim(),
-        realtime_upstream_url: $("voiceUrl").value.trim(),
+        realtime_host: cleanPastedUrl($("voiceHost").value),
+        realtime_model: cleanPastedModel($("voiceModel").value),
+        realtime_upstream_url: cleanPastedUrl($("voiceUrl").value),
         realtime_key_source: activeKeySource,
         realtime_api_key: activeKeySource === "custom" ? rawRtKey : "",
       }),
@@ -2382,6 +2451,35 @@ $("saveVoiceBtn").addEventListener("click", async () => {
     btn.disabled = false;
   }
 });
+
+if ($("setupBridgeBtn")) {
+  $("setupBridgeBtn").addEventListener("click", async () => {
+    const btn = $("setupBridgeBtn");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "安装 aiortc 中…";
+    try {
+      const res = await api("/skydiving/ui/api/bridge-setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        const s = await api("/skydiving/ui/api/state");
+        renderState(s);
+        renderResultCard("voiceResult", { ok: true, message: `内置语音桥接已就绪（aiortc ${res.aiortc_version || ""}）`, hint: `隔离环境：${res.venv_dir || ""}` }, "桥接安装成功");
+        showToast("内置语音桥接已启用");
+      } else {
+        renderResultCard("voiceResult", { ok: false, message: res.error || "安装失败" }, "桥接安装失败");
+      }
+    } catch (e) {
+      renderResultCard("voiceResult", { ok: false, message: "安装请求失败：" + e.message }, "桥接安装失败");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+}
 
 $("testVoiceBtn").addEventListener("click", async () => {
   const btn = $("testVoiceBtn");

@@ -88,6 +88,7 @@ INITIAL_FRAME_WAIT_TIMEOUT_S = 5.0
 INSPECT_RETRY_SLICE_S = 0.5
 STEP_FRAME_REFRESH_DELAY_S = 0.8
 STEP1_OBSERVATION_WAIT_TIMEOUT_S = 2.5
+POST_ACTION_FRAME_WAIT_TIMEOUT_S = 2.5
 FAST_STEP_SETTLE_DELAY_S = 0.15
 FAST_STEP_SLEEP_THRESHOLD_MS = 800
 MEMORY_ACK_WAIT_TIMEOUT_S = 0.3
@@ -3144,9 +3145,9 @@ def call_vision_planner(
         "核心规则：\n"
         "1. 复合目标必须全做完：拆解全部子目标（如打开X→进入Y→播放Z），只要任一子目标未在当前截图明确达成，就必须继续输出下一步 commands 并设 done=false，严禁只完成第一步（如仅打开应用或仅切到列表）就停手。\n"
         "2. 严禁边执行边宣称完成：只要 commands 非空，必须设 done=false；只有下一轮看到操作后新截图确认全部目标已真实生效，才输出 {\"summary\":\"...\",\"done\":true,\"commands\":[]}。\n"
-        "3. macOS 交互常识：音乐/视频歌单行、Finder 文件/文件夹、桌面图标单击只会选中高亮，不会播放或打开！播放歌单里的歌优先用 double_click（或点击明确的「播放全部/▶」按钮）；点击普通按钮须先 move 再 click；text/hotkey 前必须 release。\n"
+        "3. macOS 交互常识：音乐/视频歌单行、Finder 文件/文件夹、桌面图标单击只会选中高亮，不会播放或打开！播放歌单里的歌优先用 double_click（或点击明确的「播放全部/▶」按钮）；在汽水音乐/QQ音乐/网易云音乐等应用搜索歌手后，若 double_click 某行未开始播放，请直接点击明确的播放按钮（▶/「播放全部」/歌曲行播放图标）或切到「单曲」标签页后再点击播放，切勿停留在搜索结果页；点击普通按钮须先 move 再 click；text/hotkey 前必须 release。\n"
         "4. 禁止错判「正在播放」：不能因为底部播放栏显示了歌名就以为在播放！必须检查底部控制栏是否是暂停图标（⏸/双竖线）以及是否已切到目标页面/歌单；若是播放三角形 ▶，说明仍是暂停状态，必须继续触发播放。\n"
-        "5. 合并同界面安全原子步（看到「播放全部」直接 move+click，看到歌单行直接 double_click）；Spotlight 开应用用 7 步：hold command→press space→release→sleep 600→text 应用名→sleep 800→press return。需等加载请用 sleep，严禁输出 computer.inspect。\n"
+        "5. 合并同界面安全原子步（看到「播放全部」直接 move+click，看到歌单行直接 double_click）；Spotlight 开应用用 8 步：hold command→press space→release→sleep 600→text 应用名→sleep 800→press return→sleep 1200（确保应用完成绘制再看下一帧）。需等加载请用 sleep，严禁输出 computer.inspect。\n"
         "6. 禁删文件、关机、清空回收站或改系统权限。\n"
         "7. 发送消息/粘贴图片前若屏幕预览不是目标内容，立即停止发送并提示用户，严禁反复盲试复杂系统截图快捷键。"
         f" {hk_note} {size_note}{ctx_note}"
@@ -3196,7 +3197,8 @@ def call_vision_planner(
             _emit_log(
                 log_fn,
                 f"planner OK model={label} elapsed={time.monotonic() - t0:.2f}s "
-                f"cmds={len(raw_cmds)} types={cmd_types}",
+                f"cmds={len(raw_cmds)} types={cmd_types} done={plan.get('done')} "
+                f"summary={str(plan.get('summary') or '')[:60]!r}",
                 secrets=secrets_tuple,
             )
             return plan, label
@@ -3920,6 +3922,9 @@ class _BridgeSession:
         self._frame_event = asyncio.Event()
         self.video_frames = 0
         self._cached_video_frame_seq = 0
+        self._last_mutating_end_seq: int = 0
+        self._last_mutating_end_sei_ntp: int = 0
+        self._last_mutating_end_ntp: int = 0
         self._session_task_memory: list[str] = []
         self._session_task_seq = 0
         self._next_batch_seq = SKYDIVE_BATCH_SEQ_START
@@ -5487,6 +5492,9 @@ class _BridgeSession:
         batch_seq = self._next_batch_seq
         self._next_batch_seq += 1
         capture_ntp_ms, ntp_source = self._resolve_capture_ntp_with_source(input_video_capture_ntp_ms)
+        self._last_mutating_end_seq = 0
+        self._last_mutating_end_sei_ntp = 0
+        self._last_mutating_end_ntp = 0
         pairs: list[tuple[str, dict[str, Any]]] = []
         waiters: list[tuple[str, asyncio.Future[dict[str, Any]]]] = []
         for cmd in commands[:DEFAULT_MAX_COMMANDS_PER_BATCH]:
@@ -5496,6 +5504,10 @@ class _BridgeSession:
             self._pending_cmd_results[cid] = fut
             pairs.append((cid, cmd))
             waiters.append((cid, fut))
+        last_non_sleep_idx = -1
+        for idx, (_cid, cmd) in enumerate(pairs):
+            if str(cmd.get("type") or "") != "computer.sleep":
+                last_non_sleep_idx = idx
         payload = build_skydive_computer_commands(
             batch_seq,
             pairs,
@@ -5518,7 +5530,7 @@ class _BridgeSession:
         results: list[dict[str, Any]] = []
         deadline = loop.time() + timeout_s
         try:
-            for cid, fut in waiters:
+            for idx, (cid, fut) in enumerate(waiters):
                 remaining = max(0.05, deadline - loop.time())
                 try:
                     res = await asyncio.wait_for(asyncio.shield(fut), timeout=remaining)
@@ -5526,6 +5538,10 @@ class _BridgeSession:
                 except asyncio.TimeoutError:
                     self._pending_cmd_results.pop(cid, None)
                     results.append({"command_id": cid, "ok": False, "code": "timeout", "message": "Timed out waiting for Skydive result."})
+                if idx == last_non_sleep_idx:
+                    self._last_mutating_end_seq = self._cached_video_frame_seq
+                    self._last_mutating_end_sei_ntp = self._latest_sei_capture_ntp_ms
+                    self._last_mutating_end_ntp = self._current_ntp_ms()
         finally:
             self._batch_has_hold = False
         return results
@@ -5717,21 +5733,27 @@ class _BridgeSession:
         after_cached_frame_seq: int = 0,
         already_slept_ms: int = 0,
         frames_refreshed_during_batch: bool = False,
+        after_mutating_seq: int = 0,
+        after_mutating_sei_ntp_ms: int = 0,
+        after_mutating_ntp_ms: int = 0,
     ) -> bool:
         delay_s = max(0.0, float(self._step_refresh_delay_s))
         if delay_s <= 0:
             return False
         t_start = time.monotonic()
+        wait_s = max(delay_s, POST_ACTION_FRAME_WAIT_TIMEOUT_S) if delay_s >= 0.5 else delay_s
         fast = already_slept_ms >= FAST_STEP_SLEEP_THRESHOLD_MS and frames_refreshed_during_batch
-        deadline = t_start + delay_s
+        deadline = t_start + wait_s
         settle = FAST_STEP_SETTLE_DELAY_S if fast else 0.25
-        # Require a decoded observation after the command receipt, even after a long sleep.
+        # Require a decoded observation after the command receipt (or after the last mutating
+        # command when a trailing computer.sleep already let the screen settle).
         got_fresh = False
-        pli_sent = False
         settle_at = t_start + min(settle, delay_s / 2)
+        next_pli_at = settle_at
         while not self.closed and self._action_gen == action_gen and not self._queued_steering:
             self._frame_event.clear()
             obs = self._observation
+            now = time.monotonic()
             if obs and obs.seq > after_cached_frame_seq and obs.received_at >= settle_at:
                 if self._sei_packets:
                     got_fresh = obs.captured_ms > after_sei_ntp_ms and self._sei_satisfies_fence(obs.captured_ms)
@@ -5739,19 +5761,39 @@ class _BridgeSession:
                     got_fresh = obs.captured_ms > after_ntp_ms
                 if got_fresh:
                     break
-            now = time.monotonic()
+            if (
+                not got_fresh
+                and already_slept_ms >= 200
+                and after_mutating_seq > 0
+                and obs is not None
+                and obs.seq > after_mutating_seq
+                and now >= settle_at
+            ):
+                if self._sei_packets:
+                    got_fresh = obs.captured_ms > after_mutating_sei_ntp_ms and self._sei_satisfies_fence(obs.captured_ms)
+                else:
+                    got_fresh = obs.captured_ms > after_mutating_ntp_ms
+                if got_fresh:
+                    break
             remaining = deadline - now
             if remaining <= 0:
                 break
-            if not pli_sent and now >= settle_at:
-                pli_sent = True
+            if now >= next_pli_at:
                 self._send_rtcp_pli()
+                next_pli_at = now + 0.5
             try:
                 await asyncio.wait_for(self._frame_event.wait(), min(remaining, 0.2))
             except asyncio.TimeoutError:
                 pass
-        self._log(f"post-action frame wait waited={time.monotonic()-t_start:.2f}s fresh={got_fresh} "
-                  f"cached_seq_delta=+{self._cached_video_frame_seq-after_cached_frame_seq}")
+        mut_part = (
+            f" mutating_seq_delta=+{self._cached_video_frame_seq - after_mutating_seq}"
+            if after_mutating_seq > 0
+            else ""
+        )
+        self._log(
+            f"post-action frame wait waited={time.monotonic() - t_start:.2f}s fresh={got_fresh} "
+            f"cached_seq_delta=+{self._cached_video_frame_seq - after_cached_frame_seq}{mut_part}"
+        )
         return got_fresh
 
     async def _execute_single_action(
@@ -6029,6 +6071,9 @@ class _BridgeSession:
                     batch_end_sei_ntp = self._latest_sei_capture_ntp_ms
                     batch_end_video_frames = self.video_frames
                     batch_end_cached_seq = self._cached_video_frame_seq
+                    mutating_end_seq = 0
+                    mutating_end_sei_ntp = 0
+                    mutating_end_ntp = 0
                     trailing_sleep_ms = 0
                     for _pc in reversed(planned_cmds):
                         if str(_pc.get("type") or "") == "computer.sleep":
@@ -6040,6 +6085,9 @@ class _BridgeSession:
                         self._action_stage = "executing"
                         prefix = "正在执行：" if step == 1 else f"第{step}/{max_steps}步："
                         self._set_status_label("assistant_status", f"{prefix}{summary[:44]}")
+                        self._last_mutating_end_seq = 0
+                        self._last_mutating_end_sei_ntp = 0
+                        self._last_mutating_end_ntp = 0
                         step_results = await self.send_skydive_commands(
                             planned_cmds, input_video_capture_ntp_ms=observed.captured_ms,
                         )
@@ -6047,6 +6095,9 @@ class _BridgeSession:
                         batch_end_sei_ntp = self._latest_sei_capture_ntp_ms
                         batch_end_video_frames = self.video_frames
                         batch_end_cached_seq = self._cached_video_frame_seq
+                        mutating_end_seq = self._last_mutating_end_seq
+                        mutating_end_sei_ntp = self._last_mutating_end_sei_ntp
+                        mutating_end_ntp = self._last_mutating_end_ntp
                         if self.closed or self._action_gen != gen or self._active_action_id != call_id:
                             return
                         if self._queued_steering:
@@ -6146,6 +6197,9 @@ class _BridgeSession:
                         after_cached_frame_seq=batch_end_cached_seq,
                         already_slept_ms=trailing_sleep_ms,
                         frames_refreshed_during_batch=(batch_end_video_frames > batch_start_video_frames),
+                        after_mutating_seq=mutating_end_seq,
+                        after_mutating_sei_ntp_ms=mutating_end_sei_ntp,
+                        after_mutating_ntp_ms=mutating_end_ntp,
                     )
                     if self.closed or self._action_gen != gen or self._queued_steering:
                         return

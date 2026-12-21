@@ -198,6 +198,33 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(planner.call_count, 1)
         s._emit_task_finish_if_known.assert_called_once()
 
+    async def test_trailing_sleep_frame_after_mutating_cmd_satisfies_post_action_wait(self):
+        s = self.session
+        press_and_sleep = (
+            {
+                "done": False,
+                "commands": [
+                    {"type": "computer.press", "key": "return"},
+                    {"type": "computer.sleep", "ms": 1000},
+                ],
+                "summary": "打开应用并等待启动",
+            },
+            "test",
+        )
+
+        async def send_with_sleep_frame(cmds, **kwargs):
+            s._last_mutating_end_seq = s._cached_video_frame_seq
+            s._last_mutating_end_ntp = s._observation.captured_ms
+            await asyncio.sleep(0.01)
+            await self.push(200)
+            return [{"ok": True} for _ in cmds]
+
+        s.send_skydive_commands.side_effect = send_with_sleep_frame
+        planner = await self.run_task([press_and_sleep, DONE])
+        self.assertEqual(planner.call_count, 2)
+        s._emit_task_finish_if_known.assert_called_once()
+        self.assertEqual(s._finish_store_task.call_args.kwargs["reason"], "completed")
+
 
 
 

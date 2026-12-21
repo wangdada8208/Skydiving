@@ -53,7 +53,7 @@ from .config import (
 )
 from .providers import resolve_realtime_endpoint
 from .redaction import redact_text
-from .visual_context import Observation, receipt, scene_changed
+from .visual_context import Observation, receipt, scene_changed, scene_invalidates_plan
 
 SKYDIVE_DATACHANNEL_ID = 0
 SKYDIVE_DATACHANNEL_LABEL = ""
@@ -1593,6 +1593,13 @@ def build_skydive_commands(
         if len(out) + len(expanded) + reserve > cap:
             break
         for cmd in expanded:
+            if (
+                out
+                and cmd.get("type") == "computer.move"
+                and out[-1].get("type") == "computer.move"
+                and out[-1] == cmd
+            ):
+                continue
             out.append(cmd)
             ct = cmd.get("type")
             if ct in ("computer.hold", "computer.drag"):
@@ -3942,6 +3949,7 @@ class _BridgeSession:
         self._last_mutating_end_seq: int = 0
         self._last_mutating_end_sei_ntp: int = 0
         self._last_mutating_end_ntp: int = 0
+        self._last_scene_diff: tuple[int, int, int] = (0, 0, 0)
         self._session_task_memory: list[str] = []
         self._session_task_seq = 0
         self._next_batch_seq = SKYDIVE_BATCH_SEQ_START
@@ -5663,7 +5671,13 @@ class _BridgeSession:
         )
         return None
 
-    async def _check_scene(self, observed: Observation) -> str:
+    async def _check_scene(
+        self,
+        observed: Observation,
+        *,
+        planned_cmds: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        frame_size: tuple[int, int] | None = None,
+    ) -> str:
         # The stream can advance while sampling. Never look up a newer timestamp
         # to make an old action appear current.
         for _ in range(3):
@@ -5673,13 +5687,21 @@ class _BridgeSession:
             if self._input_revision != observed.input_revision:
                 return "interrupted"
             if latest.seq == observed.seq:
+                self._last_scene_diff = (0, 0, 0)
                 return "current"
             try:
-                changed = await asyncio.to_thread(scene_changed, observed.frame, latest.frame)
+                invalidated, changed_px, max_tile_px, hot_count = await asyncio.to_thread(
+                    scene_invalidates_plan,
+                    observed.frame,
+                    latest.frame,
+                    planned_cmds,
+                    frame_size=frame_size,
+                )
             except Exception as exc:
                 self._log(f"scene comparison unavailable: {type(exc).__name__}")
                 return "unavailable"
-            if changed:
+            self._last_scene_diff = (changed_px, max_tile_px, hot_count)
+            if invalidated:
                 return "changed"
             if latest is self._observation:
                 return "current"
@@ -5947,7 +5969,7 @@ class _BridgeSession:
                             if now_t >= deadline:
                                 break
                             if now_t >= next_kick:
-                                self._request_screen_inspect(omit_ntp=(inspect_attempt % 2 == 0))
+                                self._request_screen_inspect(omit_ntp=(inspect_attempt % 2 == 1))
                                 inspect_attempt += 1
                                 next_kick = now_t + max(0.05, float(INSPECT_RETRY_SLICE_S))
                             await asyncio.sleep(min(0.05, max(0.01, deadline - now_t)))
@@ -6069,10 +6091,29 @@ class _BridgeSession:
                         return
 
                     planner_ms = round((time.monotonic() - plan_started) * 1000)
-                    scene = await self._check_scene(observed)
-                    self._log(f"visual decision seq={observed.seq} scene={scene} "
-                              f"planner_ms={planner_ms} "
-                              f"frame_age_ms={round((time.monotonic()-observed.received_at)*1000)}")
+                    raw_plan_cmds = [c for c in (plan.get("commands") or []) if isinstance(c, Mapping)]
+                    planned_cmds = build_skydive_commands(
+                        list(raw_plan_cmds),
+                        frame_size=frame_size,
+                        jpeg_size=jpeg_size,
+                        max_commands=DEFAULT_MAX_COMMANDS_PER_BATCH,
+                    )
+                    scene = await self._check_scene(
+                        observed,
+                        planned_cmds=planned_cmds,
+                        frame_size=frame_size,
+                    )
+                    diff_px, diff_tile, diff_hot = self._last_scene_diff
+                    diff_part = (
+                        f" changed_px={diff_px} max_tile={diff_tile} hot_tiles={diff_hot}"
+                        if diff_px > 0
+                        else ""
+                    )
+                    self._log(
+                        f"visual decision seq={observed.seq} scene={scene} "
+                        f"planner_ms={planner_ms} "
+                        f"frame_age_ms={round((time.monotonic() - observed.received_at) * 1000)}{diff_part}"
+                    )
                     if self.closed or self._action_gen != gen or self._active_action_id != call_id or cancel_ev.is_set():
                         return
                     if self._queued_steering or task_input_revision != self._input_revision:
@@ -6092,13 +6133,6 @@ class _BridgeSession:
                         break
                     replans = 0
                     summary = str(plan.get("summary") or "").strip() or "未提供结果说明。"
-                    raw_plan_cmds = [c for c in (plan.get("commands") or []) if isinstance(c, Mapping)]
-                    planned_cmds = build_skydive_commands(
-                        list(raw_plan_cmds),
-                        frame_size=frame_size,
-                        jpeg_size=jpeg_size,
-                        max_commands=DEFAULT_MAX_COMMANDS_PER_BATCH,
-                    )
                     if raw_plan_cmds and not planned_cmds:
                         step_done = False
                         stop_reason = "没有可执行的有效指令。"

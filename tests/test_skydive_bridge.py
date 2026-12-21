@@ -253,6 +253,57 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         s._emit_task_finish_if_known.assert_called_once()
         self.assertEqual(s._finish_store_task.call_args.kwargs["reason"], "completed")
 
+    async def test_localized_animation_does_not_abort_keyboard_or_distant_click(self):
+        def pulsed_frame(corner_val):
+            frame = av.VideoFrame(640, 360, "yuv420p")
+            for i, plane in enumerate(frame.planes):
+                data = bytearray([128 if i else 40]) * plane.buffer_size
+                if i == 0:
+                    for y in range(36):
+                        row = y * plane.line_size
+                        data[row:row + 36] = bytes([corner_val]) * 36
+                plane.update(data)
+            return frame
+
+        loop = asyncio.get_running_loop()
+        round_idx = [0]
+        keyboard_plan = ({"done": False, "commands": [{"type": "computer.press", "key": "return"}], "summary": "按回车"}, "test")
+        distant_click_plan = (
+            {
+                "done": False,
+                "commands": [
+                    {"type": "computer.move", "x": {"absolute": 560}, "y": {"absolute": 300}},
+                    {"type": "computer.click", "button": "left"},
+                ],
+                "summary": "点击右下角播放按钮",
+            },
+            "test",
+        )
+        plans = [keyboard_plan, distant_click_plan, DONE]
+
+        def planner(*args, **kwargs):
+            idx = round_idx[0]
+            round_idx[0] += 1
+            f = pulsed_frame(230 if idx % 2 == 0 else 40)
+            async def _push_frame():
+                self.frames.put_nowait(f)
+                await asyncio.sleep(0)
+            asyncio.run_coroutine_threadsafe(_push_frame(), loop).result(2)
+            return plans[idx]
+
+        async def send_and_advance(cmds, **kwargs):
+            await asyncio.sleep(0.02)
+            self.frames.put_nowait(pulsed_frame(200))
+            await asyncio.sleep(0.01)
+            return [{"ok": True} for _ in cmds]
+
+        self.session.send_skydive_commands.side_effect = send_and_advance
+        calls = await self.run_task(planner)
+        self.assertEqual(calls.call_count, 3)
+        self.assertEqual(self.session.send_skydive_commands.await_count, 2)
+        self.session._emit_task_finish_if_known.assert_called_once()
+        self.assertEqual(self.session._finish_store_task.call_args.kwargs["reason"], "completed")
+
 
 
 

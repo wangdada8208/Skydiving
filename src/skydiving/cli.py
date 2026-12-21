@@ -35,6 +35,7 @@ from .lifecycle import (
     _write_pid_record,
     ensure_config_file,
     ensure_local_ca,
+    initialize_local_workspace,
     run_down,
     run_up,
 )
@@ -61,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="skydiving", description="Provider-agnostic bridge & transactional route manager for unmodified ChatGPT / Skydive desktop app")
     p.add_argument("--config", "-c", default=None, help="Path to TOML configuration file")
     p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Output machine-readable JSON instead of plain-language summary")
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command", required=False)
 
     for name in ("up", "down"):
         sp = sub.add_parser(name, parents=[json_parent], help=f"One-command {name} (recover, routes, server lifecycle)")
@@ -258,10 +259,27 @@ def _out(data: object, *, as_json: bool = False, command: str = "", dry_run: boo
     print(_format_cli_plain(command, data, dry_run=dry_run))
 
 
+def _is_control_panel_running(host: str, port: int, *, timeout: float = 0.5) -> bool:
+    import http.client
+
+    target = host if host in ("127.0.0.1", "localhost", "::1") else "127.0.0.1"
+    conn = http.client.HTTPConnection(target, int(port), timeout=timeout)
+    try:
+        conn.request("GET", "/healthz", headers={"Connection": "close"})
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 200
+    except OSError:
+        return False
+    finally:
+        conn.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     as_json = bool(getattr(args, "json_output", False))
-    cfg_path = ensure_config_file(args.config) if args.command in ("up", "down") else args.config
+    cmd = args.command or "ui"
+    cfg_path = ensure_config_file(args.config) if cmd in ("up", "down", "ui") else args.config
     eff_env, _ = load_effective_env(cfg_path, base_env=os.environ)
     for k, v in eff_env.items():
         if k not in os.environ or not os.environ[k].strip():
@@ -272,7 +290,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
 
-    cmd = args.command
     if cmd == "up":
         do_apply = bool(args.apply and not args.dry_run)
         res = run_up(cfg, apply=do_apply, platform_name=args.platform, ca_scope=args.ca_scope, start_server=not args.no_serve, config_path=cfg_path)
@@ -418,20 +435,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         rec = TrajectoryRecorder(cfg.trace.dir, max_sessions=cfg.trace.max_sessions, redact=cfg.trace.redact_secrets, async_mode=False)
         _out({"sessions": [s.to_dict() for s in rec.list_sessions()]} if args.trace_cmd == "list" else {"session_id": args.session_id, "events": rec.read_events(args.session_id)}, as_json=as_json, command=cmd)
     elif cmd == "ui":
-        cfg.server.host = args.host or cfg.server.host
-        cfg.server.port = args.port or cfg.server.port
+        cfg.server.host = getattr(args, "host", None) or cfg.server.host
+        cfg.server.port = getattr(args, "port", None) or cfg.server.port
+        no_browser = bool(getattr(args, "no_browser", False))
         resolved_cfg = ensure_config_file(args.config)
-        srv = create_server(cfg, config_path=resolved_cfg)
+        initialize_local_workspace(cfg, config_path=resolved_cfg)
         url = f"http://{cfg.server.host}:{cfg.server.port}/ui"
+        if _is_control_panel_running(cfg.server.host, cfg.server.port):
+            print(f"Skydiving Control Panel already running: {url}", flush=True)
+            if not no_browser:
+                webbrowser.open(url)
+            return 0
+        shutdown_token = secrets.token_hex(16)
+        stack = ServerStack(cfg, config_path=resolved_cfg, shutdown_token=shutdown_token, allow_degraded=True)
+        stack.start()
+        url = f"http://{cfg.server.host}:{stack.control_port}/ui"
+        pf = _pid_file(cfg.routing.state_dir)
+        pid_rec = _write_pid_record(
+            pf,
+            pid=os.getpid(),
+            control_host=cfg.server.host,
+            control_port=stack.control_port,
+            shutdown_token=shutdown_token,
+        )
+        active_pf = Path(pid_rec.get("pid_file") or pf)
         print(f"Skydiving Control Panel: {url}", flush=True)
-        if not args.no_browser:
+        if not no_browser:
             webbrowser.open(url)
         try:
-            srv.serve_forever()
+            stack.serve_forever()
         except KeyboardInterrupt:
-            pass
+            print("Skydiving shutting down cleanly...", flush=True)
         finally:
-            srv.server_close()
+            stack.stop()
+            _remove_pid_file(active_pf)
     elif cmd == "update":
         if args.check and not args.apply:
             _out(check_update(), as_json=as_json, command=cmd)

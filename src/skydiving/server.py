@@ -519,6 +519,41 @@ def create_server(
                     live_env = effective_env()
                     res = setup_bridge_venv(cfg_file if config_path else None, env=live_env, upgrade=bool(body.get("upgrade", False)))
                     self._send_json(200 if res.get("ok") else 500, res)
+                elif path == "/skydiving/ui/api/setup-init":
+                    from .lifecycle import initialize_local_workspace
+
+                    reload_config()
+                    res = initialize_local_workspace(config, config_path=cfg_file if config_path else None)
+                    self._send_json(200, res)
+                elif path == "/skydiving/ui/api/ca-trust":
+                    from .lifecycle import setup_ca_for_ui
+
+                    reload_config()
+                    scope = str(body.get("scope") or "user").strip().lower()
+                    if scope not in ("user", "machine"):
+                        scope = "user"
+                    res = setup_ca_for_ui(config, scope=scope)
+                    self._send_json(200 if res.get("ok") else 500, res)
+                elif path == "/skydiving/ui/api/routing/start":
+                    from .lifecycle import start_routing_for_ui
+
+                    reload_config()
+                    res = start_routing_for_ui(
+                        config,
+                        config_path=cfg_file if config_path else None,
+                        elevate=bool(body.get("elevate", True)),
+                    )
+                    self._send_json(200 if res.get("ok") else 500, res)
+                elif path == "/skydiving/ui/api/routing/stop":
+                    from .lifecycle import stop_routing_for_ui
+
+                    reload_config()
+                    res = stop_routing_for_ui(
+                        config,
+                        config_path=cfg_file if config_path else None,
+                        elevate=bool(body.get("elevate", True)),
+                    )
+                    self._send_json(200 if res.get("ok") else 500, res)
                 elif path == "/skydiving/ui/api/rollback":
                     self._send_json(200, route_mgr.rollback(dry_run=False))
                 elif path == "/skydiving/ui/api/update":

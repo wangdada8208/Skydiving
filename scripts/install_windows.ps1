@@ -64,4 +64,5 @@ if (-not (Test-IsAdmin)) {
 }
 
 Write-Host "==> Initialized Skydiving Windows data directories under $DataRoot"
+Write-Host "==> Tip: Launch the Control Panel anytime with scripts\Skydiving.cmd (or python -m skydiving)."
 Write-Host "==> Review planned commands above before applying hosts/netsh/certutil changes manually."

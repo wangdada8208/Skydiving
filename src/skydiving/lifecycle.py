@@ -847,3 +847,330 @@ def run_down(
         "rollback_command_results": rb_cmd_results,
         "ca_trust_rollback_plan": build_ca_trust_commands(ca_str, platform_name=plat, scope=ca_scope)["rollback"],
     }
+
+
+def _safe_expanduser(raw_path: str | Path) -> Path:
+    p = Path(raw_path)
+    try:
+        return p.expanduser()
+    except (RuntimeError, OSError):
+        return p
+
+
+def _safe_path_is_file(raw_path: str | Path | None) -> bool:
+    if not raw_path:
+        return False
+    try:
+        return _safe_expanduser(raw_path).is_file()
+    except (RuntimeError, OSError):
+        return False
+
+
+def initialize_local_workspace(
+    config: SkydivingConfig,
+    *,
+    config_path: str | Path | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Create local unprivileged directories (state, logs/traces, certs) and ensure config file exists."""
+    plat = normalize_platform(platform_name)
+    _, ca_str = _effective_paths(config, plat)
+    resolved_cfg = ensure_config_file(config_path)
+    state_dir = _safe_expanduser(config.routing.state_dir)
+    trace_dir = _safe_expanduser(config.trace.dir)
+    cert_dir = _safe_expanduser(ca_str).parent
+    created: list[str] = []
+    for d in (state_dir, trace_dir, cert_dir):
+        if not d.exists():
+            created.append(str(d))
+        d.mkdir(parents=True, exist_ok=True)
+    return {
+        "status": "initialized",
+        "os_platform": plat,
+        "config_path": str(resolved_cfg),
+        "state_dir": str(state_dir),
+        "trace_dir": str(trace_dir),
+        "cert_dir": str(cert_dir),
+        "created_dirs": created,
+    }
+
+
+def setup_ca_for_ui(
+    config: SkydivingConfig,
+    *,
+    platform_name: str | None = None,
+    scope: str = "user",
+) -> dict[str, Any]:
+    """Generate local Root CA + leaf cert and install/verify trust cleanly for the Control Panel."""
+    from .certs import ensure_host_leaf_cert, install_ca_system_trust, verify_cert_system_trust
+
+    plat = normalize_platform(platform_name)
+    _, ca_str = _effective_paths(config, plat)
+    ca_path_obj = _safe_expanduser(ca_str)
+    ca_res = ensure_local_ca(ca_path_obj, apply=True)
+    primary_host = config.server.target_hosts[0] if config.server.target_hosts else "chatgpt.com"
+    if ca_res.get("status") not in ("exists", "generated"):
+        return {"ok": False, "status": ca_res.get("status", "failed"), "ca_cert": ca_res, "error": ca_res.get("error", "CA generation failed")}
+
+    leaf_res = ensure_host_leaf_cert(primary_host, ca_path_obj, apply=True)
+    leaf_path_obj = Path(leaf_res["cert_path"]) if leaf_res.get("cert_path") else None
+    verify_target = leaf_path_obj if (leaf_path_obj and leaf_path_obj.is_file()) else ca_path_obj
+    pre_verify = verify_cert_system_trust(
+        verify_target,
+        host=primary_host if verify_target == leaf_path_obj else None,
+        platform_name=plat,
+    )
+    if pre_verify.get("trusted") is True:
+        return {
+            "ok": True,
+            "status": "already_trusted",
+            "trusted": True,
+            "ca_cert": ca_res,
+            "leaf_cert": leaf_res,
+            "trust_status": pre_verify,
+        }
+
+    eff_scope = "user" if plat == "darwin" else scope
+    trust_install = install_ca_system_trust(
+        ca_path_obj,
+        scope=eff_scope,
+        platform_name=plat,
+        verify_leaf_path=leaf_path_obj if (leaf_path_obj and leaf_path_obj.is_file()) else None,
+        verify_host=primary_host,
+    )
+    return {
+        "ok": bool(trust_install.get("trusted") is True),
+        "status": str(trust_install.get("status") or "install_failed"),
+        "trusted": bool(trust_install.get("trusted") is True),
+        "ca_cert": ca_res,
+        "leaf_cert": leaf_res,
+        "trust_install": trust_install,
+        "trust_commands": build_ca_trust_commands(str(ca_path_obj), platform_name=plat, scope=eff_scope),
+    }
+
+
+def _is_elevated_process(platform_name: str) -> bool:
+    if platform_name == "win32" or os.name == "nt":
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+        except Exception:
+            return False
+    geteuid = getattr(os, "geteuid", None)
+    return bool(geteuid is not None and geteuid() == 0)
+
+
+def _sh_quote(val: str) -> str:
+    return "'" + val.replace("'", "'\\''") + "'"
+
+
+def _ps_quote(val: str) -> str:
+    return "'" + val.replace("'", "''") + "'"
+
+
+def _run_elevated_shell_commands(
+    commands: list[str],
+    *,
+    platform_name: str,
+) -> tuple[int, str]:
+    """Trigger native OS elevation (osascript on macOS, UAC on Windows) for privileged routing operations."""
+    if platform_name == "darwin":
+        joined = " && ".join(commands)
+        escaped = joined.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'do shell script "{escaped}" with administrator privileges'
+        res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=120.0)
+        out = "\n".join(p.strip() for p in (res.stdout, res.stderr) if p and p.strip())
+        return res.returncode, out
+    if platform_name == "win32":
+        ps_cmd = "; ".join(commands)
+        res = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                f"$p = Start-Process -FilePath 'powershell' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-Command',{_ps_quote(ps_cmd)}) -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120.0,
+        )
+        out = "\n".join(p.strip() for p in (res.stdout, res.stderr) if p and p.strip())
+        return res.returncode, out
+    return 1, "Elevation is only supported automatically on macOS and Windows; run with sudo on Linux."
+
+
+def start_routing_for_ui(
+    config: SkydivingConfig,
+    *,
+    config_path: str | Path | None = None,
+    platform_name: str | None = None,
+    elevate: bool = True,
+) -> dict[str, Any]:
+    """On-demand Start Routing from the Control Panel: prepare CA, start forwarder, apply hosts rules."""
+    plat = normalize_platform(platform_name)
+    _, ca_str = _effective_paths(config, plat)
+    ca_path_obj = _safe_expanduser(ca_str)
+    ca_res = ensure_local_ca(ca_path_obj, apply=True)
+    if ca_res.get("status") not in ("exists", "generated"):
+        return {"ok": False, "status": "ca_failed", "error": ca_res.get("error", "CA init failed"), "ca_cert": ca_res}
+
+    mgr = _make_manager(config, plat)
+    fwd_pid_file = default_forwarder_pid_file(config.routing.state_dir)
+    primary_target = config.server.target_hosts[0] if config.server.target_hosts else "chatgpt.com"
+
+    # Direct path when already elevated or elevation disabled (e.g. unit tests / root).
+    if not elevate or _is_elevated_process(plat):
+        forwarder_started = False
+        hosts_applied = False
+        rollback_commands: list[list[str]] = []
+        result: dict[str, Any] = {"ok": False, "action": "routing_start", "os_platform": plat, "ca_cert": ca_res}
+        try:
+            if plat in ("darwin", "linux"):
+                fwd_res = start_forwarder_daemon(
+                    listen_port=443,
+                    target_port=int(config.server.split_tls_port),
+                    pid_file=fwd_pid_file,
+                    restart=True,
+                    per_process_passthrough=(config.server.per_process_passthrough if plat == "darwin" else False),
+                    intercept_processes=config.server.intercept_process,
+                    upstream_host=primary_target,
+                )
+                result["forwarder"] = fwd_res
+                if not fwd_res.get("running"):
+                    raise RuntimeError(f"Port 443 forwarder failed to start: {fwd_res.get('error', fwd_res)}")
+                forwarder_started = True
+
+            apply_res = mgr.apply(dry_run=False, execute_platform_commands=False)
+            result["routes"] = apply_res
+            hosts_applied = True
+            plan_dict = apply_res.get("plan", {}) if isinstance(apply_res, dict) else {}
+            post_cmds = list(plan_dict.get("post_apply_commands", []))
+            rollback_commands = list(plan_dict.get("rollback_commands", []))
+            if post_cmds:
+                cmds_ok, cmd_results = _run_route_commands(post_cmds, stop_on_error=True)
+                result["post_apply_command_results"] = cmd_results
+                if not cmds_ok:
+                    failed = next((r for r in cmd_results if not r.get("ok")), {})
+                    raise RuntimeError(f"Route apply command failed: {failed.get('command')} ({failed.get('error', failed.get('status'))})")
+            result["ok"] = True
+            result["status"] = "routing_active"
+            return result
+        except Exception as exc:
+            result["status"] = "routing_start_failed"
+            result["error"] = str(exc)
+            if hosts_applied:
+                result["rollback"] = mgr.rollback(dry_run=False, execute_platform_commands=False)
+                result["auto_rolled_back"] = True
+                if rollback_commands:
+                    _run_route_commands(rollback_commands, stop_on_error=False)
+            if forwarder_started:
+                result["forwarder_stop"] = stop_forwarder(pid_file=fwd_pid_file)
+            return result
+
+    # On-demand OS elevation path for unprivileged desktop launches
+    src_root = str(Path(__file__).resolve().parents[1])
+    cfg_p = _safe_expanduser(config_path) if config_path else None
+    cfg_args = ["--config", str(cfg_p.resolve())] if (cfg_p is not None and _safe_path_is_file(cfg_p)) else []
+    if plat == "darwin":
+        uid = os.getuid()
+        gid = os.getgid()
+        real_user = os.environ.get("USER") or ""
+        py_bin = _sh_quote(sys.executable)
+        cfg_str = " ".join(_sh_quote(a) for a in cfg_args)
+        cfg_part = f" {cfg_str}" if cfg_str else ""
+        state_dir = str(_safe_expanduser(config.routing.state_dir).resolve())
+        ca_dir = str(ca_path_obj.resolve().parent)
+        repair = f"(for _d in {_sh_quote(state_dir)} {_sh_quote(ca_dir)}; do [ -e \"$_d\" ] && /usr/sbin/chown -R {uid}:{gid} \"$_d\" 2>/dev/null || true; done)"
+        cmds = [
+            f"export SUDO_UID={uid} SUDO_GID={gid} SKYDIVING_REAL_USER={_sh_quote(real_user)} PYTHONPATH={_sh_quote(src_root)}",
+            f"{py_bin} -m skydiving{cfg_part} routes apply --apply",
+            f"{py_bin} -m skydiving{cfg_part} forwarder start --listen-port 443 --target-port {int(config.server.split_tls_port)} --pid-file {_sh_quote(str(fwd_pid_file.resolve()))} --restart",
+            "(dscacheutil -flushcache || true)",
+            "(killall -HUP mDNSResponder || true)",
+            repair,
+        ]
+        rc, out = _run_elevated_shell_commands(cmds, platform_name=plat)
+    elif plat == "win32":
+        py_bin = _ps_quote(sys.executable)
+        cfg_part = " ".join(_ps_quote(a) for a in cfg_args)
+        args_str = f"-m skydiving {cfg_part} routes --platform win32 apply --apply".strip()
+        cmds = [
+            f"$env:PYTHONPATH = {_ps_quote(src_root)}",
+            f"& {py_bin} {args_str}",
+        ]
+        rc, out = _run_elevated_shell_commands(cmds, platform_name=plat)
+    else:
+        return {"ok": False, "status": "elevation_required", "error": "Root privileges are required to modify hosts and bind port 443. Run with sudo."}
+
+    if rc == 0:
+        return {"ok": True, "status": "routing_active", "os_platform": plat, "elevated": True, "ca_cert": ca_res}
+    return {"ok": False, "status": "routing_start_failed", "os_platform": plat, "elevated": True, "returncode": rc, "error": out or f"Elevation cancelled or failed (exit {rc})"}
+
+
+def stop_routing_for_ui(
+    config: SkydivingConfig,
+    *,
+    config_path: str | Path | None = None,
+    platform_name: str | None = None,
+    elevate: bool = True,
+) -> dict[str, Any]:
+    """On-demand Stop Routing from the Control Panel: stop forwarder and restore hosts byte-for-byte."""
+    plat = normalize_platform(platform_name)
+    mgr = _make_manager(config, plat)
+    fwd_pid_file = default_forwarder_pid_file(config.routing.state_dir)
+
+    if not elevate or _is_elevated_process(plat):
+        fwd_res = stop_forwarder(pid_file=fwd_pid_file)
+        rb = mgr.rollback(dry_run=False, execute_platform_commands=False)
+        rb_cmds = list(rb.get("rollback_commands", [])) if isinstance(rb, dict) else []
+        rb_cmd_results: list[dict[str, Any]] = []
+        if rb_cmds:
+            _, rb_cmd_results = _run_route_commands(rb_cmds, stop_on_error=False)
+        return {
+            "ok": True,
+            "action": "routing_stop",
+            "status": "routing_stopped",
+            "os_platform": plat,
+            "forwarder": fwd_res,
+            "rollback": rb,
+            "rollback_command_results": rb_cmd_results,
+        }
+
+    src_root = str(Path(__file__).resolve().parents[1])
+    cfg_p = _safe_expanduser(config_path) if config_path else None
+    cfg_args = ["--config", str(cfg_p.resolve())] if (cfg_p is not None and _safe_path_is_file(cfg_p)) else []
+    if plat == "darwin":
+        uid = os.getuid()
+        gid = os.getgid()
+        real_user = os.environ.get("USER") or ""
+        py_bin = _sh_quote(sys.executable)
+        cfg_str = " ".join(_sh_quote(a) for a in cfg_args)
+        cfg_part = f" {cfg_str}" if cfg_str else ""
+        state_dir = str(_safe_expanduser(config.routing.state_dir).resolve())
+        repair = f"([ -e {_sh_quote(state_dir)} ] && /usr/sbin/chown -R {uid}:{gid} {_sh_quote(state_dir)} 2>/dev/null || true)"
+        cmds = [
+            f"export SUDO_UID={uid} SUDO_GID={gid} SKYDIVING_REAL_USER={_sh_quote(real_user)} PYTHONPATH={_sh_quote(src_root)}",
+            f"({py_bin} -m skydiving{cfg_part} forwarder stop --pid-file {_sh_quote(str(fwd_pid_file.resolve()))} >/dev/null 2>&1 || true)",
+            f"{py_bin} -m skydiving{cfg_part} routes rollback --apply",
+            "(dscacheutil -flushcache || true)",
+            "(killall -HUP mDNSResponder || true)",
+            repair,
+        ]
+        rc, out = _run_elevated_shell_commands(cmds, platform_name=plat)
+    elif plat == "win32":
+        py_bin = _ps_quote(sys.executable)
+        cfg_part = " ".join(_ps_quote(a) for a in cfg_args)
+        args_str = f"-m skydiving {cfg_part} routes --platform win32 rollback --apply".strip()
+        cmds = [
+            f"$env:PYTHONPATH = {_ps_quote(src_root)}",
+            f"& {py_bin} {args_str}",
+        ]
+        rc, out = _run_elevated_shell_commands(cmds, platform_name=plat)
+    else:
+        return {"ok": False, "status": "elevation_required", "error": "Root privileges are required to restore hosts. Run with sudo."}
+
+    if rc == 0:
+        return {"ok": True, "status": "routing_stopped", "os_platform": plat, "elevated": True}
+    return {"ok": False, "status": "routing_stop_failed", "os_platform": plat, "elevated": True, "returncode": rc, "error": out or f"Elevation cancelled or failed (exit {rc})"}

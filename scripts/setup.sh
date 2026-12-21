@@ -50,4 +50,5 @@ if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "roo
   fi
 fi
 echo "==> Initialized $ROOT_DIR/state and $ROOT_DIR/logs/traces"
+echo "==> Tip: Launch the Control Panel anytime with scripts/Skydiving.command (or python3 -m skydiving)."
 echo "==> Note: macOS /etc/hosts, pfctl anchor, and Keychain CA trust are NOT modified by this script."

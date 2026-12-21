@@ -9,6 +9,6 @@ if command -v swiftc >/dev/null 2>&1; then
   fi
   exec "$BIN" "$ROOT_DIR"
 else
-  echo "swiftc not found; falling back to Skydiving Control Panel UI..."
-  exec python3 -m skydiving ui
+  echo "swiftc not found; falling back to primary launcher scripts/Skydiving.command..."
+  exec "$ROOT_DIR/scripts/Skydiving.command"
 fi

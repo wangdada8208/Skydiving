@@ -495,26 +495,31 @@ class TestWindowsPlatform(unittest.TestCase):
         self.assertIn("Get-Command py", ps1)
         # Aligned Windows config path (%APPDATA%\Skydiving)
         self.assertIn("$env:APPDATA", ps1)
-        # Elevated helper sets explicit PYTHONPATH
-        self.assertIn("Invoke-ElevatedPython", ps1)
+        # Explicit PYTHONPATH propagation for elevated commands
         self.assertIn("PYTHONPATH", ps1)
         # Shared version constant, no stale hardcoded 0.1.7
         self.assertIn("$script:TrayVersion", ps1)
         self.assertNotIn('"0.1.7"', ps1)
-        # All 6 voice presets and realtime key preservation
-        for preset in ("bailian_cn", "bailian_intl", "openai_realtime", "gemini_live", "openai_compat", "custom"):
-            self.assertIn(preset, ps1)
-        for key in ("realtime_preset", "realtime_transport", "realtime_host", "realtime_key_source"):
-            self.assertIn(key, ps1)
+        # Retired native settings form; replaced by async runspaces + Web Control Panel + skydiving update
+        self.assertNotIn("Show-SettingsDialog", ps1)
+        self.assertNotIn("$VoicePresetKeys", ps1)
+        self.assertNotIn("Build-VoicePresetUrl", ps1)
+        self.assertIn("[powershell]::Create()", ps1)
+        self.assertIn("BeginInvoke()", ps1)
+        self.assertIn("skydiving update --check", ps1)
+        self.assertIn("skydiving update --apply", ps1)
+        self.assertNotIn("explorer.exe", ps1)
         # Live status & Control Panel menu item
         self.assertIn("/healthz", ps1)
         self.assertIn("Open Control Panel", ps1)
 
-        # .cmd launchers fall back to py -3 / py
-        for cmd_name in ("Start_Skydiving.cmd", "Stop_Skydiving.cmd"):
+        # Primary and stop .cmd launchers fall back to py -3 / py; Start_Skydiving.cmd delegates to Skydiving.cmd
+        for cmd_name in ("Skydiving.cmd", "Stop_Skydiving.cmd"):
             cmd_txt = (scripts_dir / cmd_name).read_text(encoding="utf-8")
             self.assertIn("where py", cmd_txt)
             self.assertIn("PY_CMD", cmd_txt)
+        start_shim = (scripts_dir / "Start_Skydiving.cmd").read_text(encoding="utf-8")
+        self.assertIn("Skydiving.cmd", start_shim)
 
 
 if __name__ == "__main__":

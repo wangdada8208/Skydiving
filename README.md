@@ -9,27 +9,28 @@
 
 安装桥接依赖后可选择语音模式 `off`，让主模型根据文字和截图操作。使用前请确认模型提供方可以接收当前屏幕内容。参见[视觉上下文说明](docs/visual-context.md)。
 
-## 控制面板与状态栏小工具（免手改 TOML / `.env`）
+## 统一启动入口与控制面板（免提权打开，免手改 TOML / `.env`）
 
-- **跨平台本地设置面板（推荐，零依赖）**：
+每个操作系统现在只需记住**一个主启动入口**——默认以**非特权模式**启动本地控制面板，不会在打开时弹管理员授权框；仅当你在控制面板中点击「启动流量接管」或「安装/信任本地 CA」时才按需提权：
+
+- **macOS（主入口）**：双击 `scripts/Skydiving.command`
+- **Windows（主入口）**：双击 `Skydiving.cmd`（或源码目录内的 `scripts\Skydiving.cmd`）
+- **Linux / 命令行（主入口）**：
   ```bash
   export PYTHONPATH=src
-  python3 -m skydiving ui
+  python3 -m skydiving          # 等同于 python3 -m skydiving ui
   ```
-  自动启动本地 `127.0.0.1` 服务并打开浏览器 `http://127.0.0.1:8765/ui`，提供 3 个清晰分页：
+  自动初始化本地配置目录、启动 `127.0.0.1:8765` 控制面板（如已运行则直接复用）并打开浏览器 `http://127.0.0.1:8765/ui`，提供 3 个清晰分页：
   1. **文本模型**：切换服务商（OpenAI 兼容 / Anthropic / Gemini / DeepSeek / 通义千问 / Kimi / Ollama）、自动规范化 `Base URL`（自动补 `/v1` 或去重 `/chat/completions`）、以密码框写入本地 `.env`（POSIX 权限 `0600`，绝不回显明文、且阻止脱敏星号覆盖真密钥）、**在线拉取模型列表 + 可搜索下拉 + 手填自定义模型 ID**、可选双模型分工、**保存即热生效**与**一键测试文本模型**。
   2. **语音模型（Realtime / WebRTC / Live）**：小白 3 步引导 + 6 种预设（`OpenAI Realtime`、`OpenAI 兼容中转`、`Gemini Live`、`阿里云百炼 · 北京`、`阿里云百炼 · 新加坡`、`自定义端点`）、支持「复用主服务商密钥」或「独立配置语音密钥」、支持预设/在线拉取/手填语音模型、实时生成端点预览（保留 `?model=...` 不再误拼 `/realtime/sd`），以及与文本测试完全独立的**一键测试语音连接**（支持 HTTP WebRTC 探测与 RFC 6455 WebSocket 握手测试）。
-  3. **状态与运维**：查看运行指标、配置文件与 `.env` 路径、运行环境体检、回滚 `hosts`、检查/一键更新。
-- **Windows 系统托盘图标**：双击 `scripts\Start_Tray.cmd`（基于内置 PowerShell `NotifyIcon`，无需安装依赖）。
-- **macOS 菜单栏图标**：双击 `scripts/Skydiving_Tray.command`（自动用系统自带 `swiftc` 编译 `scripts/skydiving_menubar.swift`；无 `swiftc` 时自动回退到浏览器控制面板）。
+  3. **状态与运维（`#ops`）**：首次引导本地 CA 信任、一键启停流量接管（按需提权）、查看运行指标、配置文件与 `.env` 路径、运行端到端健康检查、回滚 `hosts`、检查/一键更新。
 
-## 一键启动 / 停止（双击即用）
+### 可选系统托盘与兼容入口
 
-不想手动逐条配置证书、`hosts` 和启动命令？直接双击对应平台启动器，或运行一条命令：
-
-- **macOS**：双击 `scripts/Start_Skydiving.command` 启动，双击 `scripts/Stop_Skydiving.command` 停止并自动回滚
-- **Windows**：双击 `scripts\Start_Skydiving.cmd` 启动，双击 `scripts\Stop_Skydiving.cmd` 停止并自动回滚
-- **命令行**：
+- **macOS 菜单栏伴侣（可选）**：双击 `scripts/Skydiving_Tray.command`（或使用发行版 `Skydiving.app`），精简顶部菜单并动态指示连接状态；点击「打开控制面板…」或 `Cmd+,` 直达统一 Web 控制面板。
+- **Windows 系统托盘伴侣（可选）**：双击 `scripts\Start_Tray.cmd`（后台异步状态探测，不阻塞托盘菜单，一键启动并接管仅需至多 1 次 UAC 授权；双击托盘图标直达统一 Web 控制面板）。
+- **旧版脚本兼容包装（Deprecated）**：`scripts/Start_Skydiving.command` 与 `scripts/Start_Skydiving.cmd` 现作为薄兼容包装转发至 `Skydiving.command` / `Skydiving.cmd`；`scripts/Stop_Skydiving.command` 与 `scripts/Stop_Skydiving.cmd` 仍可用于紧急停止并回滚。
+- **高级命令行运维**：
   ```bash
   export PYTHONPATH=src
   python3 -m skydiving up --dry-run   # 预览全部动作（不改动系统）

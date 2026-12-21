@@ -52,6 +52,15 @@ def read_env_file(path: Path) -> dict[str, str]:
     return _read_env_file(path)
 
 
+def _safe_path_is_file(raw_path: str | Path | None) -> bool:
+    if not raw_path:
+        return False
+    try:
+        return Path(raw_path).expanduser().is_file()
+    except (RuntimeError, OSError):
+        return False
+
+
 def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, prefix: str = ".skydiving.") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=str(path.parent))
@@ -308,6 +317,7 @@ def build_ui_state(
         "providers": providers_list,
         "config_path": str(config_path) if config_path else "",
         "env_path": str(env_path),
+        "ca_exists": _safe_path_is_file(cfg.routing.ca_cert_path),
         "trace": trace_stats,
         "connection_pool": pool_stats,
         "routing": route_status,
@@ -1842,6 +1852,22 @@ UI_HTML = r"""<!doctype html>
     <div class="card">
       <div class="card-head">
         <div>
+          <h2>流量接管与首次引导</h2>
+          <p>按需初始化本地目录与 Root CA 信任，并一键开启或停止流量接管（仅在接管或还原系统路由时请求管理员授权）。</p>
+        </div>
+        <span class="pill" id="routingControlPill"><span class="dot"></span><span>未接管</span></span>
+      </div>
+
+      <div class="actions" style="border-top:none;padding-top:0;">
+        <button class="btn" id="caTrustBtn" type="button">准备并信任本地 CA</button>
+        <button class="btn primary" id="startRoutingBtn" type="button">开启流量接管</button>
+        <button class="btn danger" id="stopRoutingBtn" type="button">停止并恢复网络</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
           <h2>维护与版本更新</h2>
           <p>刷新当前运行状态、安全还原 Hosts 接管，或检查并更新 Skydiving 版本。</p>
         </div>
@@ -2779,6 +2805,11 @@ function renderOpsPanel(s) {
 
   const routeActive = !!(s.routing && s.routing.has_managed_block);
   $("statRoute").textContent = routeActive ? "已开启本地接管" : "未接管（常规状态）";
+  if ($("routingControlPill")) {
+    setPill($("routingControlPill"), routeActive ? "ok" : "", routeActive ? "已开启接管" : "未接管");
+  }
+  if ($("startRoutingBtn")) $("startRoutingBtn").disabled = routeActive;
+  if ($("stopRoutingBtn")) $("stopRoutingBtn").disabled = !routeActive;
   $("statPoolHits").textContent = String((s.connection_pool && s.connection_pool.pool_hits) ?? 0);
   $("pathsHint").textContent = `配置文件：${s.config_path || "-"} ｜ 密钥文件：${s.env_path || "-"}`;
 }
@@ -2981,18 +3012,48 @@ async function api(path, opts) {
   return d;
 }
 
-/* Tab switching */
+/* Tab switching & URL hash/lang deep-linking */
 const TAB_IDS = ["text", "voice", "ops"];
-function switchTab(name) {
+function switchTab(name, updateHash = false) {
+  const target = TAB_IDS.includes(name) ? name : "text";
   TAB_IDS.forEach(t => {
     const btn = $("tab-" + t);
     const panel = $("panel-" + t);
-    const active = t === name;
+    const active = t === target;
     btn.setAttribute("aria-selected", active ? "true" : "false");
     panel.hidden = !active;
   });
+  if (updateHash && window.location.hash !== "#" + target) {
+    try { history.replaceState(null, "", "#" + target); } catch {}
+  }
 }
-TAB_IDS.forEach(t => $("tab-" + t).addEventListener("click", () => switchTab(t)));
+TAB_IDS.forEach(t => $("tab-" + t).addEventListener("click", () => switchTab(t, true)));
+
+function applyHashTab() {
+  const h = (window.location.hash || "").replace(/^#/, "").toLowerCase();
+  if (TAB_IDS.includes(h)) {
+    switchTab(h, false);
+    return h;
+  }
+  return null;
+}
+window.addEventListener("hashchange", () => applyHashTab());
+
+(function syncLangPreference() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const qLang = (params.get("lang") || "").toLowerCase();
+    if (qLang === "zh" || qLang === "en") {
+      localStorage.setItem("skydiving_lang", qLang);
+      document.documentElement.lang = qLang === "zh" ? "zh-CN" : "en";
+    } else {
+      const saved = localStorage.getItem("skydiving_lang");
+      if (saved === "zh" || saved === "en") {
+        document.documentElement.lang = saved === "zh" ? "zh-CN" : "en";
+      }
+    }
+  } catch {}
+})();
 
 /* Comboboxes */
 const primaryCombo = setupCombobox("primaryModel", "primaryModelList", () => lastFetchedModels.primary);
@@ -3596,7 +3657,102 @@ $("copyLogBtn").addEventListener("click", async () => {
   } catch { showToast("无法自动复制"); }
 });
 
-api("/skydiving/ui/api/state").then(s => renderState(s, "all")).catch(e => {
+if ($("caTrustBtn")) {
+  $("caTrustBtn").addEventListener("click", async () => {
+    await withButtonLoading($("caTrustBtn"), "准备并信任中…", async () => {
+      try {
+        const d = await api("/skydiving/ui/api/ca-trust", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scope: "user" }),
+        });
+        $("output").textContent = JSON.stringify(d, null, 2);
+        setOpsBanner("opsActionBanner", "ok", "本地 Root CA 已就绪并受系统信任", "证书校验通过，可以继续开启流量接管。");
+        showToast("本地 CA 已就绪并信任");
+        api("/skydiving/ui/api/state").then(s => renderState(s, "clean")).catch(() => {});
+      } catch (e) {
+        const p = e.payload || {};
+        $("output").textContent = JSON.stringify(p && Object.keys(p).length ? p : { error: e.message }, null, 2);
+        setOpsBanner("opsActionBanner", "warn", "本地 CA 信任未自动完成", p.error || e.message || "请在系统弹窗中确认信任，或查看下方技术详情。");
+        showToast("CA 信任未完成");
+      }
+    });
+  });
+}
+
+if ($("startRoutingBtn")) {
+  $("startRoutingBtn").addEventListener("click", async () => {
+    const ok = await confirmAction({
+      title: "确认开启流量接管？",
+      message: "将准备本地证书并请求一次系统管理员授权，以启用端口转发和 Hosts 接管。停止时可一键完整还原。",
+      confirmLabel: "开启接管",
+      cancelLabel: "取消",
+      danger: false,
+    });
+    if (!ok) return;
+    await withButtonLoading($("startRoutingBtn"), "开启中…", async () => {
+      try {
+        const d = await api("/skydiving/ui/api/routing/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        $("output").textContent = JSON.stringify(d, null, 2);
+        setOpsBanner("opsActionBanner", "ok", "流量接管已开启", "现在可以打开 ChatGPT / Skydive 使用自定义模型。");
+        showToast("流量接管已开启");
+        api("/skydiving/ui/api/state").then(s => renderState(s, "clean")).catch(() => {});
+      } catch (e) {
+        const p = e.payload || {};
+        $("output").textContent = JSON.stringify(p && Object.keys(p).length ? p : { error: e.message }, null, 2);
+        setOpsBanner("opsActionBanner", "danger", "开启流量接管未完成", p.error || e.message || "授权已取消或执行失败。");
+        showToast("开启流量接管失败");
+      }
+    }, () => {
+      if (appState) renderOpsPanel(appState);
+    });
+  });
+}
+
+if ($("stopRoutingBtn")) {
+  $("stopRoutingBtn").addEventListener("click", async () => {
+    const ok = await confirmAction({
+      title: "确认停止接管并恢复网络？",
+      message: "将停止端口转发并字节级还原系统 Hosts 文件。未保存的模型表单编辑不会被覆盖。",
+      confirmLabel: "停止并恢复",
+      cancelLabel: "取消",
+      danger: true,
+    });
+    if (!ok) return;
+    await withButtonLoading($("stopRoutingBtn"), "恢复中…", async () => {
+      try {
+        const d = await api("/skydiving/ui/api/routing/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        $("output").textContent = JSON.stringify(d, null, 2);
+        setOpsBanner("opsActionBanner", "ok", "已停止流量接管并恢复网络", "系统 Hosts 与端口转发规则已还原。");
+        showToast("已恢复网络设置");
+        api("/skydiving/ui/api/state").then(s => renderState(s, "clean")).catch(() => {});
+      } catch (e) {
+        const p = e.payload || {};
+        $("output").textContent = JSON.stringify(p && Object.keys(p).length ? p : { error: e.message }, null, 2);
+        setOpsBanner("opsActionBanner", "danger", "恢复网络未完成", p.error || e.message || "授权已取消或执行失败。");
+        showToast("恢复网络失败");
+      }
+    }, () => {
+      if (appState) renderOpsPanel(appState);
+    });
+  });
+}
+
+const initialHashTab = applyHashTab();
+api("/skydiving/ui/api/state").then(s => {
+  renderState(s, "all");
+  if (initialHashTab === "ops" && $("e2eCheckBtn")) {
+    $("e2eCheckBtn").click();
+  }
+}).catch(e => {
   $("output").textContent = "读取状态失败: " + e.message;
 });
 </script>

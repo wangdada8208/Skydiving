@@ -29,6 +29,7 @@ from .config import (
 )
 from .dns_bypass import detect_https_proxy, resolve_real_ips
 from .forwarder import default_forwarder_pid_file, forwarder_status, probe_tcp_port
+from .i18n import normalize_lang, t as _i18n_t
 from .platform_ops import (
     default_ca_cert_path, default_config_dir, default_hosts_file, default_state_dir,
     default_trace_dir, detect_skydive_install, is_admin, normalize_platform,
@@ -83,8 +84,60 @@ def _probe_tls_healthz(
         return {"tcp_open": True, "tls_ok": False, "ok": False, "error": redact_text(str(exc))}
 
 
-def _platform_remediation(plat: str, *, forward_port: int, tls_port: int) -> dict[str, str]:
+def _platform_remediation(plat: str, *, forward_port: int, tls_port: int, lang: str = "zh") -> dict[str, str]:
     """Return OS-appropriate remediation hints (never leaking macOS-only advice on Windows/Linux)."""
+    norm_lang = normalize_lang(lang)
+    if norm_lang == "en":
+        if plat == "win32":
+            return {
+                "ca_missing": "Run `skydiving ca-init` in PowerShell, or prepare the local CA from the Windows tray.",
+                "ca_invalid": "Back up the old certificate, run `skydiving ca-init`, then run `skydiving ca-trust --apply --scope user`.",
+                "leaf_missing": "Run `skydiving ca-init` or start the service to issue the domain certificate automatically.",
+                "leaf_invalid": "Run `skydiving ca-init` in PowerShell to re-issue the domain certificate.",
+                "ca_trust_fail": "Run `skydiving ca-trust --apply --scope user` (no admin required) or `skydiving ca-trust --apply --scope machine` as Administrator.",
+                "ca_trust_warn": "Ensure `certutil` is available and run `skydiving ca-trust --apply --scope user` in PowerShell.",
+                "hosts_warn": "Run `skydiving routes --platform win32 apply --apply` as Administrator to refresh target hosts.",
+                "hosts_fail": "Run `skydiving up --apply` or `skydiving routes --platform win32 apply --apply` as Administrator.",
+                "tls_fail": r"Check `%LOCALAPPDATA%\Skydiving\logs\service.log` for certificate or port conflicts.",
+                "tls_down": r"Start the service via `Skydiving.cmd` or `skydiving up --apply`, then check `%LOCALAPPDATA%\Skydiving\logs\service.log`.",
+                "fwd_occupied": f"Run `netstat -ano | findstr :{forward_port}` in PowerShell to find which process is using port {forward_port}.",
+                "fwd_tls_fail": f"Ensure the local TLS proxy (:{tls_port}) is running with a valid certificate.",
+                "fwd_down": "Run `skydiving up --apply` or enable traffic routing from the tray/Control Panel.",
+                "fwd_down_detail": f"127.0.0.1:{forward_port} is not listening; Windows requires Skydiving forwarding or portproxy to :{tls_port}.",
+            }
+        if plat == "linux":
+            return {
+                "ca_missing": "Run `skydiving ca-init` in a terminal to generate the local Root CA.",
+                "ca_invalid": "Back up the old certificate, run `skydiving ca-init`, then run `sudo skydiving ca-trust --apply`.",
+                "leaf_missing": "Run `skydiving ca-init` or start the service to issue the domain certificate.",
+                "leaf_invalid": "Run `skydiving ca-init` to re-issue the domain certificate.",
+                "ca_trust_fail": "Run `sudo skydiving ca-trust --apply` to install the local Root CA into the system trust store.",
+                "ca_trust_warn": "Ensure `openssl` and CA trust utilities are installed, then run `sudo skydiving ca-trust --apply`.",
+                "hosts_warn": "Run `sudo skydiving routes apply --apply` to refresh target hosts.",
+                "hosts_fail": "Run `sudo skydiving up --apply` or `sudo skydiving routes apply --apply` to enable Hosts routing.",
+                "tls_fail": "Check local service logs (e.g. `~/.local/state/skydiving/service.log` or `skydiving serve` output).",
+                "tls_down": "Run `skydiving serve` or `skydiving up --apply` and inspect service logs.",
+                "fwd_occupied": f"Run `ss -ltnp | grep :{forward_port}` to see which process is using port {forward_port}.",
+                "fwd_tls_fail": f"Ensure the local TLS proxy (:{tls_port}) is running with a valid certificate.",
+                "fwd_down": f"Run `sudo skydiving forwarder start --listen-port {forward_port} --target-port {tls_port}` or `sudo skydiving up --apply`.",
+                "fwd_down_detail": f"127.0.0.1:{forward_port} is not listening; start the Skydiving local port forwarder.",
+            }
+        return {
+            "ca_missing": "Click Prepare & Trust Local CA in the Control Panel/menu bar or run `skydiving ca-init`.",
+            "ca_invalid": "Back up the old certificate, regenerate the local CA, and trust it in macOS Keychain.",
+            "leaf_missing": "Click Prepare & Trust Local CA or start the service to issue the domain certificate.",
+            "leaf_invalid": "Run `skydiving ca-init` to re-issue the domain certificate.",
+            "ca_trust_fail": "Click Prepare & Trust Local CA or Connect & Route Traffic in the menu bar (or run `sudo skydiving ca-trust --apply`).",
+            "ca_trust_warn": "Ensure macOS `security` is available and the local Root CA is set to Always Trust.",
+            "hosts_warn": "Click Connect & Route Traffic in the menu bar to refresh target hosts.",
+            "hosts_fail": "Click Connect & Route Traffic in the menu bar or run `skydiving up --apply`.",
+            "tls_fail": "Check `~/Library/Logs/Skydiving/service.log` for certificate or port conflicts.",
+            "tls_down": "Start the local service from the menu bar and check `~/Library/Logs/Skydiving/service.log`.",
+            "fwd_occupied": f"Run `sudo lsof -nP -iTCP:{forward_port} -sTCP:LISTEN` to see which process is using port {forward_port}.",
+            "fwd_tls_fail": f"Ensure the local TLS proxy (:{tls_port}) is running with a valid certificate.",
+            "fwd_down": "Click Connect & Route Traffic in the menu bar or run `skydiving up --apply`.",
+            "fwd_down_detail": f"Start the Skydiving loopback forwarder listening on 127.0.0.1:{forward_port}.",
+        }
     if plat == "win32":
         return {
             "ca_missing": "在 PowerShell 运行 `skydiving ca-init`，或在 Windows 托盘中初始化本地证书。",
@@ -148,8 +201,11 @@ def run_skydive_e2e_check(
     config_path: str | Path | None = None,
     dns_servers: list[tuple[str, int]] | list[str] | None = None,
     allow_doh: bool = True,
+    lang: str = "zh",
 ) -> dict[str, Any]:
     """Run live full-chain Skydive diagnostics covering every hop without leaking secrets."""
+    norm_lang = normalize_lang(lang)
+    tr = lambda key, **kw: _i18n_t(f"diagnostics.{key}", norm_lang, **kw)
     plat = normalize_platform(platform_name)
     is_win = plat == "win32"
     if env is None:
@@ -163,7 +219,7 @@ def run_skydive_e2e_check(
     host = (target_host or (config.server.target_hosts[0] if config.server.target_hosts else "chatgpt.com")).strip().lower().rstrip(".")
     leaf_p = ca_p.parent / f"{host}.pem"
     tls_port = config.server.split_tls_port
-    hints = _platform_remediation(plat, forward_port=forward_port, tls_port=tls_port)
+    hints = _platform_remediation(plat, forward_port=forward_port, tls_port=tls_port, lang=norm_lang)
 
     checks: list[dict[str, Any]] = []
 
@@ -180,30 +236,31 @@ def run_skydive_e2e_check(
     # 1. Local Root CA cert
     ca_info = inspect_ca_cert(ca_p)
     if not ca_info.get("exists"):
-        _add("ca_cert", "本地根证书", "fail", "尚未生成本地安全证书", detail=str(ca_p), hint=hints["ca_missing"])
+        _add("ca_cert", tr("ca_cert_label"), "fail", tr("ca_cert_missing"), detail=str(ca_p), hint=hints["ca_missing"])
     elif ca_info.get("apple_tls_ok"):
-        _add("ca_cert", "本地根证书", "pass", "本地根证书有效且格式合规", detail=f"算法: {ca_info.get('signature_algorithm', 'SHA-256')} v{ca_info.get('version')} | 路径: {ca_p} | 到期: {ca_info.get('not_after')}")
+        _add("ca_cert", tr("ca_cert_label"), "pass", tr("ca_cert_ok"), detail=f"{ca_info.get('signature_algorithm', 'SHA-256')} v{ca_info.get('version')} | {ca_p} | exp={ca_info.get('not_after')}")
     else:
-        _add("ca_cert", "本地根证书", "fail", "本地根证书存在，但格式未通过安全校验", detail="; ".join(ca_info.get("issues", [])), hint=hints["ca_invalid"])
+        _add("ca_cert", tr("ca_cert_label"), "fail", tr("ca_cert_invalid"), detail="; ".join(ca_info.get("issues", [])), hint=hints["ca_invalid"])
 
     # 2. Leaf cert (SAN / EKU / SHA-256 / <=398d / chain)
     leaf_info = inspect_leaf_cert(leaf_p, expected_host=host)
     chain_ok = verify_cert_chain(leaf_p, ca_p) if (leaf_p.is_file() and ca_p.is_file()) else False
+    leaf_lbl = tr("leaf_cert_label", host=host)
     if not leaf_info.get("exists"):
-        _add("leaf_cert", f"域名安全证书（{host}）", "fail", "尚未生成域名证书", detail=str(leaf_p), hint=hints["leaf_missing"])
+        _add("leaf_cert", leaf_lbl, "fail", tr("leaf_cert_missing"), detail=str(leaf_p), hint=hints["leaf_missing"])
     elif leaf_info.get("apple_tls_ok") and chain_ok:
         _add(
             "leaf_cert",
-            f"域名安全证书（{host}）",
+            leaf_lbl,
             "pass",
-            f"证书有效且由本地根证书签发（有效期 {leaf_info.get('validity_days')} 天）",
-            detail=f"SAN: {', '.join(leaf_info.get('san_dns', []))} | EKU/SHA-256 OK | 到期: {leaf_info.get('not_after')}",
+            tr("leaf_cert_ok", days=leaf_info.get("validity_days")),
+            detail=f"SAN: {', '.join(leaf_info.get('san_dns', []))} | EKU/SHA-256 OK | exp={leaf_info.get('not_after')}",
         )
     else:
         issues = list(leaf_info.get("issues", []))
         if not chain_ok:
-            issues.append("域名证书无法验证至当前本地根证书")
-        _add("leaf_cert", f"域名安全证书（{host}）", "fail", "域名证书不符合安全校验要求", detail="; ".join(issues), hint=hints["leaf_invalid"])
+            issues.append(tr("leaf_chain_fail"))
+        _add("leaf_cert", leaf_lbl, "fail", tr("leaf_cert_invalid"), detail="; ".join(issues), hint=hints["leaf_invalid"])
 
     # 3. OS trust store check
     trust_target = leaf_p if leaf_p.is_file() else ca_p
@@ -213,18 +270,18 @@ def run_skydive_e2e_check(
         platform_name=plat,
     )
     if trust.get("trusted") is True:
-        _add("ca_trust", "系统证书信任", "pass", "系统已信任本地安全证书", detail=trust.get("detail", ""))
+        _add("ca_trust", tr("ca_trust_label"), "pass", tr("ca_trust_ok"), detail=trust.get("detail", ""))
     elif trust.get("trusted") is False:
         _add(
             "ca_trust",
-            "系统证书信任",
+            tr("ca_trust_label"),
             "fail",
-            "系统尚未信任本地证书（桌面客户端连接会被拒绝）",
+            tr("ca_trust_fail"),
             detail=trust.get("detail") or trust.get("reason", ""),
             hint=hints["ca_trust_fail"],
         )
     else:
-        _add("ca_trust", "系统证书信任", "warn", f"未能完成系统信任校验（{plat}）", detail=trust.get("reason", ""), hint=hints["ca_trust_warn"])
+        _add("ca_trust", tr("ca_trust_label"), "warn", tr("ca_trust_warn", plat=plat), detail=trust.get("reason", ""), hint=hints["ca_trust_warn"])
 
     # 4. Hosts takeover
     mgr = TransactionalRouteManager(
@@ -238,35 +295,37 @@ def run_skydive_e2e_check(
     hosts_text = hosts_p.read_text(encoding="utf-8", errors="replace") if hosts_p.is_file() else ""
     host_mapped = rt_status.get("has_managed_block") and (f"127.0.0.1 {host}" in hosts_text)
     if host_mapped:
-        _add("hosts_route", "本地域名接管（Hosts）", "pass", f"已将 {host} 流量引导至本机 Skydiving", detail=f"{hosts_str} | journal={rt_status.get('journal_state')}")
+        _add("hosts_route", tr("hosts_label"), "pass", tr("hosts_ok", host=host), detail=f"{hosts_str} | journal={rt_status.get('journal_state')}")
     elif rt_status.get("has_managed_block"):
-        _add("hosts_route", "本地域名接管（Hosts）", "warn", f"已启用接管规则，但缺少目标域名 {host}", detail=hosts_str, hint=hints["hosts_warn"])
+        _add("hosts_route", tr("hosts_label"), "warn", tr("hosts_warn", host=host), detail=hosts_str, hint=hints["hosts_warn"])
     else:
-        _add("hosts_route", "本地域名接管（Hosts）", "fail", "尚未开启本地域名接管", detail=hosts_str, hint=hints["hosts_fail"])
+        _add("hosts_route", tr("hosts_label"), "fail", tr("hosts_fail"), detail=hosts_str, hint=hints["hosts_fail"])
 
     # 5. Local TLS proxy (:8443) live handshake
     tls_probe = _probe_tls_healthz("127.0.0.1", tls_port, host, ca_p if ca_p.is_file() else None)
+    tls_lbl = tr("tls_label", port=tls_port)
     if tls_probe["ok"]:
-        _add("split_tls_port", f"本地代理服务（:{tls_port}）", "pass", "本地加密代理运行正常且响应健康检查", detail=f"127.0.0.1:{tls_port} | protocol={tls_probe.get('protocol')}")
+        _add("split_tls_port", tls_lbl, "pass", tr("tls_ok"), detail=f"127.0.0.1:{tls_port} | protocol={tls_probe.get('protocol')}")
     elif tls_probe["tcp_open"]:
-        _add("split_tls_port", f"本地代理服务（:{tls_port}）", "fail", "端口已开启，但安全握手或服务响应异常", detail=tls_probe.get("error", ""), hint=hints["tls_fail"])
+        _add("split_tls_port", tls_lbl, "fail", tr("tls_handshake_fail"), detail=tls_probe.get("error", ""), hint=hints["tls_fail"])
     else:
-        _add("split_tls_port", f"本地代理服务（:{tls_port}）", "fail", f"本地代理服务未启动（端口 {tls_port} 未监听）", detail=tls_probe.get("error", ""), hint=hints["tls_down"])
+        _add("split_tls_port", tls_lbl, "fail", tr("tls_down", port=tls_port), detail=tls_probe.get("error", ""), hint=hints["tls_down"])
 
     # 6. 443 -> 8443 loopback forwarder + live TLS handshake
     fwd_pid_file = default_forwarder_pid_file(config.routing.state_dir)
     fwd_stat = forwarder_status(pid_file=fwd_pid_file, listen_port=forward_port, target_port=tls_port)
     fwd_probe = _probe_tls_healthz("127.0.0.1", forward_port, host, ca_p if ca_p.is_file() else None)
+    fwd_lbl = tr("fwd_label", forward_port=forward_port, tls_port=tls_port)
     if fwd_probe["ok"]:
         v6_note = "IPv4+IPv6" if fwd_stat.get("port_open_v6") else "IPv4"
-        pid_note = f"PID {fwd_stat['pid']}" if fwd_stat.get("running") else "外部/系统转发"
-        _add("port_443_forward", f"本地端口转发（:{forward_port} -> :{tls_port}）", "pass", "443 入口连接实测正常", detail=f"{v6_note} · {pid_note} | protocol={fwd_probe.get('protocol')}")
+        pid_note = f"PID {fwd_stat['pid']}" if fwd_stat.get("running") else ("external/system" if norm_lang == "en" else "外部/系统转发")
+        _add("port_443_forward", fwd_lbl, "pass", tr("fwd_ok", forward_port=forward_port), detail=f"{v6_note} · {pid_note} | protocol={fwd_probe.get('protocol')}")
     elif fwd_probe["tcp_open"] and not fwd_stat.get("running"):
-        _add("port_443_forward", f"本地端口转发（:{forward_port} -> :{tls_port}）", "fail", f"端口 {forward_port} 被其他程序占用或转发异常", detail=fwd_probe.get("error", ""), hint=hints["fwd_occupied"])
+        _add("port_443_forward", fwd_lbl, "fail", tr("fwd_occupied", forward_port=forward_port), detail=fwd_probe.get("error", ""), hint=hints["fwd_occupied"])
     elif fwd_probe["tcp_open"]:
-        _add("port_443_forward", f"本地端口转发（:{forward_port} -> :{tls_port}）", "fail", "端口转发已运行，但后端安全握手失败", detail=f"PID {fwd_stat.get('pid')} | {fwd_probe.get('error', '')}", hint=hints["fwd_tls_fail"])
+        _add("port_443_forward", fwd_lbl, "fail", tr("fwd_tls_fail"), detail=f"PID {fwd_stat.get('pid')} | {fwd_probe.get('error', '')}", hint=hints["fwd_tls_fail"])
     else:
-        _add("port_443_forward", f"本地端口转发（:{forward_port} -> :{tls_port}）", "fail", f"本机 {forward_port} 端口未监听（桌面客户端会提示无法连接）", detail=hints["fwd_down_detail"], hint=hints["fwd_down"])
+        _add("port_443_forward", fwd_lbl, "fail", tr("fwd_down", forward_port=forward_port), detail=hints["fwd_down_detail"], hint=hints["fwd_down"])
 
     # 7. Real upstream DNS bypass & proxy detection
     self_ports = (config.server.socks5_port, config.server.split_tls_port)
@@ -281,14 +340,15 @@ def run_skydive_e2e_check(
         platform_name=plat,
         proxy=proxy,
     )
-    proxy_desc = f"{proxy[0]}://{proxy[1]}:{proxy[2]}" if proxy else "未检测到系统代理"
+    proxy_desc = f"{proxy[0]}://{proxy[1]}:{proxy[2]}" if proxy else tr("dns_no_proxy")
+    dns_lbl = tr("dns_label", host=host)
     if real_ips:
-        via_note = "（已通过系统代理）" if (proxy and allow_doh) else ""
-        _add("upstream_dns_bypass", f"上游网络解析（{host}）", "pass", f"已获取真实服务器地址 {real_ips[0]}{via_note}", detail=f"候选公网 IP: {', '.join(real_ips[:4])} | 代理: {proxy_desc} | DoH={'on' if allow_doh else 'off'}")
+        via_note = tr("dns_via_proxy") if (proxy and allow_doh) else ""
+        _add("upstream_dns_bypass", dns_lbl, "pass", tr("dns_ok", ip=real_ips[0], via_note=via_note), detail=f"IPs: {', '.join(real_ips[:4])} | proxy={proxy_desc} | DoH={'on' if allow_doh else 'off'}")
     elif proxy:
-        _add("upstream_dns_bypass", f"上游网络解析（{host}）", "warn", f"未直接获取到公网地址，将尝试经由系统代理 {proxy_desc} 访问", detail=f"已拒绝缓存 198.18.0.0/15 Fake-IP 与私网地址；代理={proxy_desc}；建议确保加密 DNS (DoH) 可经代理解析真实公网 IP。", hint="请确认系统代理网络正常，或在环境变量中指定 SKYDIVING_UPSTREAM_IP。")
+        _add("upstream_dns_bypass", dns_lbl, "warn", tr("dns_warn", proxy=proxy_desc), detail=f"proxy={proxy_desc} | DoH={'on' if allow_doh else 'off'}", hint=tr("dns_warn_hint"))
     else:
-        _add("upstream_dns_bypass", f"上游网络解析（{host}）", "fail", "无法解析真实服务器公网地址，且未检测到可用系统代理", detail="已拒绝 198.18.0.0/15 Fake-IP 与私网地址以防回环，非拦截请求将返回 502。", hint="请检查网络或加密 DNS 连通性，或配置 HTTPS_PROXY / SKYDIVING_UPSTREAM_IP。")
+        _add("upstream_dns_bypass", dns_lbl, "fail", tr("dns_fail"), detail=f"DoH={'on' if allow_doh else 'off'}", hint=tr("dns_fail_hint"))
 
     # 8. Primary text model config (secret-free)
     p_slot = config.dual_model.primary
@@ -297,13 +357,13 @@ def run_skydive_e2e_check(
     p_base_url = slot_base_url(config, p_slot)
     p_has_key = p_prov.has_api_key(env_map, override_env=p_slot.api_key_env_override)
     if p_has_key and not is_placeholder_model(p_slot.model) and not is_placeholder_url(p_base_url):
-        _add("primary_model", "主文本模型", "pass", f"已就绪：{p_slot.provider} / {p_slot.model}", detail=f"base_url={p_base_url} | env={p_key_env or '无需密钥'}")
+        _add("primary_model", tr("primary_label"), "pass", tr("primary_ok", provider=p_slot.provider, model=p_slot.model), detail=f"base_url={p_base_url} | env={p_key_env or 'none'}")
     elif not p_has_key:
-        _add("primary_model", "主文本模型", "fail", f"尚未配置 {p_slot.provider} 的有效 API Key", detail=f"model={p_slot.model} | env={p_key_env}", hint="请在「文本模型」页粘贴真实 API Key 并保存，再用「测试文本模型」验证。")
+        _add("primary_model", tr("primary_label"), "fail", tr("primary_no_key", provider=p_slot.provider), detail=f"model={p_slot.model} | env={p_key_env}", hint=tr("primary_no_key_hint"))
     elif is_placeholder_url(p_base_url):
-        _add("primary_model", "主文本模型", "fail", "接口地址仍为默认示例地址，尚未填写", detail=f"provider={p_slot.provider} | base_url={p_base_url}", hint="请在「文本模型」页选择内置服务商或填写真实接口地址。")
+        _add("primary_model", tr("primary_label"), "fail", tr("primary_placeholder_url"), detail=f"provider={p_slot.provider} | base_url={p_base_url}", hint=tr("primary_placeholder_url_hint"))
     else:
-        _add("primary_model", "主文本模型", "warn", f"模型名称仍为示例占位值：{p_slot.model}", detail=f"provider={p_slot.provider}", hint="请在「文本模型」页选择或输入真实模型 ID。")
+        _add("primary_model", tr("primary_label"), "warn", tr("primary_placeholder_model", model=p_slot.model), detail=f"provider={p_slot.provider}", hint=tr("primary_placeholder_model_hint"))
 
     # 9. Realtime voice model config (secret-free)
     rt_url = (config.realtime.upstream_url or "").strip()
@@ -311,10 +371,12 @@ def run_skydive_e2e_check(
     rt_dialect = resolve_realtime_dialect(rt_url, preset=config.realtime.preset, dialect=config.realtime.dialect) if rt_url else "passthrough"
     bridge_caps = probe_bridge_capabilities(config_path, platform_name=plat, env=env_map)
     bridge_ok = bool(bridge_caps.get("available"))
+    voice_lbl = tr("voice_label")
+    fallback_model_txt = config.realtime.model or ("configured" if norm_lang == "en" else "已配端点")
     if config.realtime.voice_mode == "off":
-        _add("voice_model", "实时语音模式", "warn", "语音模式已关闭（当前仅使用文本与画面模式）", hint="如需实时语音通话，请在「语音模型」页切换为自动或 WebRTC 直连。")
+        _add("voice_model", voice_lbl, "warn", tr("voice_off"), hint=tr("voice_off_hint"))
     elif not rt_url:
-        _add("voice_model", "实时语音模式", "fail", "未配置实时语音地址（客户端会提示无法启动语音）", detail=f"voice_mode={config.realtime.voice_mode}", hint="请在「语音模型」页选择语音服务预设，或将语音模式切换为「关闭（仅文本）」。")
+        _add("voice_model", voice_lbl, "fail", tr("voice_no_url"), detail=f"voice_mode={config.realtime.voice_mode}", hint=tr("voice_no_url_hint"))
     else:
         scheme = urllib.parse.urlsplit(rt_url).scheme.lower()
         is_local = (urllib.parse.urlsplit(rt_url).hostname or "") in ("127.0.0.1", "localhost", "::1")
@@ -322,35 +384,35 @@ def run_skydive_e2e_check(
             if bridge_ok and bridge_caps.get("websockets_available"):
                 _add(
                     "voice_model",
-                    "实时语音模式",
+                    voice_lbl,
                     "pass",
-                    f"内置语音桥接已就绪（{config.realtime.model or '已配端点'}）",
+                    tr("voice_bridge_ready", model=fallback_model_txt),
                     detail=f"skydive-events <-> WS | bridge_mode={bridge_caps.get('mode')} | aiortc={bridge_caps.get('aiortc_version')} | key_source={rt_source}",
                 )
             else:
-                _add("voice_model", "实时语音模式", "warn", f"已配置 WebSocket 语音地址，但尚未启用内置语音桥接（{config.realtime.model or '未填模型'}）", detail=f"key_source={rt_source} | key_configured={bool(rt_active_val)} | bridge={bridge_caps.get('mode')}", hint="在控制面板「语音模型」页点击「启用内置语音桥接」，或在终端运行 `skydiving bridge-setup`。")
+                _add("voice_model", voice_lbl, "warn", tr("voice_ws_no_bridge", model=config.realtime.model or ("unset" if norm_lang == "en" else "未填模型")), detail=f"key_source={rt_source} | key_configured={bool(rt_active_val)} | bridge={bridge_caps.get('mode')}", hint=tr("voice_ws_no_bridge_hint"))
         elif not rt_active_val and not is_local:
-            _add("voice_model", "实时语音模式", "fail", f"已填写语音地址，但缺少有效密钥（{rt_active_env}）", detail=f"model={config.realtime.model}", hint="请在「语音模型」页选择复用主密钥或填写独立语音密钥。")
+            _add("voice_model", voice_lbl, "fail", tr("voice_no_key", env=rt_active_env), detail=f"model={config.realtime.model}", hint=tr("voice_no_key_hint"))
         elif rt_dialect in ("openai_webrtc", "bailian_webrtc"):
             if bridge_ok:
                 _add(
                     "voice_model",
-                    "实时语音模式",
+                    voice_lbl,
                     "pass",
-                    f"内置语音桥接已就绪（{config.realtime.model or '已配端点'}）",
+                    tr("voice_bridge_ready", model=fallback_model_txt),
                     detail=f"skydive-events <-> {rt_dialect} | bridge_mode={bridge_caps.get('mode')} | aiortc={bridge_caps.get('aiortc_version')} | key_source={rt_source}",
                 )
             else:
                 _add(
                     "voice_model",
-                    "实时语音模式",
+                    voice_lbl,
                     "warn",
-                    f"已配置语音服务，但需要启用内置语音桥接才能兼容 Skydive（{config.realtime.model or '已配端点'}）",
+                    tr("voice_needs_bridge", model=fallback_model_txt),
                     detail=f"preset={config.realtime.preset or 'custom'} | dialect={rt_dialect} (oai-events vs skydive-events DataChannel id=0 / session.created) | key_source={rt_source} | bridge=unavailable",
-                    hint="该语音服务使用 oai-events，而 Skydive 需要 skydive-events。请在「语音模型」页点击「启用内置语音桥接」（或运行 `skydiving bridge-setup`），也可改用「Skydive / SkyBridge Agent Server」预设。",
+                    hint=tr("voice_needs_bridge_hint"),
                 )
         else:
-            _add("voice_model", "实时语音模式", "pass", f"实时语音已就绪（{config.realtime.model or '直连模式'}）", detail=f"preset={config.realtime.preset or 'custom'} | dialect={rt_dialect} | key_source={rt_source}")
+            _add("voice_model", voice_lbl, "pass", tr("voice_direct_ready", model=config.realtime.model or ("direct" if norm_lang == "en" else "直连模式")), detail=f"preset={config.realtime.preset or 'custom'} | dialect={rt_dialect} | key_source={rt_source}")
 
     fail_count = sum(1 for c in checks if c["status"] == "fail")
     warn_count = sum(1 for c in checks if c["status"] == "warn")
@@ -358,6 +420,7 @@ def run_skydive_e2e_check(
     overall = "fail" if fail_count else ("warn" if warn_count else "pass")
     return {
         "overall": overall,
+        "lang": norm_lang,
         "summary": {
             "pass": pass_count,
             "warn": warn_count,

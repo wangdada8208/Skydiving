@@ -12,7 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .config import (
@@ -30,6 +30,7 @@ from .config import (
     slot_base_url,
 )
 from .doctor import run_doctor, run_skydive_e2e_check
+from .i18n import resolve_request_lang, save_language, t as i18n_t
 from .skydive_bridge import probe_bridge_capabilities, setup_bridge_venv
 from .providers import (
     DEFAULT_CONNECTION_POOL,
@@ -54,6 +55,7 @@ from .ui import (
     apply_ui_config_update,
     build_ui_state,
     is_loopback_origin,
+    render_ui_html,
 )
 from .updater import apply_update, check_update
 
@@ -194,7 +196,7 @@ def create_server(
         with state_lock:
             return _refresh_env_locked()
 
-    def _ui_state(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _ui_state(extra: dict[str, Any] | None = None, *, lang: str = "zh") -> dict[str, Any]:
         reload_config()
         live_env = effective_env()
         st = build_ui_state(
@@ -205,6 +207,7 @@ def create_server(
             route_status=route_mgr.status(),
             env_override=live_env,
             config_path=cfg_file,
+            lang=lang,
         )
         if extra:
             st.update(extra)
@@ -248,14 +251,29 @@ def create_server(
             if config.server.json_logs:
                 print(json.dumps({"http": format % args}))
 
+        def _request_lang(self, body: dict[str, Any] | None = None) -> str:
+            q_lang: str | None = None
+            if "?" in self.path:
+                qs = parse_qs(self.path.split("?", 1)[1], keep_blank_values=False)
+                vals = qs.get("lang")
+                if vals:
+                    q_lang = vals[0]
+            b_lang = str(body.get("lang") or body.get("language") or "").strip() if isinstance(body, dict) else None
+            return resolve_request_lang(
+                query_lang=q_lang,
+                body_lang=b_lang,
+                accept_language=self.headers.get("Accept-Language"),
+            )
+
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path in ("/", "/ui"):
-                self._send(200, _UI_BYTES, ct=_HTML_CT)
+                lang = self._request_lang()
+                self._send(200, render_ui_html(lang).encode("utf-8"), ct=_HTML_CT)
             elif path == "/favicon.ico":
                 self._send(204, b"", ct="image/x-icon")
             elif path == "/skydiving/ui/api/state":
-                self._send_json(200, _ui_state())
+                self._send_json(200, _ui_state(lang=self._request_lang()))
             elif path == "/skydiving/ui/api/update":
                 self._send_json(200, check_update())
             elif path in ("/healthz", "/livez"):
@@ -320,12 +338,20 @@ def create_server(
                 return
             try:
                 body = self._read_json_body()
+                req_lang = self._request_lang(body)
+                if path == "/skydiving/ui/api/prefs":
+                    raw_lang = str(body.get("language") or body.get("lang") or "").strip().lower()
+                    saved = save_language(raw_lang)
+                    self._send_json(200, {"ok": True, "language": saved})
+                    return
                 if path == "/skydiving/ui/api/config":
                     with state_lock:
                         _refresh_env_locked()
-                        warnings = apply_ui_config_update(config, body, config_path=cfg_file, env_path=env_file)
+                        warnings = apply_ui_config_update(
+                            config, body, config_path=cfg_file, env_path=env_file, lang=req_lang
+                        )
                         _sync_after_save_locked()
-                    self._send_json(200, _ui_state({"save_warnings": warnings}))
+                    self._send_json(200, _ui_state({"save_warnings": warnings}, lang=req_lang))
                 elif path == "/skydiving/ui/api/models":
                     reload_config()
                     live_env = effective_env()
@@ -333,7 +359,7 @@ def create_server(
                     slot = config.dual_model.secondary if role == "secondary" else config.dual_model.primary
                     prov_name = str(body.get("provider", slot.provider)).strip()
                     if prov_name not in config.providers:
-                        raise ValueError(f"未知提供商: '{prov_name}'")
+                        raise ValueError(i18n_t("backend.unknown_provider", req_lang, provider=prov_name))
                     prov = config.providers[prov_name]
                     base_url_ov = str(body.get("base_url") or "").strip()
                     if not base_url_ov and prov_name == slot.provider:
@@ -347,8 +373,8 @@ def create_server(
                     if prov.api_key_env and not api_key and prov.kind != "ollama":
                         target_env = (slot.api_key_env_override if prov_name == slot.provider else "") or prov.api_key_env
                         self._send_json(400, {
-                            "error": f"尚未配置 {target_env} 密钥，无法拉取在线模型列表。",
-                            "hint": "请先在「API Key」框粘贴真实密钥（不必先保存），或保存后再拉取。",
+                            "error": i18n_t("backend.missing_api_key_for_models", req_lang, env=target_env),
+                            "hint": i18n_t("backend.missing_api_key_for_models_hint", req_lang),
                         })
                         return
                     try:
@@ -417,7 +443,11 @@ def create_server(
 
                     is_local_fetch = bool(fetch_base and urlsplit(fetch_base).hostname in ("127.0.0.1", "localhost", "::1"))
                     if not fetch_base or (not api_key and not is_local_fetch):
-                        note = "当前未填写密钥或中转地址，先展示预设推荐模型。" if not api_key else "先展示预设推荐模型。"
+                        note = (
+                            i18n_t("backend.voice_models_preset_note_no_key", req_lang)
+                            if not api_key
+                            else i18n_t("backend.voice_models_preset_note", req_lang)
+                        )
                         self._send_json(200, {
                             "ok": True,
                             "source": "preset",
@@ -454,7 +484,7 @@ def create_server(
                             "error_code": exc.error_code,
                             "status_code": exc.status_code,
                             "source_url": exc.source_url,
-                            "hint": exc.hint + ("（也可直接手填或在预设列表中选择模型）" if preset_models else ""),
+                            "hint": exc.hint + (i18n_t("backend.voice_models_manual_hint", req_lang) if preset_models else ""),
                             "raw_detail": exc.raw_detail,
                         })
                 elif path == "/skydiving/ui/api/test-model":
@@ -462,7 +492,7 @@ def create_server(
                     live_env = effective_env()
                     prov_name = str(body.get("provider", config.dual_model.primary.provider)).strip()
                     if prov_name not in config.providers:
-                        raise ValueError(f"未知提供商: '{prov_name}'")
+                        raise ValueError(i18n_t("backend.unknown_provider", req_lang, provider=prov_name))
                     prov = config.providers[prov_name]
                     base_url_ov = str(body.get("base_url") or "").strip()
                     if not base_url_ov and prov_name == config.dual_model.primary.provider:
@@ -513,6 +543,7 @@ def create_server(
                         forward_port=fwd_port,
                         env=live_env,
                         config_path=cfg_file if config_path else None,
+                        lang=req_lang,
                     ))
                 elif path == "/skydiving/ui/api/bridge-setup":
                     reload_config()

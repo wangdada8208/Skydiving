@@ -196,6 +196,32 @@ private func detectDefaultLanguage() -> String {
     return pref.hasPrefix("zh") ? "zh" : "en"
 }
 
+private func loadSharedCatalog(appRoot: String) -> [String: [String: String]] {
+    let url = URL(fileURLWithPath: appRoot)
+        .appendingPathComponent("src")
+        .appendingPathComponent("skydiving")
+        .appendingPathComponent("i18n")
+        .appendingPathComponent("catalog.json")
+    guard let data = try? Data(contentsOf: url),
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return [:]
+    }
+    var out: [String: [String: String]] = [:]
+    for code in ["zh", "en"] {
+        if let langObj = root[code] as? [String: Any],
+           let trayObj = langObj["tray"] as? [String: Any] {
+            var map: [String: String] = [:]
+            for (k, v) in trayObj {
+                if let s = v as? String {
+                    map[k] = s
+                }
+            }
+            out[code] = map
+        }
+    }
+    return out
+}
+
 private func loadSavedLanguage() -> String {
     let prefsURL = supportDirURL().appendingPathComponent("prefs.json")
     if let data = try? Data(contentsOf: prefsURL),
@@ -299,10 +325,12 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var activeDownloader: AppUpdateDownloader?
     private var lang: String
     private let rootDir: String
+    private var catalog: [String: [String: String]]
 
     init(rootDir: String) {
         self.rootDir = rootDir
         self.lang = loadSavedLanguage()
+        self.catalog = loadSharedCatalog(appRoot: rootDir)
         super.init()
     }
 
@@ -310,8 +338,15 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         return lang == "zh" ? zh : en
     }
 
+    private func tr(_ key: String, _ zh: String, _ en: String) -> String {
+        if let val = catalog[lang]?[key], !val.isEmpty {
+            return val
+        }
+        return t(zh, en)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.3.15). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.3.16). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -402,7 +437,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         // 4. Primary context-aware Connect / Disconnect toggle
         let toggleItem = NSMenuItem(
-            title: t("连接并接管流量…", "Connect & Route Traffic…"),
+            title: tr("connect_action", "连接并接管流量…", "Connect & Route Traffic…"),
             action: #selector(primaryToggleClicked),
             keyEquivalent: "s"
         )
@@ -410,16 +445,16 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(toggleItem)
 
         // 5. Open Control Panel & Settings (Cmd+,)
-        menu.addItem(withTitle: t("打开控制面板与设置…", "Open Control Panel & Settings…"), action: #selector(openControlPanel), keyEquivalent: ",")
+        menu.addItem(withTitle: tr("open_control_panel_settings", "打开控制面板与设置…", "Open Control Panel & Settings…"), action: #selector(openControlPanel), keyEquivalent: ",")
 
         // 6. Run Health Check -> opens Web Control Panel #ops tab
-        menu.addItem(withTitle: t("运行健康检查", "Run Health Check"), action: #selector(runDoctor), keyEquivalent: "d")
+        menu.addItem(withTitle: tr("run_health_check", "运行健康检查", "Run Health Check"), action: #selector(runDoctor), keyEquivalent: "d")
 
         // 7. Separator
         menu.addItem(NSMenuItem.separator())
 
         // 8. Nested Advanced submenu (telemetry, manual actions, updates, language, logs)
-        let advMenuItem = NSMenuItem(title: t("高级", "Advanced"), action: nil, keyEquivalent: "")
+        let advMenuItem = NSMenuItem(title: tr("advanced", "高级", "Advanced"), action: nil, keyEquivalent: "")
         let advSub = NSMenu()
 
         self.statusServiceLine = makeInfoItem("")
@@ -450,11 +485,11 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         advSub.addItem(NSMenuItem.separator())
 
-        let updItem = NSMenuItem(title: t("检查更新", "Check for Updates"), action: #selector(checkUpdates), keyEquivalent: "u")
+        let updItem = NSMenuItem(title: tr("check_updates", "检查更新", "Check for Updates"), action: #selector(checkUpdates), keyEquivalent: "u")
         updItem.target = self
         advSub.addItem(updItem)
 
-        let langMenuItem = NSMenuItem(title: t("语言 / Language", "Language / 语言"), action: nil, keyEquivalent: "")
+        let langMenuItem = NSMenuItem(title: tr("language_menu", "语言 / Language", "Language / 语言"), action: nil, keyEquivalent: "")
         let langSub = NSMenu()
         let zhItem = NSMenuItem(title: "中文", action: #selector(switchToZh), keyEquivalent: "")
         zhItem.state = (lang == "zh") ? .on : .off
@@ -484,7 +519,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(NSMenuItem.separator())
 
         // 10. Quit
-        menu.addItem(withTitle: t("退出", "Quit"), action: #selector(quitApp), keyEquivalent: "q")
+        menu.addItem(withTitle: tr("quit", "退出", "Quit"), action: #selector(quitApp), keyEquivalent: "q")
 
         menu.items.forEach { if $0.action != nil { $0.target = self } }
         statusItem.menu = menu
@@ -492,6 +527,12 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        let savedLang = loadSavedLanguage()
+        if savedLang != lang {
+            lang = savedLang
+            setupMainMenu()
+            rebuildMenu()
+        }
         snapshot.hostsRouted = isHostsRouted()
         applySnapshotToUI()
         refreshStatusAsync()
@@ -593,7 +634,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             alert.messageText = title
             alert.informativeText = message
             alert.alertStyle = .informational
-            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: self.tr("ok", "确定", "OK"))
             alert.runModal()
         }
     }
@@ -606,10 +647,10 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             alert.messageText = title
             alert.informativeText = message
             alert.alertStyle = .warning
-            alert.addButton(withTitle: "OK")
-            alert.addButton(withTitle: self.t("查看日志", "Open Log"))
+            alert.addButton(withTitle: self.tr("ok", "确定", "OK"))
+            alert.addButton(withTitle: self.tr("open_log", "查看日志", "Open Log"))
             if offerRollback {
-                alert.addButton(withTitle: self.t("回滚路由", "Rollback Routes"))
+                alert.addButton(withTitle: self.tr("rollback_routes", "回滚路由", "Rollback Routes"))
             }
             let resp = alert.runModal()
             if resp == .alertSecondButtonReturn {
@@ -1041,7 +1082,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             alert.messageText = title
             alert.informativeText = msg
             alert.alertStyle = .informational
-            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: self.tr("ok", "确定", "OK"))
             alert.addButton(withTitle: self.t("复制终端命令", "Copy Terminal Command"))
             let resp = alert.runModal()
             if resp == .alertSecondButtonReturn {
@@ -1652,7 +1693,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.3.15"
+        return "0.3.16"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

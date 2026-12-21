@@ -3954,13 +3954,21 @@ class _BridgeSession:
     def _current_ntp_ms(self) -> int:
         return int(round(unix_to_ntp_ms() + self._client_ntp_offset_ms))
 
-    def _observe_client_ntp(self, obj: Mapping[str, Any], *, is_user_input: bool = False) -> int | None:
+    def _observe_client_ntp(
+        self,
+        obj: Mapping[str, Any],
+        *,
+        is_user_input: bool = False,
+        update_clock_offset: bool = True,
+    ) -> int | None:
         client_ntp = extract_client_ntp_ms(obj)
         if client_ntp is not None:
-            local_ntp = unix_to_ntp_ms()
-            offset = float(client_ntp - local_ntp)
-            if abs(offset) <= NTP_CLOCK_OFFSET_MAX_MS:
-                self._client_ntp_offset_ms = offset
+            ev_type = str(obj.get("type") or "").strip()
+            if update_clock_offset and ev_type != "telemetry.report":
+                local_ntp = unix_to_ntp_ms()
+                offset = float(client_ntp - local_ntp)
+                if abs(offset) <= NTP_CLOCK_OFFSET_MAX_MS:
+                    self._client_ntp_offset_ms = offset
             if client_ntp > self._last_client_ntp_ms:
                 self._last_client_ntp_ms = client_ntp
             if is_user_input and client_ntp > self._last_input_event_ntp_ms:
@@ -3979,12 +3987,12 @@ class _BridgeSession:
             candidate = self._latest_sei_capture_ntp_ms + NACK_FRESHNESS_LEAD_MS
             if candidate > self._min_fresh_sei_ntp_ms:
                 self._min_fresh_sei_ntp_ms = candidate
-            if self._nack_logs_emitted < 5:
-                self._nack_logs_emitted += 1
-                self._log(
-                    f"nack fence updated reason={reason} sei_ntp_ms={self._latest_sei_capture_ntp_ms} "
-                    f"min_fresh_ntp_ms={self._min_fresh_sei_ntp_ms}"
-                )
+        if self._nack_logs_emitted < 5:
+            self._nack_logs_emitted += 1
+            self._log(
+                f"nack fence updated reason={reason} sei_ntp_ms={self._latest_sei_capture_ntp_ms} "
+                f"min_fresh_ntp_ms={self._min_fresh_sei_ntp_ms} input_rev={self._input_revision}"
+            )
 
     def _mark_post_accept_fence(self) -> None:
         """Require a ``STIME\\x03`` frame newer than the snapshot active at ``input.accepted``."""
@@ -4436,6 +4444,7 @@ class _BridgeSession:
                 seen_ntp = self._observe_client_ntp(
                     parsed,
                     is_user_input=(ev_type == "input.text.append"),
+                    update_clock_offset=(ev_type != "telemetry.report"),
                 )
                 if isinstance(parsed.get("held_modifiers"), list):
                     self._last_held_modifiers = [str(m) for m in parsed["held_modifiers"] if isinstance(m, str)]
@@ -5335,7 +5344,7 @@ class _BridgeSession:
         except Exception as exc:
             self._log(f"RTCP PLI/FIR send skipped: {type(exc).__name__}: {exc}")
 
-    def _request_screen_inspect(self) -> None:
+    def _request_screen_inspect(self, *, omit_ntp: bool = False) -> None:
         """Fire-and-forget screen inspection wake-up ONLY when no video frame has arrived yet."""
         self._send_rtcp_pli()
         if self.closed or self.downstream_dc is None or getattr(self.downstream_dc, "readyState", "") != "open":
@@ -5344,14 +5353,27 @@ class _BridgeSession:
         batch_seq = self._next_batch_seq
         self._next_batch_seq += 1
         cid = f"cmd_inspect_{self._cmd_seq}"
+        if omit_ntp:
+            capture_ntp: int | None = None
+        elif self._sei_packets == 0 and self._latest_video_ntp_ms == 0:
+            capture_ntp = max(
+                self._resolve_capture_ntp_ms(),
+                int(unix_to_ntp_ms() + NACK_FRESHNESS_LEAD_MS + 50),
+            )
+        else:
+            capture_ntp = self._resolve_capture_ntp_ms()
         payload = build_skydive_computer_commands(
             batch_seq,
             [(cid, {"type": "computer.inspect"})],
-            input_video_capture_ntp_ms=self._resolve_capture_ntp_ms(),
+            input_video_capture_ntp_ms=capture_ntp,
         )
         self._send_to_skydive(payload)
         self.commands_sent += 1
-        self._log(f"sent fire-and-forget computer.inspect ({cid}) batch_seq={batch_seq} (waiting for first video frame)")
+        ntp_label = "none" if capture_ntp is None else str(capture_ntp)
+        self._log(
+            f"sent fire-and-forget computer.inspect ({cid}) batch_seq={batch_seq} "
+            f"ntp_ms={ntp_label} nacks={self._ambient_nacks} (waiting for first video frame)"
+        )
 
     def _abort_in_flight(self, *, send_stop: bool = False) -> None:
         """Cancel unfinished 3-phase begin commands and release any held modifiers."""
@@ -5877,6 +5899,7 @@ class _BridgeSession:
                         loop_t = asyncio.get_running_loop()
                         deadline = loop_t.time() + max(0.05, float(INITIAL_FRAME_WAIT_TIMEOUT_S))
                         next_kick = 0.0
+                        inspect_attempt = 0
                         while (
                             not self.closed
                             and not cancel_ev.is_set()
@@ -5888,7 +5911,8 @@ class _BridgeSession:
                             if now_t >= deadline:
                                 break
                             if now_t >= next_kick:
-                                self._request_screen_inspect()
+                                self._request_screen_inspect(omit_ntp=(inspect_attempt % 2 == 0))
+                                inspect_attempt += 1
                                 next_kick = now_t + max(0.05, float(INSPECT_RETRY_SLICE_S))
                             await asyncio.sleep(min(0.05, max(0.01, deadline - now_t)))
                         if self.closed or cancel_ev.is_set() or self._action_gen != gen or self._active_action_id != call_id:
@@ -5910,7 +5934,11 @@ class _BridgeSession:
                             self._finish_store_task(store_task_id, origin_event_id=origin_event_id, reason="no_video_frame")
                             store_finished = True
                             settled_label = True
-                            self._set_status_label("assistant_status", None)
+                            self._set_status_label(
+                                "assistant_status",
+                                "未收到屏幕画面（请移动一下鼠标或重新发送指令）",
+                                auto_clear_after=LABEL_AUTO_CLEAR_DELAY_S,
+                            )
                             return
                     allow_settle = step == 1 and replans == 0
                     observed = await self._planning_observation(

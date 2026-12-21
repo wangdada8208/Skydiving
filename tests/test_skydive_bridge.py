@@ -289,6 +289,54 @@ class TextOnlyTests(unittest.TestCase):
         self.assertIn("The usage limit has been reached", plan["summary"])
         self.assertTrue(any("insufficient_quota" in line and "The usage limit has been reached" in line for line in logs))
 
+    def test_telemetry_report_does_not_poison_client_ntp_offset(self):
+        session = bridge._BridgeSession(
+            "test",
+            offer_env=bridge.SkydiveOfferEnvelope("", "raw_sdp"),
+            upstream_endpoint="",
+            upstream_dialect="",
+            upstream_scheme="",
+            upstream_token="",
+            upstream_model="",
+            log_fn=None,
+        )
+        stale_ntp = bridge.unix_to_ntp_ms() - 1200
+        session._observe_client_ntp(
+            {
+                "type": "telemetry.report",
+                "records": [{"type": "startup", "observed_at_ntp_ms": stale_ntp}],
+            }
+        )
+        self.assertEqual(session._client_ntp_offset_ms, 0.0)
+
+    def test_request_screen_inspect_alternates_omit_ntp_and_fresh_ntp(self):
+        sent = []
+        session = bridge._BridgeSession(
+            "test",
+            offer_env=bridge.SkydiveOfferEnvelope("", "raw_sdp"),
+            upstream_endpoint="",
+            upstream_dialect="",
+            upstream_scheme="",
+            upstream_token="",
+            upstream_model="",
+            log_fn=None,
+        )
+        session.downstream_dc = Mock(readyState="open")
+        session._send_to_skydive = sent.append
+        session._send_rtcp_pli = Mock()
+
+        session._request_screen_inspect(omit_ntp=True)
+        self.assertEqual(len(sent), 1)
+        upd_omit = sent[0]["updates"][0]
+        self.assertNotIn("input_video_capture_ntp_ms", upd_omit)
+
+        before_ntp = bridge.unix_to_ntp_ms()
+        session._request_screen_inspect(omit_ntp=False)
+        self.assertEqual(len(sent), 2)
+        upd_fresh = sent[1]["updates"][0]
+        self.assertIn("input_video_capture_ntp_ms", upd_fresh)
+        self.assertGreaterEqual(upd_fresh["input_video_capture_ntp_ms"], before_ntp)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 Add-Type -AssemblyName System.Drawing
 
 $ErrorActionPreference = "Stop"
-$script:TrayVersion = "0.3.15"
+$script:TrayVersion = "0.3.16"
 $script:HttpPort = 8765
 $script:SvcProc = $null
 $script:Quitting = $false
@@ -81,9 +81,34 @@ function Set-Language([string]$lang) {
 }
 
 $script:Lang = Get-Language
+$script:Catalog = $null
+function Load-I18nCatalog {
+    $catPath = Join-Path $RootDir "src\skydiving\i18n\catalog.json"
+    if (Test-Path $catPath) {
+        try {
+            return (Get-Content $catPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+        } catch {}
+    }
+    return $null
+}
+$script:Catalog = Load-I18nCatalog
+
 function T([string]$zh, [string]$en) {
     if ($script:Lang -eq "zh") { return $zh }
     return $en
+}
+
+function TR([string]$key, [string]$zh, [string]$en) {
+    try {
+        if ($script:Catalog) {
+            $langNode = $script:Catalog.$($script:Lang)
+            if ($langNode -and $langNode.tray) {
+                $val = $langNode.tray.$key
+                if ($val) { return [string]$val }
+            }
+        }
+    } catch {}
+    return T $zh $en
 }
 
 function New-StatusIcon([System.Drawing.Color]$BadgeColor) {
@@ -290,7 +315,7 @@ function Start-StatusProbeAsync {
     if ($script:State.ProbeActive -or $script:Quitting) { return }
     $script:State.ProbeActive = $true
     $probeScript = {
-        param($Port, $ConfigPath, $EnvPath, $RootDir, $PyExe)
+        param($Port, $ConfigPath, $EnvPath, $RootDir, $PyExe, $PrefsFile)
         $running = $false
         $routed = $false
         $provider = ""
@@ -326,6 +351,16 @@ function Start-StatusProbeAsync {
             $routed = $false
         }
 
+        $savedLang = ""
+        try {
+            if ($PrefsFile -and (Test-Path $PrefsFile)) {
+                $pObj = Get-Content -Path $PrefsFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+                if ($pObj -and ($pObj.language -eq "zh" -or $pObj.language -eq "en")) {
+                    $savedLang = [string]$pObj.language
+                }
+            }
+        } catch {}
+
         return @{
             Running      = $running
             Routed       = $routed
@@ -333,6 +368,7 @@ function Start-StatusProbeAsync {
             Provider     = $provider
             PrimaryModel = $model
             CaExists     = $caExists
+            Language     = $savedLang
         }
     }
 
@@ -344,6 +380,7 @@ function Start-StatusProbeAsync {
         EnvPath    = $EnvPath
         RootDir    = $RootDir
         PyExe      = $pyExe
+        PrefsFile  = $PrefsFile
     } -OnComplete {
         param($Result, $ErrorMsg)
         $script:State.ProbeActive = $false
@@ -358,6 +395,10 @@ function Start-StatusProbeAsync {
             if ($Result.Provider) { $script:State.Provider = [string]$Result.Provider }
             if ($Result.PrimaryModel) { $script:State.PrimaryModel = [string]$Result.PrimaryModel }
             $script:State.CaExists = [bool]$Result.CaExists
+            if ($Result.Language -and ($Result.Language -eq "zh" -or $Result.Language -eq "en") -and $Result.Language -ne $script:Lang) {
+                $script:Lang = [string]$Result.Language
+                Build-TrayMenu
+            }
         }
         Update-TrayVisuals
     }
@@ -889,7 +930,7 @@ function Start-UpdateCheckAsync {
         }
 
         $msg = T "发现新版本 v$latest（当前 v$cur）。`n`n是否立即使用内置更新器原地升级？" "Skydiving v$latest is available (current: v$cur).`n`nInstall the update in place now?"
-        $ans = [System.Windows.Forms.MessageBox]::Show($msg, "Skydiving Update", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+        $ans = [System.Windows.Forms.MessageBox]::Show($msg, (TR "update_title" "Skydiving 更新" "Skydiving Update"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
         if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
 
         $script:State.Busy = $true
@@ -1139,6 +1180,6 @@ try {
 } catch {
     $err = $_.Exception.Message
     Write-TrayLog "ERROR: $err"
-    [System.Windows.Forms.MessageBox]::Show((T "Skydiving 托盘遇到意外错误，请查看日志了解详情。" "Skydiving Tray encountered an unexpected error. Please open the log for details."), "Skydiving Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    [System.Windows.Forms.MessageBox]::Show((T "Skydiving 托盘遇到意外错误，请查看日志了解详情。" "Skydiving Tray encountered an unexpected error. Please open the log for details."), (TR "error_title" "Skydiving 错误" "Skydiving Error"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
     exit 1
 }

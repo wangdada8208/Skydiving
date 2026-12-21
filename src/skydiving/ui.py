@@ -28,6 +28,12 @@ from .config import (
     slot_api_key_env,
     slot_base_url,
 )
+from .i18n import (
+    get_bundle,
+    localize_realtime_presets,
+    normalize_lang,
+    t as i18n_t,
+)
 from .skydive_bridge import probe_bridge_capabilities
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -238,8 +244,10 @@ def build_ui_state(
     route_status: dict[str, Any],
     env_override: Mapping[str, str] | None = None,
     config_path: Path | None = None,
+    lang: str = "zh",
 ) -> dict[str, Any]:
     """Build secret-free Control Panel state (returns masked hints, NEVER raw keys)."""
+    norm_lang = normalize_lang(lang)
     env_vals = dict(env_override) if env_override is not None else {**read_env_file(env_path), **os.environ}
     primary = cfg.dual_model.primary
     secondary = cfg.dual_model.secondary
@@ -277,7 +285,10 @@ def build_ui_state(
             "recommended_models": list(PROVIDER_MODEL_SUGGESTIONS.get(n, ())),
         })
 
+    presets_zh = localize_realtime_presets(REALTIME_PRESET_SPECS, "zh")
+    presets_en = localize_realtime_presets(REALTIME_PRESET_SPECS, "en")
     return {
+        "lang": norm_lang,
         "provider": primary.provider,
         "base_url": slot_base_url(cfg, primary),
         "api_key_env": key_name,
@@ -311,7 +322,12 @@ def build_ui_state(
         "realtime_effective_key_env": rt_eff_env,
         "realtime_effective_key_set": bool(rt_eff_val),
         "realtime_effective_key_hint": mask_secret(rt_eff_val),
-        "realtime_presets": list(REALTIME_PRESET_SPECS),
+        "realtime_presets": presets_en if norm_lang == "en" else presets_zh,
+        "realtime_presets_by_lang": {"zh": presets_zh, "en": presets_en},
+        "i18n_bundles": {
+            "zh": dict(get_bundle("zh").get("web", {})),
+            "en": dict(get_bundle("en").get("web", {})),
+        },
         "bridge_status": probe_bridge_capabilities(config_path, env=env_vals),
         "thinking_levels": list(ALL_THINKING_LEVELS),
         "providers": providers_list,
@@ -339,23 +355,25 @@ def apply_ui_config_update(
     *,
     config_path: Path,
     env_path: Path,
+    lang: str = "zh",
 ) -> list[str]:
     """Validate on a copy, persist TOML + .env atomically, then commit to live cfg.
 
     Returns a list of non-fatal warning messages (e.g. skipped masked secret strings).
     """
+    norm_lang = normalize_lang(body.get("lang") or lang)
     cand = copy.deepcopy(cfg)
     warnings: list[str] = []
 
     provider = str(body.get("provider", cand.dual_model.primary.provider)).strip()
     if provider not in cand.providers:
-        raise ValueError(f"未知提供商: '{provider}'")
+        raise ValueError(i18n_t("backend.unknown_provider", norm_lang, provider=provider))
     cand.dual_model.primary.provider = provider
 
     if "primary_model" in body:
         m = str(body["primary_model"]).strip()
         if not m:
-            raise ValueError("主模型 ID 不能为空")
+            raise ValueError(i18n_t("backend.primary_model_empty", norm_lang))
         cand.dual_model.primary.model = m
     if "primary_thinking_level" in body:
         tl = str(body["primary_thinking_level"] or "").strip().lower()
@@ -379,7 +397,7 @@ def apply_ui_config_update(
         sp = str(body["secondary_provider"]).strip()
         if sp:
             if sp not in cand.providers:
-                raise ValueError(f"未知副提供商: '{sp}'")
+                raise ValueError(i18n_t("backend.unknown_secondary_provider", norm_lang, provider=sp))
             cand.dual_model.secondary.provider = sp
     if "secondary_base_url" in body:
         cand.dual_model.secondary.base_url_override = clean_url_input(str(body["secondary_base_url"] or ""))
@@ -394,7 +412,7 @@ def apply_ui_config_update(
     if "voice_mode" in body:
         vm = str(body["voice_mode"]).strip().lower()
         if vm not in ("off", "auto", "webrtc_upstream"):
-            raise ValueError(f"无效语音模式: '{vm}'")
+            raise ValueError(i18n_t("backend.invalid_voice_mode", norm_lang, mode=vm))
         cand.realtime.voice_mode = vm
     if "realtime_preset" in body:
         rp = str(body["realtime_preset"] or "").strip().lower()
@@ -404,7 +422,7 @@ def apply_ui_config_update(
     if "realtime_transport" in body:
         rt = str(body["realtime_transport"] or "auto").strip().lower()
         if rt not in ("auto", "webrtc", "websocket", "http"):
-            raise ValueError(f"无效语音传输协议: '{rt}'")
+            raise ValueError(i18n_t("backend.invalid_voice_transport", norm_lang, transport=rt))
         cand.realtime.transport = rt
     if "realtime_host" in body and cand.realtime.preset != "custom":
         cand.realtime.host = clean_url_input(str(body["realtime_host"] or ""))
@@ -413,7 +431,7 @@ def apply_ui_config_update(
     if "realtime_key_source" in body:
         ks = str(body["realtime_key_source"] or "auto").strip().lower()
         if ks not in ("auto", "primary", "custom"):
-            raise ValueError(f"无效语音密钥来源: '{ks}'")
+            raise ValueError(i18n_t("backend.invalid_voice_key_source", norm_lang, source=ks))
         cand.realtime.key_source = ks
     if "realtime_upstream_url" in body:
         cand.realtime.upstream_url = clean_url_input(str(body["realtime_upstream_url"] or ""))
@@ -450,23 +468,23 @@ def apply_ui_config_update(
         if not raw_val:
             return
         if is_masked_secret(raw_val):
-            warnings.append(f"已忽略 {label} 的脱敏/占位符值，原有真实密钥保持不变。")
+            warnings.append(i18n_t("backend.ignored_masked_secret", norm_lang, label=label))
             return
         cleaned = clean_secret_input(raw_val)
         if is_masked_secret(cleaned):
-            warnings.append(f"已忽略 {label} 的脱敏/占位符值，原有真实密钥保持不变。")
+            warnings.append(i18n_t("backend.ignored_masked_secret", norm_lang, label=label))
             return
         if cleaned != raw_val and raw_val.lower().startswith("bearer "):
-            warnings.append(f"已自动去除 {label} 前缀 'Bearer '。")
+            warnings.append(i18n_t("backend.stripped_bearer_prefix", norm_lang, label=label))
         secret_ops.append(("set", env_name, cleaned))
 
     primary_key_env = slot_api_key_env(cand, cand.dual_model.primary)
     secondary_key_env = slot_api_key_env(cand, cand.dual_model.secondary)
     rt_key_env = cand.realtime.api_key_env or "SKYDIVING_REALTIME_API_KEY"
 
-    _plan_secret("api_key", "clear_api_key", primary_key_env, f"主服务商密钥 ({primary_key_env})")
-    _plan_secret("secondary_api_key", "clear_secondary_api_key", secondary_key_env, f"副服务商密钥 ({secondary_key_env})")
-    _plan_secret("realtime_api_key", "clear_realtime_api_key", rt_key_env, f"独立语音密钥 ({rt_key_env})")
+    _plan_secret("api_key", "clear_api_key", primary_key_env, i18n_t("backend.label_primary_key", norm_lang, env=primary_key_env))
+    _plan_secret("secondary_api_key", "clear_secondary_api_key", secondary_key_env, i18n_t("backend.label_secondary_key", norm_lang, env=secondary_key_env))
+    _plan_secret("realtime_api_key", "clear_realtime_api_key", rt_key_env, i18n_t("backend.label_realtime_key", norm_lang, env=rt_key_env))
 
     # Persist config + .env first; only mutate live cfg/os.environ after writes succeed
     write_toml_config(config_path, cand)
@@ -482,8 +500,20 @@ def apply_ui_config_update(
     return warnings
 
 
+def render_ui_html(lang: str = "zh") -> str:
+    """Return Control Panel HTML with server-resolved language attributes."""
+    norm_lang = normalize_lang(lang)
+    if norm_lang == "en":
+        return (
+            UI_HTML
+            .replace('<html lang="zh-CN" data-lang="zh">', '<html lang="en" data-lang="en">', 1)
+            .replace("<title>Skydiving 控制面板</title>", "<title>Skydiving Control Panel</title>", 1)
+        )
+    return UI_HTML
+
+
 UI_HTML = r"""<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-lang="zh">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -640,6 +670,41 @@ UI_HTML = r"""<!doctype html>
   .pill.warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
   .pill.danger { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }
   .pill.info { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+  .pill-btn {
+    font-family: inherit;
+    cursor: pointer;
+    transition: filter 0.15s ease, transform 0.08s ease, border-color 0.15s ease;
+  }
+  .pill-btn:hover { filter: brightness(0.96); }
+  .pill-btn:active { transform: translateY(1px); }
+  .pill-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .lang-switch {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    gap: 2px;
+  }
+  .lang-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  .lang-btn:hover { color: var(--text); }
+  .lang-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .lang-btn[aria-pressed="true"] {
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
 
   /* Tabs */
   .tabs {
@@ -898,6 +963,7 @@ UI_HTML = r"""<!doctype html>
     white-space: nowrap;
   }
   .seg button:hover { color: var(--text); }
+  .seg button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
   .seg button[aria-pressed="true"] {
     background: var(--surface);
     color: var(--primary);
@@ -985,6 +1051,7 @@ UI_HTML = r"""<!doctype html>
     transition: border-color 0.15s ease, background-color 0.15s ease;
   }
   .choice-card:hover { border-color: var(--border-strong); }
+  .choice-card:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
   .choice-card[aria-pressed="true"] {
     background: var(--primary-soft);
     border-color: var(--active-border);
@@ -1076,6 +1143,8 @@ UI_HTML = r"""<!doctype html>
     cursor: pointer;
   }
   .toggle-row input { width: 17px; height: 17px; accent-color: var(--primary); cursor: pointer; }
+  .toggle-row input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .tech-drawer summary:focus-visible, .result-box details summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 4px; }
   .toggle-row b { font-size: 13.5px; display: block; }
   .toggle-row span { font-size: 12px; color: var(--muted); }
   .sub-panel {
@@ -1526,27 +1595,31 @@ UI_HTML = r"""<!doctype html>
         </svg>
       </div>
       <div>
-        <h1>Skydiving 控制面板</h1>
-        <p>本地模型桥接 · 密钥安全存储 · 实时语音配置</p>
+        <h1 data-i18n="brand_title">Skydiving 控制面板</h1>
+        <p data-i18n="brand_subtitle">本地模型桥接 · 密钥安全存储 · 实时语音配置</p>
       </div>
     </div>
     <div class="status-cluster">
-      <span class="pill" id="textStatusPill"><span class="dot"></span><span>文本：待读取</span></span>
-      <span class="pill" id="voiceStatusPill"><span class="dot"></span><span>语音：待读取</span></span>
+      <button class="pill pill-btn" id="textStatusPill" type="button" title="跳转到「文本模型」配置"><span class="dot"></span><span>文本：待读取</span></button>
+      <button class="pill pill-btn" id="voiceStatusPill" type="button" title="跳转到「语音模型」配置"><span class="dot"></span><span>语音：待读取</span></button>
+      <div class="lang-switch" id="langSwitch" role="group" aria-label="切换界面语言" data-i18n-aria="lang_switch_aria">
+        <button class="lang-btn" id="langBtnZh" type="button" data-lang-btn="zh" aria-pressed="true">中文</button>
+        <button class="lang-btn" id="langBtnEn" type="button" data-lang-btn="en" aria-pressed="false">EN</button>
+      </div>
     </div>
   </header>
 
-  <nav class="tabs" role="tablist" aria-label="功能导航">
-    <button class="tab-btn" role="tab" id="tab-text" aria-controls="panel-text" aria-selected="true" type="button">
-      <span>文本模型</span>
-      <span class="tab-dirty-badge" id="dirtyBadgeText" hidden>未保存</span>
+  <nav class="tabs" id="mainTabs" role="tablist" aria-label="功能导航" data-i18n-aria="nav_aria">
+    <button class="tab-btn" role="tab" id="tab-text" aria-controls="panel-text" aria-selected="true" tabindex="0" type="button">
+      <span data-i18n="tab_text">文本模型</span>
+      <span class="tab-dirty-badge" id="dirtyBadgeText" data-i18n="badge_unsaved" hidden>未保存</span>
     </button>
-    <button class="tab-btn" role="tab" id="tab-voice" aria-controls="panel-voice" aria-selected="false" type="button">
-      <span>语音模型</span>
-      <span class="tab-dirty-badge" id="dirtyBadgeVoice" hidden>未保存</span>
+    <button class="tab-btn" role="tab" id="tab-voice" aria-controls="panel-voice" aria-selected="false" tabindex="-1" type="button">
+      <span data-i18n="tab_voice">语音模型</span>
+      <span class="tab-dirty-badge" id="dirtyBadgeVoice" data-i18n="badge_unsaved" hidden>未保存</span>
     </button>
-    <button class="tab-btn" role="tab" id="tab-ops" aria-controls="panel-ops" aria-selected="false" type="button">
-      <span>状态与运维</span>
+    <button class="tab-btn" role="tab" id="tab-ops" aria-controls="panel-ops" aria-selected="false" tabindex="-1" type="button">
+      <span data-i18n="tab_ops">状态与运维</span>
     </button>
   </nav>
 
@@ -1555,24 +1628,24 @@ UI_HTML = r"""<!doctype html>
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>主文本模型接入</h2>
-          <p>支持任意 OpenAI 兼容网关、Anthropic、Gemini 与本地 Ollama，保存后立即热生效。</p>
+          <h2 data-i18n="text_card_title">主文本模型接入</h2>
+          <p data-i18n="text_card_desc">支持任意 OpenAI 兼容网关、Anthropic、Gemini 与本地 Ollama，保存后立即热生效。</p>
         </div>
         <span class="pill info" id="providerKindPill">OpenAI 兼容</span>
       </div>
 
       <div class="field">
-        <label class="field-label" for="provider">服务商</label>
+        <label class="field-label" for="provider" data-i18n="label_provider">服务商</label>
         <select id="provider" hidden></select>
-        <div class="provider-grid" id="providerPresetGrid" role="group" aria-label="选择服务商"></div>
+        <div class="provider-grid" id="providerPresetGrid" role="group" aria-label="选择服务商" data-i18n-aria="aria_select_provider"></div>
         <button class="url-disclosure-btn" id="toggleBaseUrlBtn" type="button" aria-expanded="false" aria-controls="baseUrlWrap">
-          <span id="baseUrlToggleLabel">自定义接口地址</span>
+          <span id="baseUrlToggleLabel" data-i18n="btn_custom_base_url">自定义接口地址</span>
           <span class="chev" aria-hidden="true">⌄</span>
         </button>
         <div class="collapsible-box" id="baseUrlWrap" hidden>
           <label class="field-label" for="baseUrl">
-            <span>API Base URL</span>
-            <span class="field-sub">支持自动补全版本路径</span>
+            <span data-i18n="label_base_url">API Base URL</span>
+            <span class="field-sub" data-i18n="sub_base_url">支持自动补全版本路径</span>
           </label>
           <input id="baseUrl" class="mono" type="url" placeholder="https://api.openai.com/v1">
           <div class="hint-line">
@@ -1583,55 +1656,55 @@ UI_HTML = r"""<!doctype html>
 
       <div class="field" id="apiKeyField">
         <label class="field-label" for="apiKey">
-          <span>API Key</span>
-          <span class="field-sub">仅写入本地 .env（0600），绝不回显明文</span>
+          <span data-i18n="label_api_key">API Key</span>
+          <span class="field-sub" data-i18n="sub_api_key">仅写入本地 .env（0600），绝不回显明文</span>
         </label>
         <div class="input-row" id="apiKeyRow">
-          <input id="apiKey" type="password" autocomplete="new-password" placeholder="粘贴 API Key 后即可拉取或保存">
+          <input id="apiKey" type="password" autocomplete="new-password" placeholder="粘贴 API Key 后即可拉取或保存" data-i18n-ph="ph_api_key">
           <button class="btn" id="toggleKeyBtn" type="button">显示</button>
-          <button class="btn danger" id="clearKeyBtn" type="button">清除</button>
+          <button class="btn danger" id="clearKeyBtn" type="button" data-i18n="btn_clear">清除</button>
         </div>
         <div class="hint-line" id="keyHint">未检测到密钥</div>
       </div>
 
       <div class="field">
         <label class="field-label" for="primaryModel">
-          <span>具体主模型</span>
-          <span class="field-sub" id="primaryModelsCount">可搜索拉取结果，或手填任意模型 ID</span>
+          <span data-i18n="label_primary_model">具体主模型</span>
+          <span class="field-sub" id="primaryModelsCount" data-i18n="sub_primary_models">可搜索拉取结果，或手填任意模型 ID</span>
         </label>
         <div class="input-row">
           <div class="combo" id="primaryCombo">
-            <input id="primaryModel" class="mono" type="text" autocomplete="off" placeholder="点击选择或输入模型 ID" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="primaryModelList">
+            <input id="primaryModel" class="mono" type="text" autocomplete="off" placeholder="点击选择或输入模型 ID" data-i18n-ph="ph_primary_model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="primaryModelList">
             <div class="combo-list" id="primaryModelList" role="listbox"></div>
           </div>
-          <button class="btn" id="fetchPrimaryBtn" type="button">拉取模型</button>
+          <button class="btn" id="fetchPrimaryBtn" type="button" data-i18n="btn_fetch_models">拉取模型</button>
         </div>
         <div class="model-chips-bar">
-          <div class="model-chips" id="primaryModelChips" aria-label="推荐模型"></div>
+          <div class="model-chips" id="primaryModelChips" aria-label="推荐模型" data-i18n-aria="aria_recommended_models"></div>
           <span class="fetch-hint" id="fetchPrimaryHint"></span>
         </div>
       </div>
 
       <div class="field">
         <label class="field-label" for="primaryThinking">
-          <span>思考档位</span>
-          <span class="field-sub">可选</span>
+          <span data-i18n="label_thinking">思考档位</span>
+          <span class="field-sub" data-i18n="sub_optional">可选</span>
         </label>
         <select id="primaryThinking">
           <option value="">自动（不指定）</option>
-          <option value="none">关闭思考 (none)</option>
-          <option value="minimal">minimal</option>
-          <option value="low">low</option>
-          <option value="medium">medium</option>
-          <option value="high">high</option>
-          <option value="xhigh">xhigh</option>
+          <option value="none">关闭思考 — 最快响应</option>
+          <option value="minimal">极简思考 — 轻度推理</option>
+          <option value="low">低思考 — 较快响应</option>
+          <option value="medium">中等思考 — 均衡推荐</option>
+          <option value="high">高思考 — 深度推理</option>
+          <option value="xhigh">超高思考 — 复杂任务</option>
         </select>
       </div>
 
       <label class="toggle-row" for="dualEnabled">
         <div>
-          <b>启用双模型分工（主模型 + 副模型）</b>
-          <span>常规动作走副模型加速，复杂规划或出错自动升级到主模型。</span>
+          <b data-i18n="dual_toggle_title">启用双模型分工（主模型 + 副模型）</b>
+          <span data-i18n="dual_toggle_desc">常规动作走副模型加速，复杂规划或出错自动升级到主模型。</span>
         </div>
         <input type="checkbox" id="dualEnabled">
       </label>
@@ -1639,57 +1712,65 @@ UI_HTML = r"""<!doctype html>
       <div class="sub-panel" id="secondaryWrap" hidden>
         <div class="grid-2">
           <div class="field">
-            <label class="field-label" for="secondaryProvider">副服务商</label>
+            <label class="field-label" for="secondaryProvider" data-i18n="label_secondary_provider">副服务商</label>
             <select id="secondaryProvider"></select>
           </div>
           <div class="field">
-            <label class="field-label" for="secondaryThinking">副模型思考档位</label>
+            <label class="field-label" for="secondaryThinking" data-i18n="label_secondary_thinking">副模型思考档位</label>
             <select id="secondaryThinking">
               <option value="">自动（不指定）</option>
-              <option value="none">关闭思考 (none)</option>
-              <option value="minimal">minimal</option>
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
-              <option value="xhigh">xhigh</option>
+              <option value="none">关闭思考 — 最快响应</option>
+              <option value="minimal">极简思考 — 轻度推理</option>
+              <option value="low">低思考 — 较快响应</option>
+              <option value="medium">中等思考 — 均衡推荐</option>
+              <option value="high">高思考 — 深度推理</option>
+              <option value="xhigh">超高思考 — 复杂任务</option>
             </select>
           </div>
         </div>
         <div class="field">
           <label class="field-label" for="secondaryBaseUrl">
-            <span>副服务商 Base URL</span>
-            <span class="field-sub">留空使用该服务商默认地址</span>
+            <span data-i18n="label_secondary_base_url">副服务商 Base URL</span>
+            <span class="field-sub" data-i18n="sub_secondary_base_url">留空使用该服务商默认地址</span>
           </label>
-          <input id="secondaryBaseUrl" class="mono" type="url" placeholder="留空复用上方副服务商默认地址">
+          <input id="secondaryBaseUrl" class="mono" type="url" placeholder="留空复用上方副服务商默认地址" data-i18n-ph="ph_secondary_base_url">
+          <div class="hint-line">
+            <span id="secondaryBaseUrlPreview">实际请求：-</span>
+          </div>
         </div>
         <div class="field">
           <label class="field-label" for="secondaryModel">
-            <span>具体副模型</span>
-            <span class="field-sub" id="secondaryModelsCount">支持在线拉取或手填</span>
+            <span data-i18n="label_secondary_model">具体副模型</span>
+            <span class="field-sub" id="secondaryModelsCount" data-i18n="sub_secondary_models">支持在线拉取或手填</span>
           </label>
           <div class="input-row">
             <div class="combo" id="secondaryCombo">
-              <input id="secondaryModel" class="mono" type="text" autocomplete="off" placeholder="输入或选择副模型 ID" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="secondaryModelList">
+              <input id="secondaryModel" class="mono" type="text" autocomplete="off" placeholder="输入或选择副模型 ID" data-i18n-ph="ph_secondary_model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="secondaryModelList">
               <div class="combo-list" id="secondaryModelList" role="listbox"></div>
             </div>
-            <button class="btn" id="fetchSecondaryBtn" type="button">拉取副模型</button>
+            <button class="btn" id="fetchSecondaryBtn" type="button" data-i18n="btn_fetch_secondary">拉取副模型</button>
           </div>
         </div>
         <div class="field" id="secondaryApiKeyWrap">
           <label class="field-label" for="secondaryApiKey">
-            <span>副服务商密钥（可选）</span>
-            <span class="field-sub" id="secondaryKeyHint">同服务商会自动复用密钥</span>
+            <span data-i18n="label_secondary_key">副服务商密钥（可选）</span>
+            <span class="field-sub" data-i18n="sub_secondary_key_reuse">同服务商会自动复用密钥</span>
           </label>
-          <input id="secondaryApiKey" type="password" autocomplete="new-password" placeholder="留空保持不变">
+          <div class="input-row" id="secondaryApiKeyRow">
+            <input id="secondaryApiKey" type="password" autocomplete="new-password" placeholder="留空保持不变" data-i18n-ph="ph_secondary_key">
+            <button class="btn" id="toggleSecondaryKeyBtn" type="button">显示</button>
+            <button class="btn danger" id="clearSecondaryKeyBtn" type="button" data-i18n="btn_clear">清除</button>
+          </div>
+          <div class="hint-line" id="secondaryKeyHint">同服务商会自动复用密钥</div>
         </div>
       </div>
 
       <div class="actions">
-        <button class="btn primary" id="saveBtn" type="button">保存并热生效</button>
-        <button class="btn" id="testTextBtn" type="button">测试文本模型</button>
-        <button class="btn ghost-discard" id="discardTextBtn" type="button" hidden>放弃修改</button>
+        <button class="btn primary" id="saveBtn" type="button" data-i18n="btn_save_hot">保存并热生效</button>
+        <button class="btn" id="testTextBtn" type="button" data-i18n="btn_test_text">测试文本模型</button>
+        <button class="btn ghost-discard" id="discardTextBtn" type="button" data-i18n="btn_discard" hidden>放弃修改</button>
         <span class="spacer"></span>
-        <span class="field-sub">与「语音连通测试」相互独立</span>
+        <span class="field-sub" data-i18n="hint_text_independent">与「语音连通测试」相互独立</span>
       </div>
 
       <div class="result-box" id="textResult" hidden></div>
@@ -1701,121 +1782,121 @@ UI_HTML = r"""<!doctype html>
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>实时语音模型（可选）</h2>
-          <p>纯文本模式下无需配置语音服务；如需实时语音对话，再切换模式并选择语音服务。</p>
+          <h2 data-i18n="voice_card_title">实时语音模型（可选）</h2>
+          <p data-i18n="voice_card_desc">纯文本模式下无需配置语音服务；如需实时语音对话，再切换模式并选择语音服务。</p>
         </div>
-        <span class="pill" id="voiceProtoPill">仅文本模式</span>
+        <span class="pill" id="voiceProtoPill" data-i18n="pill_voice_text_only">仅文本模式</span>
       </div>
 
       <div class="field">
-        <span class="field-label">语音模式</span>
-        <div class="seg" role="group" aria-label="语音模式">
-          <button type="button" data-voice-mode="auto" aria-pressed="false">自动 (auto)</button>
-          <button type="button" data-voice-mode="webrtc_upstream" aria-pressed="false">强制直连 (WebRTC)</button>
-          <button type="button" data-voice-mode="off" aria-pressed="true">关闭（仅文本）</button>
+        <span class="field-label" data-i18n="label_voice_mode">语音模式</span>
+        <div class="seg" role="group" aria-label="语音模式" data-i18n-aria="label_voice_mode">
+          <button type="button" data-voice-mode="auto" aria-pressed="false" data-i18n="voice_mode_auto">自动 (auto)</button>
+          <button type="button" data-voice-mode="webrtc_upstream" aria-pressed="false" data-i18n="voice_mode_webrtc">强制直连 (WebRTC)</button>
+          <button type="button" data-voice-mode="off" aria-pressed="true" data-i18n="voice_mode_off">关闭（仅文本）</button>
         </div>
       </div>
 
       <div class="voice-off-summary" id="voiceOffSummary" hidden>
-        <b>当前为纯文本模式（推荐默认）</b>
-        <p>Skydiving 将直接使用你在「文本模型」页配置的主模型和屏幕画面完成任务，无需填写语音服务商、语音端点或独立语音密钥。点击下方「保存语音设置」即可生效。</p>
+        <b data-i18n="voice_off_title">当前为纯文本模式（推荐默认）</b>
+        <p data-i18n="voice_off_desc">Skydiving 将直接使用你在「文本模型」页配置的主模型和屏幕画面完成任务，无需填写语音服务商、语音端点或独立语音密钥。点击下方「保存语音设置」即可生效。</p>
       </div>
 
       <div class="voice-fields" id="voiceConfigFields">
         <div class="steps" aria-label="语音配置步骤">
-          <div class="step"><span class="step-num">1</span><div><b>选语音服务</b><span>官方、兼容中转或自定义</span></div></div>
-          <div class="step"><span class="step-num">2</span><div><b>选模型与密钥</b><span>可复用主密钥或独立填写</span></div></div>
-          <div class="step"><span class="step-num">3</span><div><b>测语音连接</b><span>精准区分鉴权与端点问题</span></div></div>
+          <div class="step"><span class="step-num">1</span><div><b data-i18n="step1_title">选语音服务</b><span data-i18n="step1_desc">官方、兼容中转或自定义</span></div></div>
+          <div class="step"><span class="step-num">2</span><div><b data-i18n="step2_title">选模型与密钥</b><span data-i18n="step2_desc">可复用主密钥或独立填写</span></div></div>
+          <div class="step"><span class="step-num">3</span><div><b data-i18n="step3_title">测语音连接</b><span data-i18n="step3_desc">精准区分鉴权与端点问题</span></div></div>
         </div>
 
         <div class="field">
-          <span class="field-label">选择语音服务预设</span>
+          <span class="field-label" data-i18n="label_voice_preset">选择语音服务预设</span>
           <div class="preset-grid" id="voicePresetGrid"></div>
         </div>
 
         <div class="callout" id="voiceGuideBox">
-          <b id="voiceGuideTitle">配置步骤</b>
+          <b id="voiceGuideTitle" data-i18n="voice_guide_title">配置步骤</b>
           <ol id="voiceGuideSteps"></ol>
           <div id="voiceCompatNote" class="field-sub"></div>
         </div>
 
         <div class="grid-2" id="voiceHostRow">
           <div class="field">
-            <label class="field-label" for="voiceHost" id="voiceHostLabel">业务空间 / Host</label>
+            <label class="field-label" for="voiceHost" id="voiceHostLabel" data-i18n="label_voice_host">业务空间 / Host</label>
             <input id="voiceHost" class="mono" type="text" placeholder="api.openai.com">
           </div>
           <div class="field" id="voiceTransportField">
-            <span class="field-label">传输协议</span>
-            <div class="seg" id="voiceTransportSeg" role="group" aria-label="语音传输协议"></div>
+            <span class="field-label" data-i18n="label_voice_transport">传输协议</span>
+            <div class="seg" id="voiceTransportSeg" role="group" aria-label="语音传输协议" data-i18n-aria="label_voice_transport"></div>
           </div>
         </div>
 
         <div class="field">
           <label class="field-label" for="voiceModel">
-            <span>具体语音模型</span>
-            <span class="field-sub" id="voiceModelsCount">可从预设/在线列表选择，或手填任意 ID</span>
+            <span data-i18n="label_voice_model">具体语音模型</span>
+            <span class="field-sub" id="voiceModelsCount" data-i18n="sub_voice_models">可从预设/在线列表选择，或手填任意 ID</span>
           </label>
           <div class="input-row">
             <div class="combo" id="voiceCombo">
-              <input id="voiceModel" class="mono" type="text" autocomplete="off" placeholder="选择或输入语音模型 ID" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="voiceModelList">
+              <input id="voiceModel" class="mono" type="text" autocomplete="off" placeholder="选择或输入语音模型 ID" data-i18n-ph="ph_voice_model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="voiceModelList">
               <div class="combo-list" id="voiceModelList" role="listbox"></div>
             </div>
-            <button class="btn" id="fetchVoiceBtn" type="button">拉取语音模型</button>
+            <button class="btn" id="fetchVoiceBtn" type="button" data-i18n="btn_fetch_voice">拉取语音模型</button>
           </div>
         </div>
 
         <div class="field">
           <label class="field-label" for="voiceUrl">
-            <span>实时语音端点 URL</span>
-            <span class="field-sub" id="voiceUrlModeHint">根据上方预设自动生成</span>
+            <span data-i18n="label_voice_url">实时语音端点 URL</span>
+            <span class="field-sub" id="voiceUrlModeHint" data-i18n="sub_voice_url_auto">根据上方预设自动生成</span>
           </label>
           <div class="input-row">
             <input id="voiceUrl" class="mono" type="text" placeholder="https://api.openai.com/v1/realtime?model=gpt-realtime">
-            <button class="btn" id="copyVoiceUrlBtn" type="button">复制地址</button>
+            <button class="btn" id="copyVoiceUrlBtn" type="button" data-i18n="btn_copy_url">复制地址</button>
           </div>
           <div class="hint-line" id="voiceUrlNote"></div>
         </div>
 
         <div class="field">
-          <span class="field-label">语音密钥来源</span>
+          <span class="field-label" data-i18n="label_voice_key_source">语音密钥来源</span>
           <div class="choice-grid">
             <button class="choice-card" type="button" data-key-source="primary" aria-pressed="true">
-              <b>复用主服务商密钥</b>
-              <span id="reuseKeyDesc">与「文本模型」共用同一个 API Key</span>
+              <b data-i18n="key_src_primary_title">复用主服务商密钥</b>
+              <span id="reuseKeyDesc" data-i18n="key_src_primary_desc">与「文本模型」共用同一个 API Key</span>
             </button>
             <button class="choice-card" type="button" data-key-source="custom" aria-pressed="false">
-              <b>独立配置语音密钥</b>
-              <span id="customKeyDesc">单独填语音服务商 Key（不影响主模型）</span>
+              <b data-i18n="key_src_custom_title">独立配置语音密钥</b>
+              <span id="customKeyDesc" data-i18n="key_src_custom_desc">单独填语音服务商 Key（不影响主模型）</span>
             </button>
           </div>
         </div>
 
         <div class="field" id="voiceCustomKeyWrap" hidden>
           <label class="field-label" for="voiceApiKey">
-            <span>独立语音 API Key</span>
+            <span data-i18n="label_voice_custom_key">独立语音 API Key</span>
             <span class="field-sub" id="voiceKeyEnvLabel">SKYDIVING_REALTIME_API_KEY</span>
           </label>
           <div class="input-row">
-            <input id="voiceApiKey" type="password" autocomplete="new-password" placeholder="留空保持当前独立密钥不变">
+            <input id="voiceApiKey" type="password" autocomplete="new-password" placeholder="留空保持当前独立密钥不变" data-i18n-ph="ph_voice_custom_key">
             <button class="btn" id="toggleVoiceKeyBtn" type="button">显示</button>
-            <button class="btn danger" id="clearVoiceKeyBtn" type="button">清除</button>
+            <button class="btn danger" id="clearVoiceKeyBtn" type="button" data-i18n="btn_clear">清除</button>
           </div>
           <div class="hint-line" id="voiceKeyHint">未配置独立语音密钥</div>
         </div>
 
         <details class="tech-drawer" id="voiceTechDetails">
-          <summary>高级诊断与协议详情</summary>
+          <summary data-i18n="summary_voice_tech">高级诊断与协议详情</summary>
           <div class="tech-drawer-body" id="voiceTechBody"></div>
         </details>
       </div>
 
       <div class="actions">
-        <button class="btn primary" id="saveVoiceBtn" type="button">保存语音设置</button>
-        <button class="btn" id="testVoiceBtn" type="button">测试语音连接</button>
-        <button class="btn" id="setupBridgeBtn" type="button" hidden>启用内置语音桥接</button>
-        <button class="btn ghost-discard" id="discardVoiceBtn" type="button" hidden>放弃修改</button>
+        <button class="btn primary" id="saveVoiceBtn" type="button" data-i18n="btn_save_voice">保存语音设置</button>
+        <button class="btn" id="testVoiceBtn" type="button" data-i18n="btn_test_voice">测试语音连接</button>
+        <button class="btn" id="setupBridgeBtn" type="button" data-i18n="btn_setup_bridge" hidden>启用内置语音桥接</button>
+        <button class="btn ghost-discard" id="discardVoiceBtn" type="button" data-i18n="btn_discard" hidden>放弃修改</button>
         <span class="spacer"></span>
-        <span class="field-sub" id="voiceSaveHint">保存后自动热生效</span>
+        <span class="field-sub" id="voiceSaveHint" data-i18n="hint_save_hot">保存后自动热生效</span>
       </div>
 
       <div class="result-box" id="voiceResult" hidden></div>
@@ -1827,77 +1908,77 @@ UI_HTML = r"""<!doctype html>
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>连接健康检查</h2>
-          <p>一键检查本地证书、流量接管、代理连通性与模型配置，并按当前系统给出修复建议。</p>
+          <h2 data-i18n="ops_health_title">连接健康检查</h2>
+          <p data-i18n="ops_health_desc">一键检查本地证书、流量接管、代理连通性与模型配置，并按当前系统给出修复建议。</p>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="pill" id="e2eOverallPill"><span class="dot"></span><span>尚未检查</span></span>
-          <button class="btn primary sm" id="e2eCheckBtn" type="button">一键健康检查</button>
+          <span class="pill" id="e2eOverallPill"><span class="dot"></span><span data-i18n="pill_not_checked">尚未检查</span></span>
+          <button class="btn primary sm" id="e2eCheckBtn" type="button" data-i18n="btn_run_e2e">一键健康检查</button>
         </div>
       </div>
 
       <div class="ops-status-strip">
-        <div class="stat"><span>主文本模型</span><b id="statPrimary">-</b></div>
-        <div class="stat"><span>语音模式状态</span><b id="statVoice">-</b></div>
-        <div class="stat"><span>流量接管状态</span><b id="statRoute">-</b></div>
+        <div class="stat"><span data-i18n="stat_primary_label">主文本模型</span><b id="statPrimary">-</b></div>
+        <div class="stat"><span data-i18n="stat_voice_label">语音模式状态</span><b id="statVoice">-</b></div>
+        <div class="stat"><span data-i18n="stat_route_label">流量接管状态</span><b id="statRoute">-</b></div>
       </div>
 
       <div class="ops-banner" id="opsHealthBanner" hidden></div>
 
       <div class="e2e-list" id="e2eList">
-        <div class="hint-line">点击右上角「一键健康检查」，系统将自动排查每一项配置并给出中文修复指引。</div>
+        <div class="hint-line" data-i18n="e2e_empty_hint">点击右上角「一键健康检查」，系统将自动排查每一项配置并给出修复指引。</div>
       </div>
     </div>
 
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>流量接管与首次引导</h2>
-          <p>按需初始化本地目录与 Root CA 信任，并一键开启或停止流量接管（仅在接管或还原系统路由时请求管理员授权）。</p>
+          <h2 data-i18n="ops_routing_title">流量接管与首次引导</h2>
+          <p data-i18n="ops_routing_desc">按需初始化本地目录与 Root CA 信任，并一键开启或停止流量接管（仅在接管或还原系统路由时请求管理员授权）。</p>
         </div>
         <span class="pill" id="routingControlPill"><span class="dot"></span><span>未接管</span></span>
       </div>
 
       <div class="actions" style="border-top:none;padding-top:0;">
-        <button class="btn" id="caTrustBtn" type="button">准备并信任本地 CA</button>
-        <button class="btn primary" id="startRoutingBtn" type="button">开启流量接管</button>
-        <button class="btn danger" id="stopRoutingBtn" type="button">停止并恢复网络</button>
+        <button class="btn" id="caTrustBtn" type="button" data-i18n="btn_ca_trust">准备并信任本地 CA</button>
+        <button class="btn primary" id="startRoutingBtn" type="button" data-i18n="btn_start_routing">开启流量接管</button>
+        <button class="btn danger" id="stopRoutingBtn" type="button" data-i18n="btn_stop_routing">停止并恢复网络</button>
       </div>
     </div>
 
     <div class="card">
       <div class="card-head">
         <div>
-          <h2>维护与版本更新</h2>
-          <p>刷新当前运行状态、安全还原 Hosts 接管，或检查并更新 Skydiving 版本。</p>
+          <h2 data-i18n="ops_maint_title">维护与版本更新</h2>
+          <p data-i18n="ops_maint_desc">刷新当前运行状态、安全还原 Hosts 接管，或检查并更新 Skydiving 版本。</p>
         </div>
-        <button class="btn sm" id="refreshStateBtn" type="button">刷新状态</button>
+        <button class="btn sm" id="refreshStateBtn" type="button" data-i18n="btn_refresh">刷新状态</button>
       </div>
 
       <div class="actions" style="border-top:none;padding-top:0;">
-        <button class="btn danger" id="rollbackBtn" type="button">回滚 Hosts</button>
-        <button class="btn" id="checkUpdateBtn" type="button">检查更新</button>
-        <button class="btn" id="updateBtn" type="button">一键更新</button>
+        <button class="btn danger" id="rollbackBtn" type="button" data-i18n="btn_rollback">回滚 Hosts</button>
+        <button class="btn" id="checkUpdateBtn" type="button" data-i18n="btn_check_update">检查更新</button>
+        <button class="btn" id="updateBtn" type="button" data-i18n="btn_update_now">一键更新</button>
         <span class="spacer"></span>
-        <span class="field-sub" id="updateStatus">版本检查：未执行</span>
+        <span class="field-sub" id="updateStatus" data-i18n="update_not_checked">版本检查：未执行</span>
       </div>
 
       <div class="ops-banner" id="opsActionBanner" hidden></div>
     </div>
 
     <details class="tech-drawer" id="opsTechDetails">
-      <summary>技术详情与原始诊断日志</summary>
+      <summary data-i18n="summary_ops_tech">技术详情与原始诊断日志</summary>
       <div class="tech-drawer-body">
         <div class="ops-tech-meta">
           <div class="ops-tech-row">
             <span id="pathsHint">配置文件：-</span>
           </div>
           <div class="ops-tech-row">
-            <span>连接池复用次数：<b id="statPoolHits">0</b></span>
-            <button class="btn sm" id="copyLogBtn" type="button">复制诊断 JSON</button>
+            <span><span data-i18n="pool_hits_label">连接池复用次数：</span><b id="statPoolHits">0</b></span>
+            <button class="btn sm" id="copyLogBtn" type="button" data-i18n="btn_copy_log">复制诊断 JSON</button>
           </div>
         </div>
-        <pre id="output">尚未执行诊断或维护操作。</pre>
+        <pre id="output" data-i18n="output_empty">尚未执行诊断或维护操作。</pre>
       </div>
     </details>
   </section>
@@ -1905,11 +1986,11 @@ UI_HTML = r"""<!doctype html>
 
 <div class="modal-backdrop" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle" aria-describedby="confirmModalDesc" hidden>
   <div class="modal-card">
-    <h3 id="confirmModalTitle">确认操作</h3>
+    <h3 id="confirmModalTitle" data-i18n="modal_default_title">确认操作</h3>
     <p id="confirmModalDesc"></p>
     <div class="modal-actions">
-      <button class="btn" id="confirmModalCancel" type="button">取消</button>
-      <button class="btn danger-solid" id="confirmModalOk" type="button">确认</button>
+      <button class="btn" id="confirmModalCancel" type="button" data-i18n="btn_cancel">取消</button>
+      <button class="btn danger-solid" id="confirmModalOk" type="button" data-i18n="btn_confirm">确认</button>
     </div>
   </div>
 </div>
@@ -1918,30 +1999,188 @@ UI_HTML = r"""<!doctype html>
 
 <script>
 const $ = id => document.getElementById(id);
-const KIND_LABELS = {
-  openai_compatible: "OpenAI 兼容",
-  anthropic: "Anthropic",
-  gemini_interactions: "Gemini",
-  ollama: "Ollama 本地",
-};
-const TRANSPORT_LABELS = {
-  auto: "自动",
-  webrtc: "WebRTC (HTTPS)",
-  websocket: "WebSocket (WSS)",
-  http: "HTTP",
-};
-
-const PROVIDER_DISPLAY = {
-  openai: { label: "OpenAI", badge: "默认推荐", badgeClass: "rec" },
-  anthropic: { label: "Anthropic" },
-  gemini: { label: "Gemini" },
-  deepseek: { label: "DeepSeek" },
-  qwen: { label: "Qwen" },
-  kimi: { label: "Kimi" },
-  ollama: { label: "Ollama", badge: "本地免密钥", badgeClass: "local" },
-  custom: { label: "自定义" },
-};
 const PROVIDER_ORDER = ["openai", "anthropic", "gemini", "deepseek", "qwen", "kimi", "ollama", "custom"];
+const THINKING_OPTION_KEYS = [
+  ["", "thinking_auto"],
+  ["none", "thinking_none"],
+  ["minimal", "thinking_minimal"],
+  ["low", "thinking_low"],
+  ["medium", "thinking_medium"],
+  ["high", "thinking_high"],
+  ["xhigh", "thinking_xhigh"],
+];
+
+let currentLang = (function detectInitialLang() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const qLang = (params.get("lang") || "").toLowerCase();
+    if (qLang === "zh" || qLang === "en") return qLang;
+    const htmlLang = (document.documentElement.dataset.lang || "").toLowerCase();
+    if (htmlLang === "en") return "en";
+    const saved = (localStorage.getItem("skydiving_lang") || "").toLowerCase();
+    if (saved === "zh" || saved === "en") return saved;
+  } catch {}
+  return "zh";
+})();
+let i18nBundles = { zh: {}, en: {} };
+let voicePresetsByLang = { zh: [], en: [] };
+let lastE2EResult = null;
+
+function tr(key, vars) {
+  const cur = (i18nBundles[currentLang] && i18nBundles[currentLang][key]);
+  const fb = (i18nBundles.zh && i18nBundles.zh[key]);
+  let text = (cur !== undefined ? cur : (fb !== undefined ? fb : key));
+  if (vars && typeof text === "string") {
+    text = text.replace(/\{(\w+)\}/g, (_, k) => (vars[k] !== undefined && vars[k] !== null ? String(vars[k]) : ""));
+  }
+  return text;
+}
+
+function getKindLabel(kind) {
+  const map = {
+    openai_compatible: "kind_openai_compatible",
+    anthropic: "kind_anthropic",
+    gemini_interactions: "kind_gemini_interactions",
+    ollama: "kind_ollama",
+  };
+  return map[kind] ? tr(map[kind]) : kind;
+}
+
+function getTransportLabel(trKey) {
+  const map = {
+    auto: "transport_auto",
+    webrtc: "transport_webrtc",
+    websocket: "transport_websocket",
+    http: "transport_http",
+  };
+  return map[trKey] ? tr(map[trKey]) : trKey;
+}
+
+function getProviderDisplay(name) {
+  if (name === "openai") return { label: "OpenAI", badge: tr("provider_badge_rec"), badgeClass: "rec" };
+  if (name === "anthropic") return { label: "Anthropic" };
+  if (name === "gemini") return { label: "Gemini" };
+  if (name === "deepseek") return { label: "DeepSeek" };
+  if (name === "qwen") return { label: "Qwen" };
+  if (name === "kimi") return { label: "Kimi" };
+  if (name === "ollama") return { label: "Ollama", badge: tr("provider_badge_local"), badgeClass: "local" };
+  if (name === "custom") return { label: tr("provider_custom") };
+  return { label: name };
+}
+
+function updateThinkingSelectOptions(sel) {
+  if (!sel) return;
+  const curVal = sel.value;
+  Array.from(sel.options).forEach(opt => {
+    const pair = THINKING_OPTION_KEYS.find(([v]) => v === opt.value);
+    if (pair) opt.textContent = tr(pair[1]);
+  });
+  sel.value = curVal;
+}
+
+function syncKeyToggleLabels() {
+  const pairs = [
+    ["apiKey", "toggleKeyBtn"],
+    ["secondaryApiKey", "toggleSecondaryKeyBtn"],
+    ["voiceApiKey", "toggleVoiceKeyBtn"],
+  ];
+  pairs.forEach(([inpId, btnId]) => {
+    const inp = $(inpId);
+    const btn = $(btnId);
+    if (inp && btn) btn.textContent = inp.type === "text" ? tr("btn_hide") : tr("btn_show");
+  });
+}
+
+function applyLanguage(lang, opts = {}) {
+  const next = (lang === "en") ? "en" : "zh";
+  currentLang = next;
+  document.documentElement.lang = next === "en" ? "en" : "zh-CN";
+  document.documentElement.dataset.lang = next;
+  if (i18nBundles[next] && i18nBundles[next].page_title) {
+    document.title = tr("page_title");
+  }
+  document.querySelectorAll("[data-lang-btn]").forEach(btn => {
+    btn.setAttribute("aria-pressed", btn.dataset.langBtn === next ? "true" : "false");
+  });
+  if ($("textStatusPill")) $("textStatusPill").title = tr("pill_text_title");
+  if ($("voiceStatusPill")) $("voiceStatusPill").title = tr("pill_voice_title");
+
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    const key = el.dataset.i18n;
+    if (!key) return;
+    if (el.id === "output" && el.dataset.hasOutput === "1") return;
+    if (el.id === "updateStatus" && el.dataset.hasUpdate === "1") return;
+    const val = tr(key);
+    if (val !== key) el.textContent = val;
+  });
+  document.querySelectorAll("[data-i18n-ph]").forEach(el => {
+    const key = el.dataset.i18nPh;
+    if (!key) return;
+    const val = tr(key);
+    if (val !== key) el.placeholder = val;
+  });
+  document.querySelectorAll("[data-i18n-aria]").forEach(el => {
+    const key = el.dataset.i18nAria;
+    if (!key) return;
+    const val = tr(key);
+    if (val !== key) el.setAttribute("aria-label", val);
+  });
+
+  updateThinkingSelectOptions($("primaryThinking"));
+  updateThinkingSelectOptions($("secondaryThinking"));
+  syncKeyToggleLabels();
+
+  if (voicePresetsByLang[next] && voicePresetsByLang[next].length) {
+    voicePresets = voicePresetsByLang[next];
+  }
+
+  ["provider", "secondaryProvider"].forEach(id => {
+    const sel = $(id);
+    if (!sel) return;
+    Array.from(sel.options).forEach(o => {
+      const p = getProviderMeta(o.value);
+      if (p) o.textContent = `${p.name} · ${getKindLabel(p.kind)}`;
+    });
+  });
+
+  if (providers.length) {
+    renderProviderPresets();
+    updateBaseUrlPreview();
+    updateSecondaryBaseUrlPreview();
+    updateKeyHintForProvider($("provider").value);
+    updateSecondaryKeyHint();
+    updateFetchPrimaryButtonState();
+  }
+  if (voicePresets.length) {
+    renderVoicePresets();
+    selectVoicePreset(activeVoicePreset, false);
+    updateVoiceKeySourceUI();
+  }
+  if (appState) {
+    renderOpsPanel(appState);
+    renderHeaderPills(appState);
+  }
+  if (lastE2EResult) {
+    renderE2EResult(lastE2EResult);
+  }
+
+  if (opts.persist) {
+    try { localStorage.setItem("skydiving_lang", next); } catch {}
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set("lang", next);
+      history.replaceState(null, "", url.pathname + url.search + url.hash);
+    } catch {}
+    fetch("/skydiving/ui/api/prefs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lang: next }),
+    }).catch(() => {});
+  }
+  if (opts.showToastMsg) {
+    showToast(tr("toast_lang_switched"));
+  }
+}
 
 let appState = null;
 let providers = [];
@@ -1980,7 +2219,7 @@ function withButtonLoading(btn, loadingLabel, asyncFn, onRestore) {
     });
 }
 
-function confirmAction({ title, message, confirmLabel = "确认", cancelLabel = "取消", danger = true }) {
+function confirmAction({ title, message, confirmLabel, cancelLabel, danger = true }) {
   const modal = $("confirmModal");
   const titleEl = $("confirmModalTitle");
   const descEl = $("confirmModalDesc");
@@ -1991,10 +2230,10 @@ function confirmAction({ title, message, confirmLabel = "确认", cancelLabel = 
     activeModalResolver = null;
   }
   lastFocusedBeforeModal = document.activeElement;
-  titleEl.textContent = title || "确认操作";
+  titleEl.textContent = title || tr("modal_default_title");
   descEl.textContent = message || "";
-  okBtn.textContent = confirmLabel;
-  cancelBtn.textContent = cancelLabel;
+  okBtn.textContent = confirmLabel || tr("btn_confirm");
+  cancelBtn.textContent = cancelLabel || tr("btn_cancel");
   okBtn.className = "btn " + (danger ? "danger-solid" : "primary");
   modal.hidden = false;
   requestAnimationFrame(() => {
@@ -2269,7 +2508,8 @@ function getPresetMeta(id) {
 }
 
 function setPill(el, cls, text) {
-  el.className = "pill" + (cls ? " " + cls : "");
+  const isBtn = el.tagName === "BUTTON";
+  el.className = "pill" + (isBtn ? " pill-btn" : "") + (cls ? " " + cls : "");
   const span = el.querySelectorAll("span")[1] || el;
   span.textContent = text;
 }
@@ -2284,7 +2524,7 @@ function updateBaseUrlToggleLabel() {
   const cur = ($("baseUrl").value || "").trim();
   const p = getProviderMeta($("provider").value);
   const shown = cur || (p ? p.base_url : "");
-  $("baseUrlToggleLabel").textContent = shown ? `自定义接口地址 (${shown})` : "自定义接口地址";
+  $("baseUrlToggleLabel").textContent = shown ? tr("btn_custom_base_url_with_val", { url: shown }) : tr("btn_custom_base_url");
 }
 
 function renderProviderPresets() {
@@ -2295,7 +2535,7 @@ function renderProviderPresets() {
     ...providers.filter(p => !PROVIDER_ORDER.includes(p.name)),
   ];
   ordered.forEach(p => {
-    const meta = PROVIDER_DISPLAY[p.name] || { label: p.name };
+    const meta = getProviderDisplay(p.name);
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "provider-tile";
@@ -2350,8 +2590,9 @@ function updateFetchPrimaryButtonState() {
   const canFetch = !needsKey || !!p.api_key_set || hasTypedKey;
   btn.disabled = !canFetch;
   if (!canFetch) {
-    btn.title = "填入密钥后可用";
-    hint.textContent = "填入密钥后可用";
+    const needHint = tr("fetch_need_key_hint");
+    btn.title = needHint;
+    hint.textContent = needHint;
   } else {
     btn.title = "";
     hint.textContent = "";
@@ -2386,7 +2627,7 @@ function selectTextProvider(name, userTriggered) {
         $("primaryModel").value = name === "custom" ? "" : (p.default_model || "");
       }
       lastFetchedModels.primary = [];
-      $("primaryModelsCount").textContent = "可搜索拉取结果，或手填任意模型 ID";
+      $("primaryModelsCount").textContent = tr("sub_primary_models");
     }
     const isCustom = name === "custom";
     const curUrl = ($("baseUrl").value || "").trim();
@@ -2411,7 +2652,7 @@ function updateKeyHintForProvider(name) {
   const toggleBtn = $("toggleKeyBtn");
   const clearBtn = $("clearKeyBtn");
   el.className = "hint-line";
-  if (!p) { el.textContent = "未检测到密钥"; return; }
+  if (!p) { el.textContent = tr("key_hint_none"); return; }
   const isLocalNoKey = !p.api_key_env;
   row.hidden = isLocalNoKey;
   keyInp.disabled = isLocalNoKey;
@@ -2419,19 +2660,19 @@ function updateKeyHintForProvider(name) {
   clearBtn.disabled = isLocalNoKey;
   if (isLocalNoKey) {
     keyInp.value = "";
-    el.textContent = "当前服务商为本地模式，无需 API Key";
+    el.textContent = tr("key_hint_local");
     el.classList.add("ok");
   } else if (p.api_key_is_placeholder) {
-    keyInp.placeholder = `粘贴 ${p.api_key_env} 后即可拉取或保存`;
-    el.textContent = `检测到示例占位符 (${p.api_key_env})，请粘贴真实密钥`;
+    keyInp.placeholder = tr("ph_key_paste_env", { env: p.api_key_env });
+    el.textContent = tr("key_hint_placeholder", { env: p.api_key_env });
     el.classList.add("warn");
   } else if (p.api_key_set) {
-    keyInp.placeholder = `留空保持当前 ${p.api_key_env} 不变；粘贴新密钥可覆盖`;
-    el.textContent = `已配置 (${p.api_key_env}: ${p.api_key_hint || "****"}) · 留空保存不会覆盖`;
+    keyInp.placeholder = tr("ph_key_keep_env", { env: p.api_key_env });
+    el.textContent = tr("key_hint_set", { env: p.api_key_env, hint: p.api_key_hint || "****" });
     el.classList.add("ok");
   } else {
-    keyInp.placeholder = `粘贴 ${p.api_key_env} 后即可拉取或保存`;
-    el.textContent = `未检测到 ${p.api_key_env}，填入密钥后自动解锁在线拉取模型`;
+    keyInp.placeholder = tr("ph_key_paste_env", { env: p.api_key_env });
+    el.textContent = tr("key_hint_missing", { env: p.api_key_env });
     el.classList.add("warn");
   }
 }
@@ -2441,6 +2682,8 @@ function updateSecondaryKeyHint() {
   const el = $("secondaryKeyHint");
   const wrap = $("secondaryApiKeyWrap");
   const inp = $("secondaryApiKey");
+  const toggleBtn = $("toggleSecondaryKeyBtn");
+  const clearBtn = $("clearSecondaryKeyBtn");
   if (!p) return;
   const isLocalNoKey = !p.api_key_env;
   if (wrap) wrap.hidden = isLocalNoKey;
@@ -2448,24 +2691,54 @@ function updateSecondaryKeyHint() {
     inp.disabled = isLocalNoKey;
     if (isLocalNoKey) inp.value = "";
   }
-  if (isLocalNoKey) el.textContent = "无需密钥";
-  else if (p.api_key_set) el.textContent = `已配置 ${p.api_key_env} (${p.api_key_hint || "****"})`;
-  else el.textContent = `未配置 ${p.api_key_env}`;
+  if (toggleBtn) toggleBtn.disabled = isLocalNoKey;
+  if (clearBtn) clearBtn.disabled = isLocalNoKey;
+  el.className = "hint-line";
+  if (isLocalNoKey) {
+    el.textContent = tr("sec_key_local");
+    el.classList.add("ok");
+  } else if (p.api_key_set) {
+    el.textContent = tr("sec_key_set", { env: p.api_key_env, hint: p.api_key_hint || "****" });
+    el.classList.add("ok");
+  } else {
+    el.textContent = tr("sec_key_unset", { env: p.api_key_env });
+    el.classList.add("warn");
+  }
+}
+
+function updateSecondaryBaseUrlPreview() {
+  const el = $("secondaryBaseUrlPreview");
+  if (!el) return;
+  const p = getProviderMeta($("secondaryProvider").value);
+  const kind = p ? p.kind : "openai_compatible";
+  const typed = ($("secondaryBaseUrl").value || "").trim();
+  const effective = typed || (p ? (p.base_url || "") : "");
+  const full = normalizePreviewUrl(effective, kind);
+  el.textContent = "";
+  if (!full) {
+    el.textContent = typed ? tr("preview_invalid") : tr("preview_placeholder");
+    return;
+  }
+  const lbl = document.createTextNode(typed ? tr("preview_prefix") : tr("secondary_preview_default"));
+  const code = document.createElement("code");
+  code.textContent = full;
+  el.appendChild(lbl);
+  el.appendChild(code);
 }
 
 function updateBaseUrlPreview() {
   const p = getProviderMeta($("provider").value);
   const kind = p ? p.kind : "openai_compatible";
-  $("providerKindPill").textContent = KIND_LABELS[kind] || kind;
+  $("providerKindPill").textContent = getKindLabel(kind);
   updateBaseUrlToggleLabel();
   const full = normalizePreviewUrl($("baseUrl").value, kind);
   const el = $("baseUrlPreview");
   el.textContent = "";
   if (!full) {
-    el.textContent = "请输入合法的 http:// 或 https:// Base URL";
+    el.textContent = tr("preview_invalid");
     return;
   }
-  const lbl = document.createTextNode("实际请求端点：");
+  const lbl = document.createTextNode(tr("preview_prefix"));
   const code = document.createElement("code");
   code.textContent = full;
   el.appendChild(lbl);
@@ -2478,9 +2751,9 @@ function updateVoiceKeySourceUI() {
   });
   const p = getProviderMeta($("provider").value);
   if (p) {
-    if (!p.api_key_env) $("reuseKeyDesc").textContent = "当前主服务商无需密钥";
-    else if (p.api_key_set) $("reuseKeyDesc").textContent = `将使用 ${p.api_key_env} (${p.api_key_hint || "****"})`;
-    else $("reuseKeyDesc").textContent = `注意：主密钥 ${p.api_key_env} 尚未配置`;
+    if (!p.api_key_env) $("reuseKeyDesc").textContent = tr("key_src_primary_local");
+    else if (p.api_key_set) $("reuseKeyDesc").textContent = tr("key_src_primary_set", { env: p.api_key_env, hint: p.api_key_hint || "****" });
+    else $("reuseKeyDesc").textContent = tr("key_src_primary_missing", { env: p.api_key_env });
   }
   const isCustomKey = activeKeySource === "custom";
   $("voiceCustomKeyWrap").hidden = !isCustomKey;
@@ -2490,13 +2763,13 @@ function updateVoiceKeySourceUI() {
     const envName = appState.realtime_api_key_env || "SKYDIVING_REALTIME_API_KEY";
     $("voiceKeyEnvLabel").textContent = envName;
     if (appState.realtime_api_key_is_placeholder) {
-      el.textContent = `检测到示例占位符 (${envName})，请粘贴真实语音密钥`;
+      el.textContent = tr("voice_key_hint_placeholder", { env: envName });
       el.classList.add("warn");
     } else if (appState.realtime_api_key_set) {
-      el.textContent = `已配置 (${envName}: ${appState.realtime_api_key_hint || "****"}) · 留空保存不会覆盖`;
+      el.textContent = tr("voice_key_hint_set", { env: envName, hint: appState.realtime_api_key_hint || "****" });
       el.classList.add("ok");
     } else {
-      el.textContent = `未配置独立密钥 (${envName})`;
+      el.textContent = tr("voice_key_hint_unset", { env: envName });
       el.classList.add("warn");
     }
   }
@@ -2514,9 +2787,9 @@ function updateVoiceUrlDisplay() {
       $("voiceUrl").value,
       activeVoiceTransport
     );
-    $("voiceUrlModeHint").textContent = "根据上方预设实时生成（切到「自定义端点」可手动编辑）";
+    $("voiceUrlModeHint").textContent = tr("sub_voice_url_auto");
   } else {
-    $("voiceUrlModeHint").textContent = "支持 https://、http://、wss://、ws:// 完整端点";
+    $("voiceUrlModeHint").textContent = tr("sub_voice_url_custom");
   }
   const u = ($("voiceUrl").value || "").trim();
   const note = $("voiceUrlNote");
@@ -2531,36 +2804,39 @@ function updateVoiceUrlDisplay() {
 
   if (isOff) {
     protoPill.className = "pill";
-    protoPill.textContent = "仅文本模式";
-    note.textContent = "当前语音模式已关闭（仅使用文本模型）。";
+    protoPill.textContent = tr("pill_voice_text_only");
+    note.textContent = tr("voice_note_off");
     if (techEl) {
-      techEl.textContent = "当前 voice_mode=off：仅使用文本模型与画面上下文，不发起实时语音信令连接。";
+      techEl.textContent = tr("voice_tech_off");
     }
     return;
   }
 
   const techParts = [];
   if (meta && meta.tech_detail) techParts.push(meta.tech_detail);
-  techParts.push(`桥接状态：${brReady ? `已就绪 (${br.mode || "aiortc"} ${br.aiortc_version || ""})` : "未安装（可点击「启用内置语音桥接」或在终端运行 skydiving bridge-setup）"}`);
-  if (u) techParts.push(`当前端点：${u}`);
+  const brLabel = currentLang === "en"
+    ? `Bridge status: ${brReady ? `Ready (${br.mode || "aiortc"} ${br.aiortc_version || ""})` : "Not installed (click Enable Built-in Voice Bridge or run skydiving bridge-setup)"}`
+    : `桥接状态：${brReady ? `已就绪 (${br.mode || "aiortc"} ${br.aiortc_version || ""})` : "未安装（可点击「启用内置语音桥接」或在终端运行 skydiving bridge-setup）"}`;
+  techParts.push(brLabel);
+  if (u) techParts.push((currentLang === "en" ? "Current endpoint: " : "当前端点：") + u);
   if (techEl) techEl.textContent = techParts.join("\n");
 
   if (!u) {
     protoPill.className = "pill warn";
-    protoPill.textContent = "未填写端点";
-    note.textContent = "请填写上方服务地址或选择预设，面板会自动生成语音端点。";
+    protoPill.textContent = tr("voice_pill_unset");
+    note.textContent = tr("voice_note_unset");
     return;
   }
   if (/^wss?:\/\//i.test(u)) {
     if (brReady && br.websockets_available) {
       protoPill.className = "pill ok";
-      protoPill.textContent = "语音桥接已就绪";
-      note.textContent = "内置语音桥接已就绪，保存后即可在 Skydive 中使用该实时语音服务。";
+      protoPill.textContent = tr("voice_pill_bridge_ok");
+      note.textContent = tr("voice_note_ws_ok");
       note.classList.add("ok");
     } else {
       protoPill.className = "pill info";
-      protoPill.textContent = "待启用内置语音桥接";
-      note.textContent = "点击下方「启用内置语音桥接」后，即可将该语音服务接入 Skydive 桌面端。";
+      protoPill.textContent = tr("voice_pill_bridge_needed");
+      note.textContent = tr("voice_note_ws_need");
       note.classList.add("warn");
     }
   } else if (/^https?:\/\//i.test(u)) {
@@ -2574,27 +2850,27 @@ function updateVoiceUrlDisplay() {
     if (isNeedsBridge && activeVoicePreset !== "skybridge_agent") {
       if (brReady) {
         protoPill.className = "pill ok";
-        protoPill.textContent = "语音桥接已就绪";
-        note.textContent = "内置语音桥接已就绪，保存后即可直接连接 Skydive 桌面端。";
+        protoPill.textContent = tr("voice_pill_bridge_ok");
+        note.textContent = tr("voice_note_webrtc_ok");
         note.classList.add("ok");
       } else {
         protoPill.className = "pill warn";
-        protoPill.textContent = "待启用内置语音桥接";
-        note.textContent = "请点击下方「启用内置语音桥接」，完成准备后即可直接连接 Skydive 桌面端。";
+        protoPill.textContent = tr("voice_pill_bridge_needed");
+        note.textContent = tr("voice_note_webrtc_need");
         note.classList.add("warn");
       }
     } else {
       protoPill.className = "pill ok";
-      protoPill.textContent = activeVoicePreset === "skybridge_agent" ? "语音代理就绪" : "实时语音就绪";
+      protoPill.textContent = activeVoicePreset === "skybridge_agent" ? tr("voice_pill_agent_ok") : tr("voice_pill_direct_ok");
       note.textContent = activeVoicePreset === "skybridge_agent"
-        ? "将直接连接该语音代理服务，保存并测试通过后即可使用。"
-        : "实时语音端点格式有效，保存并测试通过后即可使用。";
+        ? tr("voice_note_agent_ok")
+        : tr("voice_note_direct_ok");
       note.classList.add("ok");
     }
   } else {
     protoPill.className = "pill danger";
-    protoPill.textContent = "地址无效";
-    note.textContent = "URL 必须以 https://、http://、wss:// 或 ws:// 开头。";
+    protoPill.textContent = tr("voice_pill_invalid");
+    note.textContent = tr("voice_note_invalid");
     note.classList.add("danger");
   }
 }
@@ -2631,13 +2907,13 @@ function renderVoiceTransports(meta) {
   }
   wrap.hidden = false;
   if (!list.includes(activeVoiceTransport)) activeVoiceTransport = meta.default_transport || list[0];
-  list.forEach(tr => {
+  list.forEach(trKey => {
     const b = document.createElement("button");
     b.type = "button";
-    b.textContent = TRANSPORT_LABELS[tr] || tr;
-    b.setAttribute("aria-pressed", tr === activeVoiceTransport ? "true" : "false");
+    b.textContent = getTransportLabel(trKey);
+    b.setAttribute("aria-pressed", trKey === activeVoiceTransport ? "true" : "false");
     b.addEventListener("click", () => {
-      activeVoiceTransport = tr;
+      activeVoiceTransport = trKey;
       renderVoiceTransports(meta);
       updateVoiceUrlDisplay();
       syncDirtyState();
@@ -2681,11 +2957,11 @@ function selectVoicePreset(presetId, userTriggered) {
     const presetModels = (meta.models || []).map(id => ({ id, label: id, category: "voice", owned_by: "preset" }));
     lastFetchedModels.voice = presetModels;
     $("voiceModel").value = (draft && draft.model !== undefined) ? draft.model : ((meta.models && meta.models[0]) || "");
-    $("voiceModelsCount").textContent = `已载入 ${presetModels.length} 个常用模型，可点击「拉取语音模型」或手填`;
+    $("voiceModelsCount").textContent = tr("voice_models_loaded_preset", { count: presetModels.length });
   }
   renderVoiceTransports(meta);
   // Guide box
-  $("voiceGuideTitle").textContent = `${meta.label} 配置步骤`;
+  $("voiceGuideTitle").textContent = tr("voice_guide_title_fmt", { label: meta.label });
   const ol = $("voiceGuideSteps");
   ol.textContent = "";
   (meta.steps || []).forEach(line => {
@@ -2716,14 +2992,14 @@ function updateVoiceModeUI() {
 }
 
 function renderHeaderPills(s) {
-  if (!s.api_key_set) setPill($("textStatusPill"), "warn", `文本：待配密钥`);
-  else setPill($("textStatusPill"), "ok", `文本：${s.primary_model || s.provider}`);
+  if (!s.api_key_set) setPill($("textStatusPill"), "warn", tr("pill_text_need_key"));
+  else setPill($("textStatusPill"), "ok", tr("pill_text_ready", { name: s.primary_model || s.provider }));
 
-  if (s.voice_mode === "off") setPill($("voiceStatusPill"), "", "语音：已关闭");
-  else if (!s.realtime_upstream_url) setPill($("voiceStatusPill"), "warn", "语音：未配置");
+  if (s.voice_mode === "off") setPill($("voiceStatusPill"), "", tr("pill_voice_off"));
+  else if (!s.realtime_upstream_url) setPill($("voiceStatusPill"), "warn", tr("pill_voice_unset"));
   else if (!s.realtime_effective_key_set && !/^https?:\/\/(127\.0\.0\.1|localhost)/i.test(s.realtime_upstream_url) && !/^wss?:\/\/(127\.0\.0\.1|localhost)/i.test(s.realtime_upstream_url)) {
-    setPill($("voiceStatusPill"), "warn", "语音：待配密钥");
-  } else setPill($("voiceStatusPill"), "ok", `语音：${s.realtime_model || "已就绪"}`);
+    setPill($("voiceStatusPill"), "warn", tr("pill_voice_need_key"));
+  } else setPill($("voiceStatusPill"), "ok", tr("pill_voice_ready", { name: s.realtime_model || (currentLang === "en" ? "Ready" : "已就绪") }));
 }
 
 function renderTextPanel(s) {
@@ -2764,6 +3040,7 @@ function renderTextPanel(s) {
   $("secondaryThinking").value = s.secondary_thinking_level || "";
   $("secondaryApiKey").value = "";
   selectTextProvider(initialProvider, false);
+  updateSecondaryBaseUrlPreview();
   updateSecondaryKeyHint();
   serverSnapshot.text = getTextFormValues();
 }
@@ -2793,31 +3070,39 @@ function renderVoicePanel(s) {
 function renderOpsPanel(s) {
   const modelLabel = (s.primary_model && !isPlaceholderModelVal(s.primary_model))
     ? `${s.provider} / ${s.primary_model}`
-    : (s.api_key_set ? `${s.provider}（待选模型）` : "尚未完成配置");
+    : (s.api_key_set ? tr("stat_primary_need_model", { provider: s.provider }) : tr("stat_primary_unset"));
   $("statPrimary").textContent = modelLabel;
   $("statPrimary").title = `${s.provider} / ${s.primary_model || "-"}`;
 
-  let voiceLabel = "未配置";
-  if (s.voice_mode === "off") voiceLabel = "仅文本模式（已关闭）";
-  else if (s.realtime_upstream_url) voiceLabel = s.realtime_model ? `已启用 · ${s.realtime_model}` : "已启用语音端点";
+  let voiceLabel = tr("stat_voice_unset");
+  if (s.voice_mode === "off") voiceLabel = tr("stat_voice_off");
+  else if (s.realtime_upstream_url) voiceLabel = s.realtime_model ? tr("stat_voice_enabled", { model: s.realtime_model }) : tr("stat_voice_enabled_generic");
   $("statVoice").textContent = voiceLabel;
   $("statVoice").title = s.realtime_upstream_url || "";
 
   const routeActive = !!(s.routing && s.routing.has_managed_block);
-  $("statRoute").textContent = routeActive ? "已开启本地接管" : "未接管（常规状态）";
+  $("statRoute").textContent = routeActive ? tr("stat_route_active") : tr("stat_route_inactive");
   if ($("routingControlPill")) {
-    setPill($("routingControlPill"), routeActive ? "ok" : "", routeActive ? "已开启接管" : "未接管");
+    setPill($("routingControlPill"), routeActive ? "ok" : "", routeActive ? tr("pill_route_active") : tr("pill_route_inactive"));
   }
   if ($("startRoutingBtn")) $("startRoutingBtn").disabled = routeActive;
   if ($("stopRoutingBtn")) $("stopRoutingBtn").disabled = !routeActive;
   $("statPoolHits").textContent = String((s.connection_pool && s.connection_pool.pool_hits) ?? 0);
-  $("pathsHint").textContent = `配置文件：${s.config_path || "-"} ｜ 密钥文件：${s.env_path || "-"}`;
+  $("pathsHint").textContent = tr("paths_hint_fmt", { cfg: s.config_path || "-", env: s.env_path || "-" });
 }
 
 function renderState(s, scope = "all") {
   appState = s;
+  if (s.i18n_bundles) i18nBundles = s.i18n_bundles;
+  if (s.realtime_presets_by_lang) voicePresetsByLang = s.realtime_presets_by_lang;
+  if (scope === "all" && s.lang && !new URLSearchParams(window.location.search).get("lang")) {
+    const savedLocal = (() => { try { return localStorage.getItem("skydiving_lang"); } catch { return ""; } })();
+    if (!savedLocal) currentLang = s.lang === "en" ? "en" : "zh";
+  }
   providers = s.providers || [];
-  voicePresets = s.realtime_presets || [];
+  voicePresets = (voicePresetsByLang[currentLang] && voicePresetsByLang[currentLang].length)
+    ? voicePresetsByLang[currentLang]
+    : (s.realtime_presets || []);
 
   ["provider", "secondaryProvider"].forEach(id => {
     const sel = $(id);
@@ -2825,7 +3110,7 @@ function renderState(s, scope = "all") {
       providers.forEach(p => {
         const o = document.createElement("option");
         o.value = p.name;
-        o.textContent = `${p.name} · ${KIND_LABELS[p.kind] || p.kind}`;
+        o.textContent = `${p.name} · ${getKindLabel(p.kind)}`;
         sel.appendChild(o);
       });
     }
@@ -2841,8 +3126,7 @@ function renderState(s, scope = "all") {
     if (!dirtyTabs.text) renderTextPanel(s);
     if (!dirtyTabs.voice) renderVoicePanel(s);
   }
-  renderOpsPanel(s);
-  renderHeaderPills(s);
+  applyLanguage(currentLang, { persist: false, showToastMsg: false });
   syncDirtyState();
 }
 
@@ -2868,20 +3152,20 @@ function setupCombobox(inputId, listId, getItems) {
     if (!all.length) {
       const empty = document.createElement("div");
       empty.className = "combo-empty";
-      empty.textContent = "尚未拉取模型列表：可点击右侧按钮在线拉取，或直接输入自定义模型 ID。";
+      empty.textContent = tr("combo_empty_unfetched");
       list.appendChild(empty);
       return;
     }
     const meta = document.createElement("div");
     meta.className = "combo-meta";
     meta.textContent = q
-      ? `匹配 ${visible.length} / ${all.length} 个模型（直接输入也可作为自定义 ID）`
-      : `共 ${all.length} 个可选模型（可输入关键字筛选，或直接手填任意 ID）`;
+      ? tr("combo_meta_match", { visible: visible.length, total: all.length })
+      : tr("combo_meta_all", { total: all.length });
     list.appendChild(meta);
     if (!visible.length) {
       const empty = document.createElement("div");
       empty.className = "combo-empty";
-      empty.textContent = `未找到匹配项；将直接使用自定义模型 ID：${filterText}`;
+      empty.textContent = tr("combo_empty_custom", { query: filterText });
       list.appendChild(empty);
       return;
     }
@@ -2894,7 +3178,7 @@ function setupCombobox(inputId, listId, getItems) {
       mid.textContent = item.id;
       const tag = document.createElement("span");
       tag.className = "tag" + (item.category === "voice" ? " voice" : "");
-      tag.textContent = item.category === "voice" ? "语音" : (item.owned_by === "preset" ? "预设" : "文本");
+      tag.textContent = item.category === "voice" ? tr("tag_voice") : (item.owned_by === "preset" ? tr("tag_preset") : tr("tag_text"));
       row.appendChild(mid);
       row.appendChild(tag);
       row.addEventListener("mousedown", e => {
@@ -2962,7 +3246,7 @@ function renderResultCard(elId, res, fallbackTitle) {
   title.textContent = res.message || fallbackTitle;
   const badge = document.createElement("span");
   badge.className = "pill " + (isWarn ? "warn" : ok ? "ok" : "danger");
-  badge.textContent = isWarn ? "可达·鉴权通过" : ok ? "连通成功" : (res.status_code ? `HTTP ${res.status_code}` : "失败");
+  badge.textContent = isWarn ? tr("badge_reachable_auth") : ok ? tr("badge_ok") : (res.status_code ? `HTTP ${res.status_code}` : tr("badge_fail"));
   head.appendChild(title);
   head.appendChild(badge);
   box.appendChild(head);
@@ -2970,12 +3254,12 @@ function renderResultCard(elId, res, fallbackTitle) {
   const meta = document.createElement("div");
   meta.className = "result-meta";
   const pairs = [];
-  if (res.protocol) pairs.push(`协议：${res.protocol}`);
-  if (res.latency_ms !== undefined) pairs.push(`耗时：${res.latency_ms} ms`);
-  if (res.auth_header) pairs.push(`鉴权头：${res.auth_header}`);
-  if (res.auth_source) pairs.push(`密钥来源：${res.auth_source}`);
-  if (res.endpoint) pairs.push(`端点：${res.endpoint}`);
-  if (res.reply_preview) pairs.push(`回复预览：${res.reply_preview}`);
+  if (res.protocol) pairs.push(tr("meta_protocol", { val: res.protocol }));
+  if (res.latency_ms !== undefined) pairs.push(tr("meta_latency", { val: res.latency_ms }));
+  if (res.auth_header) pairs.push(tr("meta_auth_header", { val: res.auth_header }));
+  if (res.auth_source) pairs.push(tr("meta_auth_source", { val: res.auth_source }));
+  if (res.endpoint) pairs.push(tr("meta_endpoint", { val: res.endpoint }));
+  if (res.reply_preview) pairs.push(tr("meta_reply", { val: res.reply_preview }));
   pairs.forEach(txt => {
     const sp = document.createElement("span");
     sp.textContent = txt;
@@ -2992,7 +3276,7 @@ function renderResultCard(elId, res, fallbackTitle) {
   if (res.raw_detail) {
     const det = document.createElement("details");
     const sum = document.createElement("summary");
-    sum.textContent = "查看上游原始响应详情（已自动脱敏）";
+    sum.textContent = tr("raw_detail_summary");
     const pre = document.createElement("pre");
     pre.textContent = res.raw_detail;
     det.appendChild(sum);
@@ -3012,22 +3296,60 @@ async function api(path, opts) {
   return d;
 }
 
-/* Tab switching & URL hash/lang deep-linking */
+/* Tab switching, keyboard WAI-ARIA nav & URL hash/lang deep-linking */
 const TAB_IDS = ["text", "voice", "ops"];
-function switchTab(name, updateHash = false) {
+function switchTab(name, updateHash = false, focusTab = false) {
   const target = TAB_IDS.includes(name) ? name : "text";
   TAB_IDS.forEach(t => {
     const btn = $("tab-" + t);
     const panel = $("panel-" + t);
     const active = t === target;
     btn.setAttribute("aria-selected", active ? "true" : "false");
+    btn.setAttribute("tabindex", active ? "0" : "-1");
     panel.hidden = !active;
+    if (active && focusTab) btn.focus();
   });
   if (updateHash && window.location.hash !== "#" + target) {
-    try { history.replaceState(null, "", "#" + target); } catch {}
+    try {
+      const u = new URL(window.location.href);
+      u.hash = "#" + target;
+      history.replaceState(null, "", u.pathname + u.search + u.hash);
+    } catch {}
   }
 }
 TAB_IDS.forEach(t => $("tab-" + t).addEventListener("click", () => switchTab(t, true)));
+
+const tabListEl = $("mainTabs");
+if (tabListEl) {
+  tabListEl.addEventListener("keydown", e => {
+    const curIdx = TAB_IDS.findIndex(t => document.activeElement === $("tab-" + t));
+    if (curIdx < 0) return;
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (curIdx + 1) % TAB_IDS.length;
+    else if (e.key === "ArrowLeft") nextIdx = (curIdx - 1 + TAB_IDS.length) % TAB_IDS.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = TAB_IDS.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      switchTab(TAB_IDS[nextIdx], true, true);
+    }
+  });
+}
+
+if ($("textStatusPill")) {
+  $("textStatusPill").addEventListener("click", () => switchTab("text", true));
+}
+if ($("voiceStatusPill")) {
+  $("voiceStatusPill").addEventListener("click", () => switchTab("voice", true));
+}
+document.querySelectorAll("[data-lang-btn]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const targetLang = btn.dataset.langBtn;
+    if (targetLang && targetLang !== currentLang) {
+      applyLanguage(targetLang, { persist: true, showToastMsg: true });
+    }
+  });
+});
 
 function applyHashTab() {
   const h = (window.location.hash || "").replace(/^#/, "").toLowerCase();
@@ -3045,12 +3367,12 @@ window.addEventListener("hashchange", () => applyHashTab());
     const qLang = (params.get("lang") || "").toLowerCase();
     if (qLang === "zh" || qLang === "en") {
       localStorage.setItem("skydiving_lang", qLang);
+      currentLang = qLang;
       document.documentElement.lang = qLang === "zh" ? "zh-CN" : "en";
+      document.documentElement.dataset.lang = qLang;
     } else {
-      const saved = localStorage.getItem("skydiving_lang");
-      if (saved === "zh" || saved === "en") {
-        document.documentElement.lang = saved === "zh" ? "zh-CN" : "en";
-      }
+      document.documentElement.lang = currentLang === "zh" ? "zh-CN" : "en";
+      document.documentElement.dataset.lang = currentLang;
     }
   } catch {}
 })();
@@ -3097,19 +3419,60 @@ $("secondaryProvider").addEventListener("change", () => {
   activeSecondaryProvider = nextSec;
   const p = getProviderMeta(nextSec);
   lastFetchedModels.secondary = [];
-  $("secondaryModelsCount").textContent = "支持在线拉取或手填";
+  $("secondaryModelsCount").textContent = tr("sub_secondary_models");
   const draftM = secondaryModelDrafts[nextSec];
   if (draftM && (!isPlaceholderModelVal(draftM) || nextSec === "custom")) {
     $("secondaryModel").value = draftM;
   } else {
     $("secondaryModel").value = (p && nextSec !== "custom") ? (p.default_model || "") : "";
   }
+  updateSecondaryBaseUrlPreview();
   updateSecondaryKeyHint();
   syncDirtyState();
 });
-$("secondaryBaseUrl").addEventListener("input", () => syncDirtyState());
+$("secondaryBaseUrl").addEventListener("input", () => {
+  updateSecondaryBaseUrlPreview();
+  syncDirtyState();
+});
 $("secondaryThinking").addEventListener("change", () => syncDirtyState());
 $("secondaryApiKey").addEventListener("input", () => syncDirtyState());
+$("toggleSecondaryKeyBtn").addEventListener("click", () => {
+  const inp = $("secondaryApiKey");
+  const show = inp.type === "password";
+  inp.type = show ? "text" : "password";
+  $("toggleSecondaryKeyBtn").textContent = show ? tr("btn_hide") : tr("btn_show");
+});
+$("clearSecondaryKeyBtn").addEventListener("click", async () => {
+  const secProv = $("secondaryProvider").value;
+  const ok = await confirmAction({
+    title: tr("confirm_clear_sec_key_title"),
+    message: tr("confirm_clear_sec_key_msg"),
+    confirmLabel: tr("confirm_clear_ok"),
+    cancelLabel: tr("btn_cancel"),
+    danger: true,
+  });
+  if (!ok) return;
+  await withButtonLoading($("clearSecondaryKeyBtn"), tr("loading_clearing"), async () => {
+    try {
+      const d = await api("/skydiving/ui/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ secondary_provider: secProv, clear_secondary_api_key: true, lang: currentLang }),
+      });
+      appState = d;
+      providers = d.providers || [];
+      $("secondaryApiKey").value = "";
+      updateSecondaryKeyHint();
+      updateKeyHintForProvider($("provider").value);
+      updateFetchPrimaryButtonState();
+      updateVoiceKeySourceUI();
+      renderOpsPanel(d);
+      renderHeaderPills(d);
+      syncDirtyState();
+      showToast(tr("toast_sec_key_cleared"));
+    } catch (e) { showToast(tr("toast_clear_failed", { msg: e.message })); }
+  }, () => updateSecondaryKeyHint());
+});
 $("secondaryModel").addEventListener("input", () => {
   const cur = $("secondaryModel").value.trim();
   if (!isPlaceholderModelVal(cur) || $("secondaryProvider").value === "custom") {
@@ -3125,50 +3488,51 @@ $("toggleKeyBtn").addEventListener("click", () => {
   const inp = $("apiKey");
   const show = inp.type === "password";
   inp.type = show ? "text" : "password";
-  $("toggleKeyBtn").textContent = show ? "隐藏" : "显示";
+  $("toggleKeyBtn").textContent = show ? tr("btn_hide") : tr("btn_show");
 });
 $("clearKeyBtn").addEventListener("click", async () => {
   const prov = $("provider").value;
   const ok = await confirmAction({
-    title: "确认清除当前服务商 API Key？",
-    message: "清除后将从本地 .env 移除该服务商密钥，其他标签页中未保存的修改不会被覆盖。",
-    confirmLabel: "确认清除",
-    cancelLabel: "取消",
+    title: tr("confirm_clear_key_title"),
+    message: tr("confirm_clear_key_msg"),
+    confirmLabel: tr("confirm_clear_ok"),
+    cancelLabel: tr("btn_cancel"),
     danger: true,
   });
   if (!ok) return;
-  await withButtonLoading($("clearKeyBtn"), "清除中…", async () => {
+  await withButtonLoading($("clearKeyBtn"), tr("loading_clearing"), async () => {
     try {
       const d = await api("/skydiving/ui/api/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: prov, clear_api_key: true }),
+        body: JSON.stringify({ provider: prov, clear_api_key: true, lang: currentLang }),
       });
       appState = d;
       providers = d.providers || [];
       $("apiKey").value = "";
       updateKeyHintForProvider($("provider").value);
+      updateSecondaryKeyHint();
       updateFetchPrimaryButtonState();
       updateVoiceKeySourceUI();
       renderOpsPanel(d);
       renderHeaderPills(d);
       syncDirtyState();
-      showToast("已清除当前服务商密钥");
-    } catch (e) { showToast("清除失败: " + e.message); }
+      showToast(tr("toast_key_cleared"));
+    } catch (e) { showToast(tr("toast_clear_failed", { msg: e.message })); }
   }, () => updateKeyHintForProvider($("provider").value));
 });
 $("discardTextBtn").addEventListener("click", () => {
   if (!appState) return;
   renderTextPanel(appState);
   syncDirtyState();
-  showToast("已放弃文本模型页的未保存修改");
+  showToast(tr("toast_discard_text"));
 });
 
 async function fetchModelsFor(role) {
   const isSec = role === "secondary";
   const btn = $(isSec ? "fetchSecondaryBtn" : "fetchPrimaryBtn");
   const countEl = $(isSec ? "secondaryModelsCount" : "primaryModelsCount");
-  await withButtonLoading(btn, "拉取中…", async () => {
+  await withButtonLoading(btn, tr("loading_fetching"), async () => {
     try {
       const payload = isSec
         ? {
@@ -3176,12 +3540,14 @@ async function fetchModelsFor(role) {
             provider: $("secondaryProvider").value,
             base_url: $("secondaryBaseUrl").value.trim(),
             api_key: isMaskedValue($("secondaryApiKey").value) ? "" : $("secondaryApiKey").value.trim(),
+            lang: currentLang,
           }
         : {
             role: "primary",
             provider: $("provider").value,
             base_url: $("baseUrl").value.trim(),
             api_key: isMaskedValue($("apiKey").value) ? "" : $("apiKey").value.trim(),
+            lang: currentLang,
           };
       const d = await api("/skydiving/ui/api/models", {
         method: "POST",
@@ -3210,10 +3576,10 @@ $("saveBtn").addEventListener("click", async () => {
   const rawKey = $("apiKey").value.trim();
   const rawSecKey = $("secondaryApiKey").value.trim();
   if (isMaskedValue(rawKey) || isMaskedValue(rawSecKey)) {
-    renderResultCard("textResult", { ok: false, message: "检测到脱敏星号字符串，已阻止覆盖原有真实密钥。", hint: "请保持密钥框留空（保留原密钥），或粘贴完整的新密钥。" }, "阻止覆盖");
+    renderResultCard("textResult", { ok: false, message: tr("msg_masked_blocked"), hint: tr("hint_masked_blocked") }, tr("badge_fail"));
     return;
   }
-  await withButtonLoading($("saveBtn"), "保存中…", async () => {
+  await withButtonLoading($("saveBtn"), tr("loading_saving"), async () => {
     try {
       const s = await api("/skydiving/ui/api/config", {
         method: "POST",
@@ -3230,20 +3596,21 @@ $("saveBtn").addEventListener("click", async () => {
           secondary_model: $("secondaryModel").value.trim(),
           secondary_thinking_level: $("secondaryThinking").value,
           secondary_api_key: rawSecKey,
+          lang: currentLang,
         }),
       });
       renderState(s, "text");
-      const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join("；") : "配置已写入配置文件与 .env，并立即热生效。";
-      renderResultCard("textResult", { ok: true, message: "文本模型配置已保存", hint: warnText }, "已保存");
-      showToast("已保存并热生效");
+      const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join(currentLang === "en" ? "; " : "；") : tr("hint_text_saved");
+      renderResultCard("textResult", { ok: true, message: tr("msg_text_saved"), hint: warnText }, tr("badge_ok"));
+      showToast(tr("toast_saved"));
     } catch (e) {
-      renderResultCard("textResult", { ok: false, message: "保存失败：" + e.message, hint: "请检查 Base URL、模型 ID 和思考档位是否合法。" }, "保存失败");
+      renderResultCard("textResult", { ok: false, message: tr("msg_save_failed", { msg: e.message }), hint: tr("hint_text_save_failed") }, tr("badge_fail"));
     }
   });
 });
 
 $("testTextBtn").addEventListener("click", async () => {
-  await withButtonLoading($("testTextBtn"), "测试中…", async () => {
+  await withButtonLoading($("testTextBtn"), tr("loading_testing"), async () => {
     try {
       const res = await api("/skydiving/ui/api/test-model", {
         method: "POST",
@@ -3254,12 +3621,13 @@ $("testTextBtn").addEventListener("click", async () => {
           model: $("primaryModel").value.trim(),
           thinking_level: $("primaryThinking").value,
           api_key: isMaskedValue($("apiKey").value) ? "" : $("apiKey").value.trim(),
+          lang: currentLang,
         }),
       });
-      renderResultCard("textResult", res, "文本模型测试");
-      showToast(res.ok ? "文本模型连通成功" : "文本模型连接失败");
+      renderResultCard("textResult", res, tr("btn_test_text"));
+      showToast(res.ok ? tr("badge_ok") : tr("badge_fail"));
     } catch (e) {
-      renderResultCard("textResult", { ok: false, message: "测试请求失败：" + e.message }, "测试失败");
+      renderResultCard("textResult", { ok: false, message: e.message }, tr("badge_fail"));
     }
   });
 });
@@ -3310,23 +3678,23 @@ $("toggleVoiceKeyBtn").addEventListener("click", () => {
   const inp = $("voiceApiKey");
   const show = inp.type === "password";
   inp.type = show ? "text" : "password";
-  $("toggleVoiceKeyBtn").textContent = show ? "隐藏" : "显示";
+  $("toggleVoiceKeyBtn").textContent = show ? tr("btn_hide") : tr("btn_show");
 });
 $("clearVoiceKeyBtn").addEventListener("click", async () => {
   const ok = await confirmAction({
-    title: "确认清除独立语音 API Key？",
-    message: "清除后将从本地 .env 移除独立语音密钥，不会影响主文本模型及其他标签页中未保存的修改。",
-    confirmLabel: "确认清除",
-    cancelLabel: "取消",
+    title: tr("confirm_clear_voice_key_title"),
+    message: tr("confirm_clear_voice_key_msg"),
+    confirmLabel: tr("confirm_clear_ok"),
+    cancelLabel: tr("btn_cancel"),
     danger: true,
   });
   if (!ok) return;
-  await withButtonLoading($("clearVoiceKeyBtn"), "清除中…", async () => {
+  await withButtonLoading($("clearVoiceKeyBtn"), tr("loading_clearing"), async () => {
     try {
       const d = await api("/skydiving/ui/api/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clear_realtime_api_key: true }),
+        body: JSON.stringify({ clear_realtime_api_key: true, lang: currentLang }),
       });
       appState = d;
       providers = d.providers || [];
@@ -3335,27 +3703,27 @@ $("clearVoiceKeyBtn").addEventListener("click", async () => {
       renderOpsPanel(d);
       renderHeaderPills(d);
       syncDirtyState();
-      showToast("已清除独立语音密钥");
-    } catch (e) { showToast("清除失败: " + e.message); }
+      showToast(tr("toast_voice_key_cleared"));
+    } catch (e) { showToast(tr("toast_clear_failed", { msg: e.message })); }
   });
 });
 $("discardVoiceBtn").addEventListener("click", () => {
   if (!appState) return;
   renderVoicePanel(appState);
   syncDirtyState();
-  showToast("已放弃语音模型页的未保存修改");
+  showToast(tr("toast_discard_voice"));
 });
 $("copyVoiceUrlBtn").addEventListener("click", async () => {
   const txt = $("voiceUrl").value.trim();
-  if (!txt) { showToast("没有可复制的端点地址"); return; }
+  if (!txt) { showToast(tr("toast_copy_url_empty")); return; }
   try {
     await navigator.clipboard.writeText(txt);
-    showToast("已复制端点地址");
-  } catch { showToast("浏览器不允许自动复制，请手动选择复制"); }
+    showToast(tr("toast_copy_url_ok"));
+  } catch { showToast(tr("toast_copy_denied")); }
 });
 
 $("fetchVoiceBtn").addEventListener("click", async () => {
-  await withButtonLoading($("fetchVoiceBtn"), "拉取中…", async () => {
+  await withButtonLoading($("fetchVoiceBtn"), tr("loading_fetching"), async () => {
     try {
       const d = await api("/skydiving/ui/api/voice-models", {
         method: "POST",
@@ -3366,6 +3734,7 @@ $("fetchVoiceBtn").addEventListener("click", async () => {
           upstream_url: $("voiceUrl").value.trim(),
           key_source: activeKeySource,
           api_key: isMaskedValue($("voiceApiKey").value) ? "" : $("voiceApiKey").value.trim(),
+          lang: currentLang,
         }),
       });
       lastFetchedModels.voice = d.models || [];
@@ -3385,10 +3754,10 @@ $("fetchVoiceBtn").addEventListener("click", async () => {
 $("saveVoiceBtn").addEventListener("click", async () => {
   const rawRtKey = $("voiceApiKey").value.trim();
   if (isMaskedValue(rawRtKey)) {
-    renderResultCard("voiceResult", { ok: false, message: "检测到脱敏星号字符串，已阻止覆盖独立语音密钥。", hint: "留空即可保持现有密钥不变。" }, "阻止覆盖");
+    renderResultCard("voiceResult", { ok: false, message: tr("msg_masked_blocked"), hint: tr("hint_masked_blocked") }, tr("badge_fail"));
     return;
   }
-  await withButtonLoading($("saveVoiceBtn"), "保存中…", async () => {
+  await withButtonLoading($("saveVoiceBtn"), tr("loading_saving"), async () => {
     try {
       const s = await api("/skydiving/ui/api/config", {
         method: "POST",
@@ -3402,14 +3771,15 @@ $("saveVoiceBtn").addEventListener("click", async () => {
           realtime_upstream_url: cleanPastedUrl($("voiceUrl").value),
           realtime_key_source: activeKeySource,
           realtime_api_key: activeKeySource === "custom" ? rawRtKey : "",
+          lang: currentLang,
         }),
       });
       renderState(s, "voice");
-      const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join("；") : "语音设置已保存并热重载至 Split-TLS 代理。";
-      renderResultCard("voiceResult", { ok: true, message: "语音模型配置已保存", hint: warnText }, "已保存");
-      showToast("语音设置已保存并热生效");
+      const warnText = (s.save_warnings && s.save_warnings.length) ? s.save_warnings.join(currentLang === "en" ? "; " : "；") : tr("hint_voice_saved");
+      renderResultCard("voiceResult", { ok: true, message: tr("msg_voice_saved"), hint: warnText }, tr("badge_ok"));
+      showToast(tr("toast_voice_saved"));
     } catch (e) {
-      renderResultCard("voiceResult", { ok: false, message: "保存失败：" + e.message, hint: "请确认语音端点 URL 以 https://、http://、wss:// 或 ws:// 开头。" }, "保存失败");
+      renderResultCard("voiceResult", { ok: false, message: tr("msg_save_failed", { msg: e.message }), hint: tr("hint_voice_save_failed") }, tr("badge_fail"));
     }
   });
 });
@@ -3482,19 +3852,20 @@ function setOpsBanner(elId, tone, title, desc) {
 }
 
 function renderE2EResult(d) {
+  lastE2EResult = d;
   const list = $("e2eList");
   list.textContent = "";
   const sum = d.summary || { pass: 0, warn: 0, fail: 0, total: 0 };
   const pill = $("e2eOverallPill");
   if (d.overall === "pass") {
-    setPill(pill, "ok", `全部通过 (${sum.pass}/${sum.total})`);
-    setOpsBanner("opsHealthBanner", "ok", "全部检查通过，连接链路正常", `共检查 ${sum.total} 项，所有环节均已就绪。`);
+    setPill(pill, "ok", tr("e2e_pill_pass", { pass: sum.pass, total: sum.total }));
+    setOpsBanner("opsHealthBanner", "ok", tr("e2e_banner_pass_title"), tr("e2e_banner_pass_desc", { total: sum.total }));
   } else if (d.overall === "warn") {
-    setPill(pill, "warn", `基本就绪 (${sum.warn} 项提示)`);
-    setOpsBanner("opsHealthBanner", "warn", "基本就绪，存在少量可选提示", `${sum.pass} 项通过，${sum.warn} 项提示，可按下方建议按需优化。`);
+    setPill(pill, "warn", tr("e2e_pill_warn", { warn: sum.warn }));
+    setOpsBanner("opsHealthBanner", "warn", tr("e2e_banner_warn_title"), tr("e2e_banner_warn_desc", { pass: sum.pass, warn: sum.warn }));
   } else {
-    setPill(pill, "danger", `需修复 (${sum.fail} 项未通过)`);
-    setOpsBanner("opsHealthBanner", "danger", `发现 ${sum.fail} 项需要修复`, `${sum.pass} 项通过，${sum.warn} 项提示，${sum.fail} 项未就绪；请按下方建议逐项处理。`);
+    setPill(pill, "danger", tr("e2e_pill_fail", { fail: sum.fail }));
+    setOpsBanner("opsHealthBanner", "danger", tr("e2e_banner_fail_title", { fail: sum.fail }), tr("e2e_banner_fail_desc", { pass: sum.pass, warn: sum.warn, fail: sum.fail }));
   }
 
   (d.checks || []).forEach(ch => {
@@ -3504,7 +3875,7 @@ function renderE2EResult(d) {
 
     const badge = document.createElement("span");
     badge.className = "pill " + (st === "pass" ? "ok" : (st === "warn" ? "warn" : "danger"));
-    badge.textContent = st === "pass" ? "通过" : (st === "warn" ? "提示" : "需修复");
+    badge.textContent = st === "pass" ? tr("e2e_badge_pass") : (st === "warn" ? tr("e2e_badge_warn") : tr("e2e_badge_fail"));
 
     const body = document.createElement("div");
     body.className = "e2e-body";
@@ -3522,7 +3893,7 @@ function renderE2EResult(d) {
     if (ch.hint && st !== "pass") {
       const hint = document.createElement("div");
       hint.className = "e2e-hint";
-      hint.textContent = "修复建议：" + ch.hint;
+      hint.textContent = tr("e2e_hint_prefix") + ch.hint;
       body.appendChild(hint);
     }
 
@@ -3533,59 +3904,64 @@ function renderE2EResult(d) {
 }
 
 $("e2eCheckBtn").addEventListener("click", async () => {
-  await withButtonLoading($("e2eCheckBtn"), "检查中…", async () => {
+  await withButtonLoading($("e2eCheckBtn"), tr("loading_checking"), async () => {
     try {
       const d = await api("/skydiving/ui/api/e2e-check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ lang: currentLang }),
       });
       renderE2EResult(d);
+      $("output").dataset.hasOutput = "1";
       $("output").textContent = JSON.stringify(d, null, 2);
-      showToast(d.overall === "pass" ? "健康检查全部通过" : (d.overall === "warn" ? "检查完成，存在少量提示" : "发现未就绪环节，请按建议修复"));
+      showToast(d.overall === "pass" ? tr("e2e_banner_pass_title") : (d.overall === "warn" ? tr("e2e_banner_warn_title") : tr("e2e_banner_fail_title", { fail: (d.summary && d.summary.fail) || 1 })));
     } catch (e) {
-      setPill($("e2eOverallPill"), "danger", "检查失败");
-      setOpsBanner("opsHealthBanner", "danger", "健康检查执行失败", e.message);
-      $("output").textContent = "健康检查失败: " + e.message;
-      showToast("健康检查失败");
+      setPill($("e2eOverallPill"), "danger", tr("badge_fail"));
+      setOpsBanner("opsHealthBanner", "danger", tr("badge_fail"), e.message);
+      $("output").dataset.hasOutput = "1";
+      $("output").textContent = e.message;
+      showToast(tr("badge_fail"));
     }
   });
 });
 
 $("refreshStateBtn").addEventListener("click", async () => {
-  await withButtonLoading($("refreshStateBtn"), "刷新中…", async () => {
+  await withButtonLoading($("refreshStateBtn"), tr("loading_refreshing"), async () => {
     try {
-      const s = await api("/skydiving/ui/api/state");
+      const s = await api("/skydiving/ui/api/state?lang=" + encodeURIComponent(currentLang));
       renderState(s, "clean");
-      showToast((dirtyTabs.text || dirtyTabs.voice) ? "状态已刷新（已保留未保存的编辑）" : "状态已刷新");
+      showToast((dirtyTabs.text || dirtyTabs.voice) ? tr("toast_refresh_kept") : tr("toast_refresh_ok"));
     } catch (e) {
-      $("output").textContent = "刷新状态失败: " + e.message;
-      showToast("刷新失败: " + e.message);
+      $("output").dataset.hasOutput = "1";
+      $("output").textContent = e.message;
+      showToast(e.message);
     }
   });
 });
 
 $("rollbackBtn").addEventListener("click", async () => {
   const ok = await confirmAction({
-    title: "确认回滚 Hosts 接管？",
-    message: "回滚将恢复系统 Hosts 文件至接管前快照，并停止本地域名接管。未保存的模型表单编辑不会被覆盖。",
-    confirmLabel: "确认回滚",
-    cancelLabel: "取消",
+    title: tr("confirm_rollback_title"),
+    message: tr("confirm_rollback_msg"),
+    confirmLabel: tr("confirm_rollback_ok"),
+    cancelLabel: tr("btn_cancel"),
     danger: true,
   });
   if (!ok) return;
-  await withButtonLoading($("rollbackBtn"), "回滚中…", async () => {
+  await withButtonLoading($("rollbackBtn"), tr("loading_rollback"), async () => {
     try {
       const d = await api("/skydiving/ui/api/rollback", { method: "POST" });
+      $("output").dataset.hasOutput = "1";
       $("output").textContent = JSON.stringify(d, null, 2);
-      const statusTxt = d.status || "已完成";
-      setOpsBanner("opsActionBanner", "ok", "Hosts 回滚已完成", `执行结果：${statusTxt}。如需重新接管流量，请再次启动 Skydiving。`);
-      showToast("Hosts 回滚已完成");
-      api("/skydiving/ui/api/state").then(s => renderState(s, "clean")).catch(() => {});
+      const statusTxt = d.status || "OK";
+      setOpsBanner("opsActionBanner", "ok", tr("btn_rollback"), statusTxt);
+      showToast(tr("btn_rollback") + ": " + statusTxt);
+      api("/skydiving/ui/api/state?lang=" + encodeURIComponent(currentLang)).then(s => renderState(s, "clean")).catch(() => {});
     } catch (e) {
-      setOpsBanner("opsActionBanner", "danger", "Hosts 回滚失败", e.message);
-      $("output").textContent = "回滚失败: " + e.message;
-      showToast("回滚失败: " + e.message);
+      setOpsBanner("opsActionBanner", "danger", tr("badge_fail"), e.message);
+      $("output").dataset.hasOutput = "1";
+      $("output").textContent = e.message;
+      showToast(e.message);
     }
   });
 });
@@ -3618,14 +3994,14 @@ $("checkUpdateBtn").addEventListener("click", async () => {
 
 $("updateBtn").addEventListener("click", async () => {
   const ok = await confirmAction({
-    title: "确认执行一键更新？",
-    message: "将下载并应用最新版本的 Skydiving，更新完成后需要重启服务才能生效。",
-    confirmLabel: "确认更新",
-    cancelLabel: "取消",
+    title: tr("confirm_update_title"),
+    message: tr("confirm_update_msg"),
+    confirmLabel: tr("confirm_update_ok"),
+    cancelLabel: tr("btn_cancel"),
     danger: false,
   });
   if (!ok) return;
-  await withButtonLoading($("updateBtn"), "更新中…", async () => {
+  await withButtonLoading($("updateBtn"), tr("loading_updating"), async () => {
     try {
       const d = await api("/skydiving/ui/api/update", {
         method: "POST",
@@ -3653,8 +4029,8 @@ $("updateBtn").addEventListener("click", async () => {
 $("copyLogBtn").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText($("output").textContent);
-    showToast("已复制诊断 JSON");
-  } catch { showToast("无法自动复制"); }
+    showToast(tr("toast_copy_log_ok"));
+  } catch { showToast(tr("toast_copy_denied")); }
 });
 
 if ($("caTrustBtn")) {
@@ -3683,14 +4059,14 @@ if ($("caTrustBtn")) {
 if ($("startRoutingBtn")) {
   $("startRoutingBtn").addEventListener("click", async () => {
     const ok = await confirmAction({
-      title: "确认开启流量接管？",
-      message: "将准备本地证书并请求一次系统管理员授权，以启用端口转发和 Hosts 接管。停止时可一键完整还原。",
-      confirmLabel: "开启接管",
-      cancelLabel: "取消",
+      title: tr("confirm_start_routing_title"),
+      message: tr("confirm_start_routing_msg"),
+      confirmLabel: tr("confirm_start_routing_ok"),
+      cancelLabel: tr("btn_cancel"),
       danger: false,
     });
     if (!ok) return;
-    await withButtonLoading($("startRoutingBtn"), "开启中…", async () => {
+    await withButtonLoading($("startRoutingBtn"), tr("loading_routing_start"), async () => {
       try {
         const d = await api("/skydiving/ui/api/routing/start", {
           method: "POST",
@@ -3716,14 +4092,14 @@ if ($("startRoutingBtn")) {
 if ($("stopRoutingBtn")) {
   $("stopRoutingBtn").addEventListener("click", async () => {
     const ok = await confirmAction({
-      title: "确认停止接管并恢复网络？",
-      message: "将停止端口转发并字节级还原系统 Hosts 文件。未保存的模型表单编辑不会被覆盖。",
-      confirmLabel: "停止并恢复",
-      cancelLabel: "取消",
+      title: tr("confirm_stop_routing_title"),
+      message: tr("confirm_stop_routing_msg"),
+      confirmLabel: tr("confirm_stop_routing_ok"),
+      cancelLabel: tr("btn_cancel"),
       danger: true,
     });
     if (!ok) return;
-    await withButtonLoading($("stopRoutingBtn"), "恢复中…", async () => {
+    await withButtonLoading($("stopRoutingBtn"), tr("loading_routing_stop"), async () => {
       try {
         const d = await api("/skydiving/ui/api/routing/stop", {
           method: "POST",
@@ -3747,13 +4123,14 @@ if ($("stopRoutingBtn")) {
 }
 
 const initialHashTab = applyHashTab();
-api("/skydiving/ui/api/state").then(s => {
+api("/skydiving/ui/api/state?lang=" + encodeURIComponent(currentLang)).then(s => {
   renderState(s, "all");
   if (initialHashTab === "ops" && $("e2eCheckBtn")) {
     $("e2eCheckBtn").click();
   }
 }).catch(e => {
-  $("output").textContent = "读取状态失败: " + e.message;
+  $("output").dataset.hasOutput = "1";
+  $("output").textContent = "Failed to load state: " + e.message;
 });
 </script>
 </body>

@@ -14,6 +14,7 @@ private let kProviders: [(name: String, baseURL: String, keyEnv: String)] = [
 
 private let kVoicePresetKeys: [String] = [
     "custom",
+    "skybridge_agent",
     "openai_realtime",
     "openai_compat",
     "gemini_live",
@@ -417,6 +418,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSTextFieldDel
             "qwen3.8-omni-flash-realtime",
             "qwen3.5-omni-plus-realtime",
             "qwen-omni-turbo-realtime",
+            "gemini-live-1",
             "gemini-2.5-flash-native-audio-preview-09-2025",
         ])
         cmbVoiceModel.delegate = self
@@ -934,7 +936,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logMessage("Launching Skydiving menu bar (v0.3.11). rootDir=\(rootDir), lang=\(lang)")
+        logMessage("Launching Skydiving menu bar (v0.3.12). rootDir=\(rootDir), lang=\(lang)")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = item
@@ -2136,7 +2138,7 @@ final class SkydivingMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.3.11"
+        return "0.3.12"
     }
 
     private func parseSemver(_ s: String) -> (Int, Int, Int)? {

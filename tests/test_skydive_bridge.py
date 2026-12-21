@@ -1,0 +1,187 @@
+"""Offline integration checks for the visual planner. No sockets, desktop or API keys."""
+import asyncio
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+try:
+    import av
+except ImportError:
+    av = None
+from skydiving import skydive_bridge as bridge
+
+
+def image(value=48):
+    frame = av.VideoFrame(640, 360, "yuv420p")
+    for i, plane in enumerate(frame.planes):
+        plane.update(bytes([128 if i else value]) * plane.buffer_size)
+    return frame
+
+
+CLICK = ({"done": False, "commands": [{"type": "computer.click", "button": "left"}]}, "test")
+DONE = ({"done": True, "commands": [], "summary": "目标已出现"}, "test")
+
+
+@unittest.skipIf(av is None, "requires PyAV")
+class BridgeTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.session = s = bridge._BridgeSession(
+            "test", offer_env=bridge.SkydiveOfferEnvelope("", "raw_sdp"),
+            upstream_endpoint="", upstream_dialect="", upstream_scheme="", upstream_token="",
+            upstream_model="", log_fn=None,
+        )
+        self.frames = asyncio.Queue()
+        self.track = asyncio.create_task(s._capture_downstream_video(Mock(recv=self.frames.get)))
+        self.addAsyncCleanup(self.stop)
+        s._active_action_id = "test"
+        s._step_refresh_delay_s = 0.08
+        s._set_status_label = Mock()
+        s._start_store_task = Mock(return_value="test")
+        s._finish_store_task = Mock()
+        s._emit_task_finish_if_known = Mock()
+        s.send_skydive_commands = AsyncMock(return_value=[{"ok": True}])
+        await self.push()
+
+    async def stop(self):
+        await self.session.close()
+        self.assertIsNone(self.session._observation)
+        self.track.cancel()
+        await asyncio.gather(self.track, return_exceptions=True)
+
+    async def push(self, value=48):
+        self.frames.put_nowait(image(value))
+        await asyncio.sleep(0)
+        self.assertFalse(self.track.done())
+
+    async def run_task(self, plans):
+        with patch.object(bridge, "call_vision_planner", side_effect=plans) as planner:
+            await self.session._execute_single_action(
+                gen=0, source="local", call_id="test", instruction="测试", task_id="t")
+            return planner
+
+    async def test_continuous_frames(self):
+        for i in range(8):
+            await self.push(i)
+        self.assertEqual(self.session._observation.seq, 9)
+
+    async def test_stale_not_replayed(self):
+        s = self.session
+        s.send_skydive_commands.return_value = [{"ok": False, "code": "stale_context"}]
+        await self.run_task([CLICK])
+        s.send_skydive_commands.assert_awaited_once()
+        s._emit_task_finish_if_known.assert_not_called()
+
+    async def test_execution_requires_new_frame_even_on_fast_path(self):
+        s = self.session
+        self.assertFalse(await s._wait_between_steps(action_gen=0, after_ntp_ms=0,
+            after_cached_frame_seq=1, already_slept_ms=1000, frames_refreshed_during_batch=True))
+        await self.run_task([CLICK])
+        s._emit_task_finish_if_known.assert_not_called()
+        self.assertIn("未收到", s._session_task_memory[-1])
+
+    async def test_change_while_planning(self):
+        loop = asyncio.get_running_loop()
+        def planner(*args, **kwargs):
+            if self.session.video_frames == 1:
+                asyncio.run_coroutine_threadsafe(self.push(192), loop).result(2)
+                return CLICK
+            return DONE
+        calls = await self.run_task(planner)
+        self.assertEqual(calls.call_count, 2)
+        self.session.send_skydive_commands.assert_not_called()
+
+    async def test_continuous_changes_bound_replanning(self):
+        loop = asyncio.get_running_loop()
+        def planner(*args, **kwargs):
+            color = 220 if self.session.video_frames % 2 else 48
+            asyncio.run_coroutine_threadsafe(self.push(color), loop).result(2)
+            return CLICK
+        calls = await self.run_task(planner)
+        self.assertEqual(calls.call_count, 3)
+        self.session.send_skydive_commands.assert_not_called()
+        self.session._emit_task_finish_if_known.assert_not_called()
+
+    async def test_unchanged_new_frame_preserves_original_capture_time(self):
+        loop = asyncio.get_running_loop()
+        captured = self.session._observation.captured_ms
+        def planner(*args, **kwargs):
+            asyncio.run_coroutine_threadsafe(self.push(), loop).result(2)
+            return CLICK
+        self.session.send_skydive_commands.return_value = []
+        await self.run_task(planner)
+        self.assertEqual(self.session.send_skydive_commands.call_args.kwargs["input_video_capture_ntp_ms"], captured)
+
+    async def test_no_video_after_disconnect(self):
+        self.track.cancel()
+        await asyncio.gather(self.track, return_exceptions=True)
+        calls = await self.run_task([CLICK])
+        calls.assert_not_called()
+        self.session.send_skydive_commands.assert_not_called()
+        self.session._emit_task_finish_if_known.assert_not_called()
+
+    async def test_interrupt(self):
+        loop = asyncio.get_running_loop()
+        def planner(*args, **kwargs):
+            loop.call_soon_threadsafe(self.session.mark_nack_fence)
+            return CLICK
+        await self.run_task(planner)
+        self.session.send_skydive_commands.assert_not_called()
+        self.session._emit_task_finish_if_known.assert_not_called()
+
+    async def test_verification_and_followup(self):
+        s = self.session
+        first = s._observation.captured_ms
+        async def send(*args, **kwargs):
+            self.assertEqual(kwargs["input_video_capture_ntp_ms"], first)
+            async def update():
+                await asyncio.sleep(0.05)
+                await self.push(200)
+            self.update = asyncio.create_task(update())
+            return [{"ok": True}]
+        s.send_skydive_commands.side_effect = send
+        planner = await self.run_task([CLICK, DONE])
+        await self.update
+        self.assertEqual(planner.call_count, 2)
+        self.assertIn("确认执行1条", planner.call_args.kwargs["conversation_turns"][0]["result_summary"])
+        s._emit_task_finish_if_known.assert_called_once()
+        followup = await self.run_task([DONE])
+        self.assertIn("目标已出现", followup.call_args.kwargs["session_task_memory"][0])
+
+    async def test_timeout_or_missing_receipt(self):
+        for result in ([], [{"ok": False, "code": "timeout"}]):
+            self.session.send_skydive_commands.return_value = result
+            await self.run_task([CLICK])
+            self.session._emit_task_finish_if_known.assert_not_called()
+
+    async def test_invalid_plan_never_completed(self):
+        for text in ("", "malformed", "{}", '{"done":false,"commands":[]}'):
+            self.assertFalse(bridge.parse_planner_json(text)["done"])
+        await self.run_task([({"done": False, "commands": []}, "test")])
+        self.session._emit_task_finish_if_known.assert_not_called()
+        self.assertEqual(self.session._finish_store_task.call_args.kwargs["reason"], "partial")
+
+
+
+
+class TextOnlyTests(unittest.TestCase):
+    def test_voice_off_preserves_video_without_voice_credentials(self):
+        from skydiving.split_proxy import _handle_skydive_request_full
+        cfg = bridge.SkydivingConfig()
+        cfg.realtime.voice_mode = "off"
+        cfg.realtime.upstream_url = "https://voice.example.invalid"
+        cfg.realtime.model = "voice-test"
+        adapter = bridge.SkydiveWebRTCBridge()
+        adapter.capabilities = Mock(return_value={"available": True, "mode": "in_process"})
+        adapter._inproc = Mock()
+        adapter._inproc.handle_offer_dict.return_value = (201, "Created", b"{}", "application/json")
+        result = _handle_skydive_request_full(
+            cfg, "POST", "/realtime/sd", {}, b"{}", bridge=adapter,
+            env={"SKYDIVING_REALTIME_API_KEY":"fixture-voice"},
+        )
+        self.assertEqual(result[0], 201)
+        payload = adapter._inproc.handle_offer_dict.call_args.args[0]
+        for key in ("upstream_endpoint", "upstream_token", "upstream_scheme", "upstream_model"):
+            self.assertEqual(payload[key], "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -838,20 +838,48 @@ def _build_gemini_generate_content_fallback(req: PreparedRequest, *, stream: boo
     )
 
 
+def _build_openai_drop_reasoning_effort_fallback(req: PreparedRequest) -> PreparedRequest | None:
+    if req.kind != "openai_compatible" or "reasoning_effort" not in req.payload:
+        return None
+    new_payload = dict(req.payload)
+    new_payload.pop("reasoning_effort", None)
+    return PreparedRequest(
+        req.provider,
+        req.kind,
+        req.model,
+        req.url,
+        dict(req.headers),
+        new_payload,
+        req.timeout_seconds,
+        method=req.method,
+        secret_values=req.secret_values,
+    )
+
+
 def _select_fallback_request(
     req: PreparedRequest,
     exc: ProviderAdapterError,
     *,
     stream: bool = False,
 ) -> tuple[PreparedRequest, str] | None:
+    detail_low = (exc.raw_detail or str(exc)).lower()
     if (
         req.kind == "openai_compatible"
         and exc.status_code == 400
-        and "max_completion_tokens" in (exc.raw_detail or str(exc)).lower()
+        and "max_completion_tokens" in detail_low
     ):
         fb = _build_openai_max_completion_tokens_fallback(req)
         if fb is not None:
             return fb, "上游要求使用 max_completion_tokens 参数，已自动兼容重试通过。"
+    if (
+        req.kind == "openai_compatible"
+        and exc.status_code == 400
+        and "reasoning_effort" in req.payload
+        and ("reasoning_effort" in detail_low or "reasoning effort" in detail_low)
+    ):
+        fb = _build_openai_drop_reasoning_effort_fallback(req)
+        if fb is not None:
+            return fb, "上游不支持 reasoning_effort 参数，已保留原模型并移除该参数后重试。"
     if req.kind == "gemini_interactions" and exc.status_code == 404:
         fb = _build_gemini_generate_content_fallback(req, stream=stream)
         if fb is not None:

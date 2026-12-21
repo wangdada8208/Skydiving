@@ -463,6 +463,18 @@ class TestRealtimeDiagnosticsAndSkyBridgePreset(unittest.TestCase):
         self.assertTrue(any("video=yes" in ln and "dialect=passthrough" in ln for ln in logs2), logs2)
         self.assertFalse(any("WARNING: dialect=" in ln for ln in logs2), logs2)
 
+    @patch("skydiving.doctor.probe_bridge_capabilities", return_value={"available": True, "mode":"in_process"})
+    def test_doctor_with_local_bridge(self, _probe):
+        cfg = SkydivingConfig()
+        cfg.realtime.preset = "bailian_cn"
+        cfg.realtime.upstream_url = "https://example.invalid/api/v1/webrtc/realtime"
+        env = {"SKYDIVING_REALTIME_API_KEY": "fixture"}
+        doc = run_doctor(cfg, platform_name="linux", env=env)
+        self.assertTrue(any("bridge is ready" in n for n in doc["notes"]))
+        checks = run_skydive_e2e_check(cfg, platform_name="linux", env=env, allow_doh=False, dns_servers=[])
+        self.assertEqual(next(c for c in checks["checks"] if c["id"] == "voice_model")["status"], "pass")
+
+    @patch("skydiving.doctor.probe_bridge_capabilities", new=lambda *a, **kw: {"available": False})
     def test_doctor_and_e2e_check_surface_protocol_compatibility_note(self) -> None:
         # Bailian WebRTC -> doctor notes + e2e-check warn
         cfg = SkydivingConfig()

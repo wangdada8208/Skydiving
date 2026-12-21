@@ -131,6 +131,11 @@ jobs:
             <string>skydiving-menubar</string>
             <key>LSMinimumSystemVersion</key>
             <string>13.0</string>
+            <key>LSEnvironment</key>
+            <dict>
+              <key>PYTHONDONTWRITEBYTECODE</key>
+              <string>1</string>
+            </dict>
             <key>LSUIElement</key>
             <true/>
           </dict>

@@ -30,6 +30,7 @@ from .config import (
     slot_base_url,
 )
 from .doctor import run_doctor, run_skydive_e2e_check
+from .skydive_bridge import probe_bridge_capabilities, setup_bridge_venv
 from .providers import (
     DEFAULT_CONNECTION_POOL,
     ProviderAdapterError,
@@ -273,6 +274,7 @@ def create_server(
                     "api_key_configured": p_prov.has_api_key(env=live_env, override_env=p_slot.api_key_env_override),
                     "voice_mode": config.realtime.voice_mode,
                     "realtime_upstream_configured": bool(config.realtime.upstream_url.strip()),
+                    "bridge_available": bool(probe_bridge_capabilities(cfg_file if config_path else None, env=live_env).get("available")),
                     "trace": recorder.stats(),
                     "connection_pool": DEFAULT_CONNECTION_POOL.stats(),
                 })
@@ -365,15 +367,29 @@ def create_server(
                     reload_config()
                     live_env = effective_env()
                     preset_id = str(body.get("preset", config.realtime.preset or "custom")).strip().lower()
-                    spec = _preset_spec(preset_id)
+                    host_raw = str(body.get("host") or "").strip()
+                    rt_url = str(body.get("upstream_url") or config.realtime.upstream_url).strip()
+                    probe_host = (urlsplit(rt_url).hostname or "").strip().lower()
+                    if not probe_host and host_raw:
+                        probe_host = (
+                            urlsplit(host_raw if "://" in host_raw else f"https://{host_raw}").hostname or ""
+                        ).strip().lower()
+                    detected_bailian_base = ""
+                    if probe_host.endswith(".cn-beijing.maas.aliyuncs.com"):
+                        detected_bailian_base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+                        if not preset_id or preset_id == "custom":
+                            preset_id = "bailian_cn"
+                    elif probe_host.endswith(".ap-southeast-1.maas.aliyuncs.com"):
+                        detected_bailian_base = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+                        if not preset_id or preset_id == "custom":
+                            preset_id = "bailian_intl"
+                    spec = _preset_spec(preset_id or "custom")
                     preset_models = [
                         {"id": mid, "label": mid, "owned_by": "preset", "category": "voice"}
                         for mid in (spec.get("models") or [])
                     ]
                     fetch_kind = str(spec.get("models_fetch_kind") or "openai_compatible")
-                    fetch_base = str(spec.get("models_fetch_base") or "").strip()
-                    host_raw = str(body.get("host") or "").strip()
-                    rt_url = str(body.get("upstream_url") or config.realtime.upstream_url).strip()
+                    fetch_base = detected_bailian_base or str(spec.get("models_fetch_base") or "").strip()
                     if preset_id == "openai_compat" and host_raw:
                         fetch_base = host_raw.replace("wss://", "https://").replace("ws://", "http://")
                     elif preset_id == "gemini_live" and host_raw:
@@ -382,7 +398,7 @@ def create_server(
                     elif preset_id == "openai_realtime" and host_raw:
                         clean_h = host_raw.replace("wss://", "").replace("ws://", "").replace("https://", "").replace("http://", "").split("/", 1)[0]
                         fetch_base = f"https://{clean_h}/v1"
-                    elif preset_id == "custom" and rt_url:
+                    elif (not preset_id or preset_id == "custom") and not fetch_base and rt_url:
                         sp = urlsplit(rt_url)
                         if sp.scheme.lower() in ("http", "https", "ws", "wss") and sp.hostname:
                             http_scheme = "http" if sp.scheme.lower() in ("http", "ws") else "https"
@@ -498,6 +514,11 @@ def create_server(
                         env=live_env,
                         config_path=cfg_file if config_path else None,
                     ))
+                elif path == "/skydiving/ui/api/bridge-setup":
+                    reload_config()
+                    live_env = effective_env()
+                    res = setup_bridge_venv(cfg_file if config_path else None, env=live_env, upgrade=bool(body.get("upgrade", False)))
+                    self._send_json(200 if res.get("ok") else 500, res)
                 elif path == "/skydiving/ui/api/rollback":
                     self._send_json(200, route_mgr.rollback(dry_run=False))
                 elif path == "/skydiving/ui/api/update":

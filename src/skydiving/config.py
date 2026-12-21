@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, parse_qs, urlparse, urlsplit
 
-ALL_THINKING_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
+ALL_THINKING_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")
 MODEL_THINKING_RULES: dict[str, tuple[str, ...]] = {
     "gemini-4-neon": ("low", "medium", "high", "xhigh"),
     "gemini-4-neon-cyber-permissive": ("low", "medium", "high", "xhigh"),
@@ -122,6 +122,27 @@ def clean_url_input(value: str) -> str:
                 val = cleaned
             if val.startswith("[") and _URL_SCHEME_RE.match(val[1:]):
                 val = val[1:].rstrip("]").strip()
+        if val == prev:
+            break
+    return val
+
+
+def clean_model_input(value: str) -> str:
+    """Sanitize pasted model IDs: strip quotes, Markdown links [model](url), and trailing ](url) corruption."""
+    val = (value or "").strip()
+    if not val:
+        return ""
+    for _ in range(4):
+        prev = val
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'", "`"):
+            val = val[1:-1].strip()
+        m = _MD_LINK_RE.match(val)
+        if m:
+            label, href = m.group(1).strip(), m.group(2).strip()
+            val = label if label and not _URL_SCHEME_RE.match(label) else (href or label)
+        else:
+            val = _TRAILING_MD_CORRUPTION_RE.sub("", val).strip()
         if val == prev:
             break
     return val
@@ -244,7 +265,7 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
     {
         "id": "openai_realtime",
         "label": "OpenAI Realtime",
-        "subtitle": "官方实时语音（oai-events，非 skydive-events）",
+        "subtitle": "官方实时语音（内置桥接 skydive-events）",
         "default_transport": "webrtc",
         "transports": ["webrtc", "websocket"],
         "host_label": "API Host（默认官方）",
@@ -253,17 +274,17 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": ["gpt-realtime", "gpt-4o-realtime-preview", "gpt-4o-mini-realtime-preview"],
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "https://api.openai.com/v1",
-        "skydive_compat": "注意协议差异：OpenAI Realtime 端点使用 oai-events，未实现 Skydive 所需的 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus），因此 Skydive.app 在 201 Created 后会断开并重试；如需 Skydive 完整音视频交互，请切到「Skydive / SkyBridge Agent Server」预设。",
+        "skydive_compat": "内置桥接：启用内置 Skydive WebRTC 桥接（aiortc）后，Skydiving 会自动将 Skydive 的 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus）与 OpenAI Realtime oai-events 双向转换，无需另装外部 SkyBridge。",
         "steps": [
-            "选择传输协议：HTTP WebRTC 或 WebSocket（适合直连测试或 oai-events 客户端）。",
+            "选择传输协议：HTTP WebRTC 或 WebSocket（推荐 WebRTC）。",
             "密钥可复用主服务商 OPENAI_API_KEY，或切换到独立语音密钥。",
-            "注意：Skydive.app 需要 skydive-events Agent Server（如 OpenGCUA/SkyBridge），直连 OpenAI Realtime 仅完成 SDP 交换后会断开重试。",
+            "确保已启用内置语音桥接（skydiving bridge-setup 或控制面板一键安装 aiortc），即可直接连接 Skydive.app。",
         ],
     },
     {
         "id": "openai_compat",
         "label": "OpenAI 兼容中转",
-        "subtitle": "兼容 /v1/realtime 的中转网关（oai-events）",
+        "subtitle": "兼容 /v1/realtime 的中转网关（内置桥接）",
         "default_transport": "webrtc",
         "transports": ["webrtc", "websocket"],
         "host_label": "中转站地址（Base URL）",
@@ -272,36 +293,36 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": ["gpt-realtime", "gpt-4o-realtime-preview", "qwen3.8-omni-flash-realtime"],
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "",
-        "skydive_compat": "会自动补全 /v1/realtime?model=...。注意：若上游仅实现 oai-events 而非 skydive-events (id=0 DataChannel)，Skydive.app 在 201 Created 后会断开并重试，请改用「Skydive / SkyBridge Agent Server」。",
+        "skydive_compat": "会自动补全 /v1/realtime?model=...。启用内置 Skydive WebRTC 桥接（aiortc）后自动适配 skydive-events <-> oai-events，无需外部 SkyBridge。",
         "steps": [
             "填写中转站地址（如 https://你的中转域名/v1 或 wss://.../v1/realtime）。",
             "如中转站和主文本模型同一家，直接选择「复用主服务商密钥」。",
-            "点击「拉取语音模型」或手填模型 ID，再点「测试语音连接」确认中转是否真的支持 Realtime。",
+            "启用内置语音桥接（skydiving bridge-setup），点击「拉取语音模型」与「测试语音连接」。",
         ],
     },
     {
         "id": "gemini_live",
         "label": "Gemini Live",
-        "subtitle": "Google 实时双工语音（WebSocket）",
+        "subtitle": "Google 实时双工语音（内置 WS->WebRTC 桥接）",
         "default_transport": "websocket",
         "transports": ["websocket"],
         "host_label": "API Host（默认官方）",
         "host_placeholder": "generativelanguage.googleapis.com",
         "default_host": "generativelanguage.googleapis.com",
-        "models": ["gemini-2.5-flash-native-audio-preview-09-2025", "gemini-2.0-flash-live-001"],
+        "models": ["gemini-live-1", "gemini-2.5-flash-native-audio-preview-09-2025", "gemini-2.0-flash-live-001"],
         "models_fetch_kind": "gemini_interactions",
         "models_fetch_base": "https://generativelanguage.googleapis.com/v1beta",
-        "skydive_compat": "Gemini Live 使用 WebSocket 协议（x-goog-api-key 鉴权，密钥绝不拼进 URL）。Skydive 原生 HTTP WebRTC 需配合 WebRTC 网关转发。",
+        "skydive_compat": "Gemini Live 使用 WebSocket 协议（x-goog-api-key 鉴权，密钥绝不拼进 URL）。启用内置桥接（aiortc + websockets）后可将 Gemini Live 自动桥接为 Skydive WebRTC。",
         "steps": [
             "保持默认官方 Host（或填写你的 Gemini 代理域名）。",
             "主服务商为 Gemini 时可直接复用 GEMINI_API_KEY，否则填写独立语音密钥。",
-            "点击「拉取语音模型」会自动标出支持实时语音的 Live 模型，再点「测试语音连接」。",
+            "运行 skydiving bridge-setup 启用内置桥接后，即可直接连接 Skydive.app。",
         ],
     },
     {
         "id": "bailian_cn",
         "label": "阿里云百炼 · 北京",
-        "subtitle": "Qwen Omni WebRTC（oai-events，非 skydive-events）",
+        "subtitle": "Qwen Omni WebRTC（内置桥接 skydive-events）",
         "default_transport": "webrtc",
         "transports": ["webrtc"],
         "host_label": "业务空间 ID 或域名",
@@ -310,17 +331,17 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": list(REALTIME_VOICE_MODEL_PRESETS),
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "skydive_compat": "注意协议差异：百炼原生 WebRTC 端点使用 oai-events，未实现 Skydive 所需的 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus），Skydive.app 在 201 Created 后会断开重试；如需 Skydive 正常通话，请接入 OpenGCUA/SkyBridge 并选择「Skydive / SkyBridge Agent Server」预设。",
+        "skydive_compat": "内置桥接：启用内置 Skydive WebRTC 桥接（aiortc）后，Skydiving 自动在本地终结 Skydive.app（id=0 + session.created + H.264/Opus），并与阿里云百炼 Qwen Omni WebRTC（音频 + txt 数据通道）双向桥接，开箱即用无需另装外部 SkyBridge。",
         "steps": [
             "在阿里云百炼控制台（北京地域）复制业务空间 ID（形如 llm-xxx）或完整接入域名。",
             "选择或输入 Qwen Omni Realtime 模型，并填写百炼 API Key（可独立填写以免影响主模型）。",
-            "注意：直连百炼仅适用于 oai-events 连通测试；Skydive.app 需经 SkyBridge 等 Agent Server 桥接 skydive-events。",
+            "确保内置语音桥接已就绪（skydiving bridge-setup），启动 Skydiving 后直接打开 Skydive 语音即可。",
         ],
     },
     {
         "id": "bailian_intl",
         "label": "阿里云百炼 · 新加坡",
-        "subtitle": "Qwen Omni WebRTC（oai-events，非 skydive-events）",
+        "subtitle": "Qwen Omni WebRTC（内置桥接 skydive-events）",
         "default_transport": "webrtc",
         "transports": ["webrtc"],
         "host_label": "业务空间 ID 或域名",
@@ -329,11 +350,11 @@ REALTIME_PRESET_SPECS: tuple[dict[str, Any], ...] = (
         "models": list(REALTIME_VOICE_MODEL_PRESETS),
         "models_fetch_kind": "openai_compatible",
         "models_fetch_base": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-        "skydive_compat": "注意协议差异：百炼原生 WebRTC 端点使用 oai-events，未实现 Skydive 所需的 skydive-events（预协商 DataChannel id=0 + session.created + H.264/Opus），Skydive.app 在 201 Created 后会断开重试；如需 Skydive 正常通话，请接入 OpenGCUA/SkyBridge 并选择「Skydive / SkyBridge Agent Server」预设。",
+        "skydive_compat": "内置桥接：启用内置 Skydive WebRTC 桥接（aiortc）后，Skydiving 自动在本地终结 Skydive.app（id=0 + session.created + H.264/Opus），并与阿里云百炼新加坡 Qwen Omni WebRTC 双向桥接，无需另装外部 SkyBridge。",
         "steps": [
             "在阿里云百炼国际站（新加坡地域）复制业务空间 ID（形如 llm-xxx）或完整接入域名。",
             "选择或输入 Qwen Omni Realtime 模型，填写国际站 API Key。",
-            "注意：直连百炼仅适用于 oai-events 连通测试；Skydive.app 需经 SkyBridge 等 Agent Server 桥接 skydive-events。",
+            "确保内置语音桥接已就绪（skydiving bridge-setup），启动 Skydiving 后直接打开 Skydive 语音即可。",
         ],
     },
     {
@@ -376,7 +397,7 @@ def build_realtime_url(
     """Build a Realtime upstream URL from preset + host/workspace/base_url + model."""
     p = (preset or "custom").strip().lower()
     tr = (transport or "").strip().lower()
-    m = _TRAILING_MD_CORRUPTION_RE.sub("", (model or "").strip()).strip()
+    m = clean_model_input(model)
     if p == "custom":
         return clean_url_input(custom_url)
 
@@ -448,7 +469,7 @@ def parse_realtime_url(upstream_url: str) -> dict[str, str]:
     netloc = sp.netloc.strip() if sp.port else host
     path = sp.path.rstrip("/")
     qs = parse_qs(sp.query)
-    model = _TRAILING_MD_CORRUPTION_RE.sub("", (qs.get("model", [""])[0] or "").strip()).strip()
+    model = clean_model_input(qs.get("model", [""])[0] or "")
     if path == "/api/v1/webrtc/realtime":
         if host.endswith(".cn-beijing.maas.aliyuncs.com"):
             return {"preset": "bailian_cn", "host": host, "model": model}
@@ -892,7 +913,7 @@ def _apply_toml(cfg: SkydivingConfig, raw: dict[str, Any]) -> None:
             "upstream_url": clean_url_input, "voice_mode": str, "api_key_env": str, "model": str,
             "preset": str, "transport": str, "key_source": str, "host": clean_url_input, "dialect": str,
         })
-        cfg.realtime.model = _TRAILING_MD_CORRUPTION_RE.sub("", cfg.realtime.model.strip()).strip()
+        cfg.realtime.model = clean_model_input(cfg.realtime.model)
         cfg.realtime.voice_mode = cfg.realtime.voice_mode.strip().lower() or "auto"
         cfg.realtime.transport = cfg.realtime.transport.strip().lower() or "auto"
         cfg.realtime.key_source = cfg.realtime.key_source.strip().lower() or "auto"
@@ -916,7 +937,7 @@ def _apply_env(cfg: SkydivingConfig, env: dict[str, str]) -> None:
     if v := env.get("SKYDIVING_VOICE_MODE"):
         cfg.realtime.voice_mode = v.strip().lower()
     if v := env.get("SKYDIVING_REALTIME_MODEL"):
-        cfg.realtime.model = _TRAILING_MD_CORRUPTION_RE.sub("", v.strip()).strip()
+        cfg.realtime.model = clean_model_input(v)
     if v := env.get("SKYDIVING_REALTIME_PRESET"):
         cfg.realtime.preset = v.strip().lower()
     if v := env.get("SKYDIVING_REALTIME_TRANSPORT"):

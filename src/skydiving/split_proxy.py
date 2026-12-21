@@ -29,6 +29,11 @@ from .dns_bypass import PassthroughLoopError, is_fake_ip, is_public_ip, open_ups
 from .forwarder import _relay_one_way
 from .providers import resolve_realtime_endpoint
 from .redaction import redact_text
+from .skydive_bridge import (
+    parse_skydive_offer_envelope,
+    should_use_builtin_bridge,
+    summarize_skydive_offer_sdp,
+)
 
 # Exact Skydive desktop paths intercepted locally on target_hosts (e.g. chatgpt.com).
 # Everything else on chatgpt.com (auth/login/chat/CDN) passes through transparently.
@@ -518,9 +523,9 @@ def _log_realtime_2xx_diagnostics(
             log_fn,
             f"[Split-TLS] WARNING: dialect={dialect} speaks 'oai-events', NOT Skydive's 'skydive-events' "
             "(pre-negotiated DataChannel id=0 + session.created + H.264/Opus). "
-            "Skydive.app will drop and retry after 201 Created unless pointed at a Skydive-compatible "
-            "Agent Server (e.g. OpenGCUA/SkyBridge 'omni-deepseek-cascade' on http://127.0.0.1:8765 via the "
-            "'skybridge_agent' preset).",
+            "Skydive.app will drop and retry after 201 Created unless the built-in WebRTC bridge is enabled "
+            "(run `skydiving bridge-setup` to install aiortc into the isolated venv) or pointed at a "
+            "Skydive-compatible Agent Server (e.g. 'skybridge_agent' preset on http://127.0.0.1:8765).",
             secrets=secrets,
         )
 
@@ -561,6 +566,7 @@ def _handle_skydive_request_full(
     *,
     env: Mapping[str, str] | None = None,
     realtime_opener: Callable[[str, bytes, dict[str, str]], tuple[int, str, bytes]] | None = None,
+    bridge: Any | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> tuple[int, str, bytes, str, list[tuple[str, str]]]:
     """Handle intercepted Skydive HTTP & WebRTC signaling routes with preserved response headers."""
@@ -608,7 +614,22 @@ def _handle_skydive_request_full(
         return st, rsn, data, ct, []
 
     if path in ("/realtime/sd", "/v1/connect"):
+        qs = urllib.parse.parse_qs(split.query, keep_blank_values=True)
+        if "dcid" in qs and any(v.strip() != "0" for v in qs["dcid"]):
+            st, rsn, data, ct = _json_response(400, "Bad Request", {
+                "error": {
+                    "code": "invalid_dcid",
+                    "type": "invalid_request_error",
+                    "message": f"Expected query dcid=0, got dcid={qs['dcid'][0]!r}.",
+                }
+            })
+            return st, rsn, data, ct, []
         if config.realtime.voice_mode == "off":
+            # Local data/video only. Never fall through to a configured voice endpoint.
+            if bridge is not None and realtime_opener is None and method.upper() == "POST":
+                local = bridge.handle_offer(config, headers, body, path=path, env=env)
+                if local is not None:
+                    return local
             st, rsn, data, ct = _json_response(501, "Not Implemented", {
                 "error": {
                     "code": "realtime_voice_disabled",
@@ -640,6 +661,53 @@ def _handle_skydive_request_full(
             })
             return st, rsn, data, ct, []
 
+        dialect = resolve_realtime_dialect(
+            rt_url,
+            preset=config.realtime.preset,
+            dialect=config.realtime.dialect,
+        )
+        req_method = (method or "POST").upper()
+
+        # Prefer the built-in Skydive v1 <-> oai-events/Live-WS WebRTC bridge when available
+        # and no unit-test opener override was supplied.
+        if (
+            bridge is not None
+            and realtime_opener is None
+            and req_method == "POST"
+            and should_use_builtin_bridge(config, path=path, dialect=dialect)
+        ):
+            parsed_offer = parse_skydive_offer_envelope(body, headers.get("content-type", ""))
+            if parsed_offer is not None:
+                _emit_log(log_fn, f"[Split-TLS] REALTIME OFFER {summarize_skydive_offer_sdp(parsed_offer)}")
+            bridged = bridge.handle_offer(
+                config,
+                headers,
+                body,
+                path=path,
+                query=split.query,
+                env=env,
+            )
+            if bridged is not None:
+                b_st, b_rsn, b_body, b_ct, b_extra = bridged
+                if 200 <= b_st < 300:
+                    diag = _summarize_sdp_answer(b_body, b_ct)
+                    _emit_log(
+                        log_fn,
+                        f"[Split-TLS] REALTIME {req_method} {path} -> {b_st} dialect={dialect} "
+                        f"mode=builtin_webrtc_bridge sdp_present={diag['has_sdp']} "
+                        f"ice_candidates={diag['ice_candidates']} "
+                        f"datachannel={'yes' if diag['has_datachannel'] else 'no'} "
+                        f"audio={'yes' if diag['has_audio'] else 'no'} "
+                        f"video={'yes' if diag['has_video'] else 'no'}",
+                    )
+                else:
+                    _emit_log(
+                        log_fn,
+                        f"[Split-TLS] REALTIME {req_method} {path} -> {b_st} dialect={dialect} "
+                        f"mode=builtin_webrtc_bridge detail={b_body.decode('utf-8', errors='replace')[:260]}",
+                    )
+                return b_st, b_rsn, b_body, b_ct, b_extra
+
         rt_scheme = urllib.parse.urlsplit(rt_url).scheme.lower()
         if rt_scheme in ("ws", "wss") and realtime_opener is None:
             st, rsn, data, ct = _json_response(501, "Not Implemented", {
@@ -648,8 +716,8 @@ def _handle_skydive_request_full(
                     "type": "bridge_capability_error",
                     "message": (
                         f"Skydive sent an HTTP WebRTC signaling request ({path}), "
-                        f"but [realtime] upstream_url uses WebSocket ({rt_scheme}://). "
-                        "Switch to a WebRTC HTTPS preset (OpenAI Realtime WebRTC / Bailian) or place a WebRTC gateway in front of the WebSocket endpoint."
+                        f"but [realtime] upstream_url uses WebSocket ({rt_scheme}://) and the built-in WebRTC bridge "
+                        "is not installed yet. Run `skydiving bridge-setup` to enable built-in bridging."
                     ),
                     "path": path,
                     "voice_mode": config.realtime.voice_mode,
@@ -657,11 +725,6 @@ def _handle_skydive_request_full(
             })
             return st, rsn, data, ct, []
 
-        dialect = resolve_realtime_dialect(
-            rt_url,
-            preset=config.realtime.preset,
-            dialect=config.realtime.dialect,
-        )
         endpoint = resolve_realtime_endpoint(
             rt_url,
             path,
@@ -670,7 +733,6 @@ def _handle_skydive_request_full(
             dialect=dialect,
             preset=config.realtime.preset,
         )
-        req_method = (method or "POST").upper()
         fwd_body, fwd_headers, answer_wrap_mode, translation = _prepare_realtime_offer(
             endpoint, headers, body, dialect=dialect, method=req_method
         )
@@ -1264,6 +1326,7 @@ class SplitTLSServer:
         port: int | None = None,
         ca_cert_path: Path | None = None,
         realtime_opener: Callable[[str, bytes, dict[str, str]], tuple[int, str, bytes]] | None = None,
+        bridge: Any | None = None,
         passthrough_fn: Callable[[str, str, str, dict[str, str], bytes], tuple[int, str, bytes, str]] | None = None,
         reload_fn: Callable[[], None] | None = None,
         env_loader: Callable[[], Mapping[str, str]] | None = None,
@@ -1277,6 +1340,7 @@ class SplitTLSServer:
         self.port = config.server.split_tls_port if port is None else port
         self.ca_cert_path = Path(ca_cert_path or config.routing.ca_cert_path).expanduser()
         self.realtime_opener = realtime_opener
+        self.bridge = bridge
         self.passthrough_fn = passthrough_fn
         self.reload_fn = reload_fn
         self.env_loader = env_loader
@@ -1366,6 +1430,8 @@ class SplitTLSServer:
                             return
                         if req is None:
                             return
+                        # Start latency measurement after receiving the request so keep-alive idle time is not counted.
+                        t0 = time.monotonic()
 
                         method, target, ver, headers, body = req
                         req_host = headers.get("host", default_host).split(":", 1)[0].strip().lower() or default_host
@@ -1383,6 +1449,7 @@ class SplitTLSServer:
                                     bridge.config, method, target, headers, body,
                                     env=live_env,
                                     realtime_opener=bridge.realtime_opener,
+                                    bridge=bridge.bridge,
                                     log_fn=bridge.log_fn,
                                 )
                                 _send_http_response(

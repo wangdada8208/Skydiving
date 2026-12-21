@@ -61,6 +61,35 @@ class TestControlPanelUI(unittest.TestCase):
                 ):
                     self.assertIn(marker, html, f"missing UI marker: {marker}")
 
+                # Wave 2 UI safety, scoped updates & unified Ops diagnostics checks
+                for marker in (
+                    'id="confirmModal"',
+                    'role="dialog"',
+                    'aria-modal="true"',
+                    'id="dirtyBadgeText"',
+                    'id="dirtyBadgeVoice"',
+                    'id="discardTextBtn"',
+                    'id="discardVoiceBtn"',
+                    'id="opsTechDetails"',
+                    'id="opsHealthBanner"',
+                    'id="opsActionBanner"',
+                    'class="ops-status-strip"',
+                    'id="statPrimary"',
+                    'id="statVoice"',
+                    'id="statRoute"',
+                    "dirtyTabs",
+                    "syncDirtyState",
+                    "beforeunload",
+                    "withButtonLoading",
+                    "confirmAction",
+                    "renderTextPanel",
+                    "renderVoicePanel",
+                    "renderOpsPanel",
+                ):
+                    self.assertIn(marker, html, f"missing Wave 2 UI marker: {marker}")
+                # Unified Ops tab must not render a duplicate doctor button
+                self.assertNotIn('id="doctorBtn"', html)
+
                 # Verify /skydiving/ui/api/state exposes default_model and recommended_models
                 conn.request("GET", "/skydiving/ui/api/state")
                 r_st = conn.getresponse()

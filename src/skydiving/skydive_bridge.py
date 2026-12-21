@@ -87,6 +87,7 @@ DEFAULT_MAX_ACTION_STEPS = 10
 INITIAL_FRAME_WAIT_TIMEOUT_S = 5.0
 INSPECT_RETRY_SLICE_S = 0.5
 STEP_FRAME_REFRESH_DELAY_S = 0.8
+STEP1_OBSERVATION_WAIT_TIMEOUT_S = 2.5
 FAST_STEP_SETTLE_DELAY_S = 0.15
 FAST_STEP_SLEEP_THRESHOLD_MS = 800
 MEMORY_ACK_WAIT_TIMEOUT_S = 0.3
@@ -5524,23 +5525,65 @@ class _BridgeSession:
             self._send_to_skydive(ev)
             self._log(f"sent computer.task.finish task_id={tid} batch_seq={batch_seq}")
 
-    async def _planning_observation(self, revision: int, gen: int) -> Observation | None:
-        deadline = time.monotonic() + self._step_refresh_delay_s
+    async def _planning_observation(
+        self,
+        revision: int,
+        gen: int,
+        *,
+        allow_input_settle: bool = False,
+    ) -> Observation | None:
+        base_delay = max(0.0, float(self._step_refresh_delay_s))
+        wait_s = (
+            max(base_delay, STEP1_OBSERVATION_WAIT_TIMEOUT_S)
+            if (allow_input_settle and base_delay >= 0.5 and self._observation is not None)
+            else base_delay
+        )
+        t_start = time.monotonic()
+        deadline = t_start + wait_s
+        next_pli = 0.0
+        abort_reason = "timeout"
         while not self.closed and gen == self._action_gen and not self._queued_steering:
             self._frame_event.clear()
-            if revision != self._input_revision:
-                break
+            if allow_input_settle:
+                target_rev = self._input_revision
+            else:
+                target_rev = revision
+                if target_rev != self._input_revision:
+                    abort_reason = "input_revision_changed"
+                    break
             obs = self._observation
-            if (obs and obs.input_revision == revision and time.monotonic() - obs.received_at < 1.0
-                    and (not self._sei_packets or self._sei_satisfies_fence(obs.captured_ms))):
+            if (
+                obs is not None
+                and obs.input_revision == target_rev
+                and (not self._sei_packets or self._sei_satisfies_fence(obs.captured_ms))
+            ):
                 return obs
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
+                abort_reason = "timeout"
                 break
+            if now >= next_pli:
+                self._send_rtcp_pli()
+                next_pli = now + 0.5
             try:
-                await asyncio.wait_for(self._frame_event.wait(), remaining)
+                await asyncio.wait_for(self._frame_event.wait(), min(remaining, 0.25))
             except asyncio.TimeoutError:
-                break
+                pass
+        else:
+            abort_reason = "closed_or_preempted"
+        obs = self._observation
+        obs_rev = obs.input_revision if obs is not None else -1
+        obs_age_ms = round((time.monotonic() - obs.received_at) * 1000) if obs is not None else -1
+        obs_cap = obs.captured_ms if obs is not None else 0
+        self._log(
+            f"planning observation unavailable reason={abort_reason} settle={allow_input_settle} "
+            f"waited={time.monotonic() - t_start:.2f}s req_rev={revision} cur_rev={self._input_revision} "
+            f"obs_rev={obs_rev} obs_age_ms={obs_age_ms} obs_cap_ms={obs_cap} "
+            f"sei_pkts={self._sei_packets} sei_ntp_ms={self._latest_sei_capture_ntp_ms} "
+            f"pre_accept_ntp_ms={self._pre_accept_sei_ntp_ms} min_fresh_ntp_ms={self._min_fresh_sei_ntp_ms} "
+            f"video_frames={self.video_frames}"
+        )
         return None
 
     async def _check_scene(self, observed: Observation) -> str:
@@ -5548,10 +5591,10 @@ class _BridgeSession:
         # to make an old action appear current.
         for _ in range(3):
             latest = self._observation
-            if not latest or self._input_revision != observed.input_revision:
-                return "interrupted"
-            if time.monotonic() - latest.received_at >= 1.0:
+            if not latest:
                 return "unavailable"
+            if self._input_revision != observed.input_revision:
+                return "interrupted"
             if latest.seq == observed.seq:
                 return "current"
             try:
@@ -5662,23 +5705,29 @@ class _BridgeSession:
         settle = FAST_STEP_SETTLE_DELAY_S if fast else 0.25
         # Require a decoded observation after the command receipt, even after a long sleep.
         got_fresh = False
+        pli_sent = False
+        settle_at = t_start + min(settle, delay_s / 2)
         while not self.closed and self._action_gen == action_gen and not self._queued_steering:
             self._frame_event.clear()
             obs = self._observation
-            if obs and obs.seq > after_cached_frame_seq and obs.received_at >= t_start + min(settle, delay_s / 2):
+            if obs and obs.seq > after_cached_frame_seq and obs.received_at >= settle_at:
                 if self._sei_packets:
                     got_fresh = obs.captured_ms > after_sei_ntp_ms and self._sei_satisfies_fence(obs.captured_ms)
                 else:
                     got_fresh = obs.captured_ms > after_ntp_ms
                 if got_fresh:
                     break
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 break
+            if not pli_sent and now >= settle_at:
+                pli_sent = True
+                self._send_rtcp_pli()
             try:
-                await asyncio.wait_for(self._frame_event.wait(), remaining)
+                await asyncio.wait_for(self._frame_event.wait(), min(remaining, 0.2))
             except asyncio.TimeoutError:
-                break
+                pass
         self._log(f"post-action frame wait waited={time.monotonic()-t_start:.2f}s fresh={got_fresh} "
                   f"cached_seq_delta=+{self._cached_video_frame_seq-after_cached_frame_seq}")
         return got_fresh
@@ -5799,11 +5848,18 @@ class _BridgeSession:
                             settled_label = True
                             self._set_status_label("assistant_status", None)
                             return
-                    observed = await self._planning_observation(task_input_revision, gen)
+                    allow_settle = step == 1 and replans == 0
+                    observed = await self._planning_observation(
+                        task_input_revision,
+                        gen,
+                        allow_input_settle=allow_settle,
+                    )
                     if not observed:
                         stop_reason = "没有当前任务可用的画面，已暂停。"
                         step_done = False
                         break
+                    if allow_settle:
+                        task_input_revision = observed.input_revision
                     frame = observed.frame
                     enc = await asyncio.to_thread(encode_video_frame_jpeg, frame)
                     if enc is not None:
@@ -6139,9 +6195,10 @@ class _BridgeSession:
 
                 # Direct typed instructions bypass Bailian completely for low latency.
                 if source != "bailian":
+                    reason_suffix = f" stop_reason={stop_reason!r}" if stop_reason else ""
                     self._log(
                         f"direct action finished src={source} model={used_model} "
-                        f"rounds={steps_run} done={step_done} cmds={len(all_cmds)} ok={total_ok}"
+                        f"rounds={steps_run} done={step_done} cmds={len(all_cmds)} ok={total_ok}{reason_suffix}"
                     )
                     return
 

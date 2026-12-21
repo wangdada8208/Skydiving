@@ -68,11 +68,11 @@ GEMINI_OUTPUT_SAMPLE_RATE = 24_000
 BRIDGE_PACKAGES = ("aiortc", "websockets")
 SKYDIVE_BATCH_SEQ_START = 1
 AUDIO_ACTIVE_RMS_THRESHOLD = 100.0
-VIDEO_MAX_SEND_WIDTH = 1024
+VIDEO_MAX_SEND_WIDTH = 1280
 HISTORY_FRAME_MAX_WIDTH = 512
 PLANNER_VIDEO_DETAIL = "auto"  # Mac bench: detail="low" caused 490-736px coord mismatch
-VIDEO_JPEG_QMIN = 4
-VIDEO_JPEG_QMAX = 9
+VIDEO_JPEG_QMIN = 3
+VIDEO_JPEG_QMAX = 7
 NTP_EPOCH_OFFSET_S = 2_208_988_800.0
 NTP_CLOCK_OFFSET_MAX_MS = 60_000.0
 ABS_CAPTURE_TIME_URI = "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time"
@@ -84,7 +84,7 @@ DEFAULT_PLANNER_PRIMARY_TIMEOUT_S = 45.0
 DEFAULT_COMMAND_RESULT_TIMEOUT_S = 12.0
 DEFAULT_MAX_PLANNER_COMMANDS = 12
 DEFAULT_MAX_COMMANDS_PER_BATCH = 16
-DEFAULT_MAX_ACTION_STEPS = 10
+DEFAULT_MAX_ACTION_STEPS = 18
 INITIAL_FRAME_WAIT_TIMEOUT_S = 5.0
 INSPECT_RETRY_SLICE_S = 0.5
 STEP_FRAME_REFRESH_DELAY_S = 0.8
@@ -3171,7 +3171,7 @@ def call_vision_planner(
         "2. 严禁边执行边宣称完成：只要 commands 非空，必须设 done=false；只有下一轮看到操作后新截图确认全部目标已真实生效，才输出 {\"summary\":\"...\",\"done\":true,\"commands\":[]}。\n"
         "3. macOS 交互常识：音乐/视频歌单行、Finder 文件/文件夹、桌面图标单击只会选中高亮，不会播放或打开！播放歌单里的歌优先用 double_click（或点击明确的「播放全部/▶」按钮）；在汽水音乐/QQ音乐/网易云音乐等应用搜索歌手后，若 double_click 某行未开始播放，请直接点击明确的播放按钮（▶/「播放全部」/歌曲行播放图标）或切到「单曲」标签页后再点击播放，切勿停留在搜索结果页；点击普通按钮须先 move 再 click；text/hotkey 前必须 release。\n"
         "4. 禁止错判「正在播放」：不能因为底部播放栏显示了歌名就以为在播放！必须检查底部控制栏是否是暂停图标（⏸/双竖线）以及是否已切到目标页面/歌单；若是播放三角形 ▶，说明仍是暂停状态，必须继续触发播放。若用户指定了具体歌曲，还必须核对当前歌名/歌手确实与请求一致，不能停留在另一首无关的暂停歌曲上；若点击 ▶ 一次后未变成 ⏸（例如窗口未聚焦），请再次点击播放按钮或按 space。\n"
-        "5. 合并同界面安全原子步（看到「播放全部」直接 move+click，看到歌单行直接 double_click）；Spotlight 开应用用 8 步：hold command→press space→release→sleep 600→text 应用名→sleep 800→press return→sleep 1200（确保应用完成绘制再看下一帧）。需等加载请用 sleep，严禁输出 computer.inspect。\n"
+        "5. 合并同界面安全原子步（看到「播放全部」直接 move+click，看到歌单行直接 double_click）；Spotlight 开应用用 8 步：hold command→press space→release→sleep 600→text 应用名→sleep 800→press return→sleep 2000（确保应用完成绘制再看下一帧）。搜索框输入可合并为一次批次：move→click(点击输入框中左部，避开右侧VIP/头像按钮)→sleep 300→release→text 关键词→sleep 600→press return→sleep 1200；遇到VIP/广告弹窗优先点弹窗关闭按钮或按 escape。需等加载请用 sleep，严禁输出 computer.inspect。\n"
         "6. 禁删文件、关机、清空回收站或改系统权限。\n"
         "7. 发送消息/粘贴图片前若屏幕预览不是目标内容，立即停止发送并提示用户，严禁反复盲试复杂系统截图快捷键。"
         f" {hk_note} {size_note}{ctx_note}"
@@ -3838,6 +3838,22 @@ def _pcm16_bytes_to_frames(pcm_bytes: bytes, *, sample_rate: int, channels: int,
     return _resample_to_pcm_frame(frame, resampler)
 
 
+def _extract_nack_scope(payload: Mapping[str, Any] | None) -> str:
+    """Extract normalized scope (e.g. ``pointer``, ``keyboard``, ``click``) from a Skydive nack event."""
+    if not isinstance(payload, Mapping):
+        return ""
+    raw_nack = payload.get("nack")
+    if isinstance(raw_nack, str):
+        m = re.search(r"\bscope=([a-zA-Z0-9_-]+)", raw_nack)
+        if m:
+            return m.group(1).strip().lower()
+    elif isinstance(raw_nack, Mapping) and raw_nack.get("scope"):
+        return str(raw_nack["scope"]).strip().lower()
+    if payload.get("scope"):
+        return str(payload["scope"]).strip().lower()
+    return ""
+
+
 class _BridgeSession:
     """One live bidirectional Skydive.app <-> upstream realtime session."""
 
@@ -3943,6 +3959,7 @@ class _BridgeSession:
         self._last_input_event_ntp_ms: int = 0
         self._observation: Observation | None = None
         self._input_revision = 0
+        self._takeover_revision = 0
         self._frame_event = asyncio.Event()
         self.video_frames = 0
         self._cached_video_frame_seq = 0
@@ -4005,18 +4022,27 @@ class _BridgeSession:
                 self._last_input_event_ntp_ms = now_ntp
         return None
 
-    def mark_nack_fence(self, *, reason: str = "nack") -> None:
+    def mark_nack_fence(self, *, reason: str = "nack", payload: Mapping[str, Any] | None = None) -> None:
         """Advance the freshness fence by ``+51 ms`` past the latest ``STIME\\x03`` capture NTP."""
         self._input_revision += 1
+        scope = _extract_nack_scope(payload)
+        if scope != "pointer" or bool(self._in_flight_begins) or reason == "command_interrupted":
+            self._takeover_revision += 1
         if self._latest_sei_capture_ntp_ms > 0:
             candidate = self._latest_sei_capture_ntp_ms + NACK_FRESHNESS_LEAD_MS
             if candidate > self._min_fresh_sei_ntp_ms:
                 self._min_fresh_sei_ntp_ms = candidate
-        if self._nack_logs_emitted < 5:
+        if self._nack_logs_emitted < 12:
             self._nack_logs_emitted += 1
+            payload_part = (
+                f" payload={redact_text(json.dumps(dict(payload), ensure_ascii=False)[:300], extra_secrets=self._secrets)}"
+                if isinstance(payload, Mapping)
+                else ""
+            )
             self._log(
-                f"nack fence updated reason={reason} sei_ntp_ms={self._latest_sei_capture_ntp_ms} "
-                f"min_fresh_ntp_ms={self._min_fresh_sei_ntp_ms} input_rev={self._input_revision}"
+                f"nack fence updated reason={reason} scope={scope or '-'} sei_ntp_ms={self._latest_sei_capture_ntp_ms} "
+                f"min_fresh_ntp_ms={self._min_fresh_sei_ntp_ms} input_rev={self._input_revision} "
+                f"takeover_rev={self._takeover_revision} nacks={self._ambient_nacks}{payload_part}"
             )
 
     def _mark_post_accept_fence(self) -> None:
@@ -4474,7 +4500,7 @@ class _BridgeSession:
                 if isinstance(parsed.get("held_modifiers"), list):
                     self._last_held_modifiers = [str(m) for m in parsed["held_modifiers"] if isinstance(m, str)]
                 if is_input_nack:
-                    self.mark_nack_fence(reason=ev_type)
+                    self.mark_nack_fence(reason=ev_type, payload=parsed)
                     if self._in_flight_begins:
                         self._abort_in_flight(send_stop=False)
                 if ev_type == "telemetry.report":
@@ -5925,6 +5951,8 @@ class _BridgeSession:
             replans = 0
             stop_reason = ""
             task_input_revision = self._input_revision
+            task_takeover_revision = self._takeover_revision
+            pointer_nack_retry = False
             try:
                 for step in range(1, max_steps + 1):
                     if self.closed or self._action_gen != gen or self._active_action_id != call_id:
@@ -5998,7 +6026,7 @@ class _BridgeSession:
                                 auto_clear_after=LABEL_AUTO_CLEAR_DELAY_S,
                             )
                             return
-                    allow_settle = step == 1 and replans == 0
+                    allow_settle = (step == 1 and replans == 0) or pointer_nack_retry
                     observed = await self._planning_observation(
                         task_input_revision,
                         gen,
@@ -6010,6 +6038,9 @@ class _BridgeSession:
                         break
                     if allow_settle:
                         task_input_revision = observed.input_revision
+                        if not pointer_nack_retry:
+                            task_takeover_revision = self._takeover_revision
+                        pointer_nack_retry = False
                     frame = observed.frame
                     enc = await asyncio.to_thread(encode_video_frame_jpeg, frame)
                     if enc is not None:
@@ -6022,9 +6053,17 @@ class _BridgeSession:
 
                     if self.closed or self._action_gen != gen or self._active_action_id != call_id:
                         return
-                    if task_input_revision != self._input_revision:
+                    if task_takeover_revision != self._takeover_revision:
                         step_done = False
                         stop_reason = "用户已接管，已暂停。"
+                        break
+                    if task_input_revision != self._input_revision:
+                        if replans < 2 and step < max_steps:
+                            pointer_nack_retry = True
+                            replans += 1
+                            continue
+                        step_done = False
+                        stop_reason = "用户指针持续移动，已暂停。"
                         break
                     loop_hint = detect_loop_hint(action_records)
                     if loop_hint:
@@ -6103,23 +6142,37 @@ class _BridgeSession:
                         planned_cmds=planned_cmds,
                         frame_size=frame_size,
                     )
+                    takeover_changed = bool(self._queued_steering) or (task_takeover_revision != self._takeover_revision)
+                    fence_stale = (task_input_revision != self._input_revision) or (
+                        bool(self._sei_packets) and not self._sei_satisfies_fence(observed.captured_ms)
+                    )
+                    if takeover_changed:
+                        scene = "interrupted"
+                    elif scene == "interrupted" or fence_stale:
+                        scene = "pointer_nack_retry"
                     diff_px, diff_tile, diff_hot = self._last_scene_diff
                     diff_part = (
                         f" changed_px={diff_px} max_tile={diff_tile} hot_tiles={diff_hot}"
                         if diff_px > 0
                         else ""
                     )
+                    rev_part = (
+                        f" obs_rev={observed.input_revision} cur_rev={self._input_revision} "
+                        f"takeover_rev={self._takeover_revision} nacks={self._ambient_nacks}"
+                        if scene != "current"
+                        else ""
+                    )
                     self._log(
                         f"visual decision seq={observed.seq} scene={scene} "
                         f"planner_ms={planner_ms} "
-                        f"frame_age_ms={round((time.monotonic() - observed.received_at) * 1000)}{diff_part}"
+                        f"frame_age_ms={round((time.monotonic() - observed.received_at) * 1000)}{diff_part}{rev_part}"
                     )
                     if self.closed or self._action_gen != gen or self._active_action_id != call_id or cancel_ev.is_set():
                         return
-                    if self._queued_steering or task_input_revision != self._input_revision:
-                        scene = "interrupted"
-                    if self._sei_packets and not self._sei_satisfies_fence(observed.captured_ms):
-                        scene = "interrupted"
+                    if scene == "pointer_nack_retry" and replans < 2 and step < max_steps and used_model != "error":
+                        pointer_nack_retry = True
+                        replans += 1
+                        continue
                     if scene == "changed" and replans < 2 and step < max_steps and used_model != "error":
                         replans += 1
                         continue
@@ -6189,6 +6242,9 @@ class _BridgeSession:
                         self._last_mutating_end_seq = 0
                         self._last_mutating_end_sei_ntp = 0
                         self._last_mutating_end_ntp = 0
+                        self._log(
+                            f"executing step={step} brief={redact_text(cmd_brief[:200], extra_secrets=self._secrets)}"
+                        )
                         step_results = await self.send_skydive_commands(
                             planned_cmds, input_video_capture_ntp_ms=observed.captured_ms,
                         )
@@ -6312,9 +6368,16 @@ class _BridgeSession:
                         step_done = False
                         break
 
+                    if self._takeover_revision != task_takeover_revision:
+                        step_done = False
+                        stop_reason = "用户接管或输入已变更，已暂停。"
+                        break
+                    if self._input_revision != task_input_revision:
+                        pointer_nack_retry = True
+
                 if self.closed or self._action_gen != gen or self._active_action_id != call_id:
                     return
-                if self._input_revision != task_input_revision:
+                if self._takeover_revision != task_takeover_revision:
                     step_done = False
                     stop_reason = "用户接管或输入已变更，已暂停。"
                 total_ok = sum(1 for r in all_results if r.get("ok"))

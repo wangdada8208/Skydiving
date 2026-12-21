@@ -304,6 +304,68 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.session._emit_task_finish_if_known.assert_called_once()
         self.assertEqual(self.session._finish_store_task.call_args.kwargs["reason"], "completed")
 
+    async def test_pointer_nack_during_planning_replans_past_fence_instead_of_aborting(self):
+        s = self.session
+        s._sei_packets = 1
+        s._latest_sei_capture_ntp_ms = 4_000_000_020_000
+        await self.push(50)
+        loop = asyncio.get_running_loop()
+        round_idx = [0]
+
+        def planner(*args, **kwargs):
+            idx = round_idx[0]
+            round_idx[0] += 1
+            if idx == 0:
+                async def emit_pointer_nack_and_fresh_frame():
+                    s.mark_nack_fence(
+                        reason="computer.input.nack",
+                        payload={
+                            "type": "computer.input.nack",
+                            "nack": "NACK user-input scope=pointer since=1.0 latest=1.1",
+                        },
+                    )
+                    s._latest_sei_capture_ntp_ms = 4_000_000_020_060
+                    await self.push(55)
+                asyncio.run_coroutine_threadsafe(emit_pointer_nack_and_fresh_frame(), loop).result(2)
+                return CLICK
+            if idx == 1:
+                return CLICK
+            return DONE
+
+        async def send_and_advance(cmds, **kwargs):
+            s._latest_sei_capture_ntp_ms += 100
+            await self.push(180)
+            return [{"ok": True} for _ in cmds]
+
+        s.send_skydive_commands.side_effect = send_and_advance
+        calls = await self.run_task(planner)
+        self.assertEqual(calls.call_count, 3)
+        self.assertEqual(s.send_skydive_commands.await_count, 1)
+        self.assertEqual(s.send_skydive_commands.call_args.kwargs["input_video_capture_ntp_ms"], 4_000_000_020_060)
+        s._emit_task_finish_if_known.assert_called_once()
+        self.assertEqual(s._finish_store_task.call_args.kwargs["reason"], "completed")
+
+    async def test_click_and_keyboard_nack_during_planning_still_interrupt(self):
+        for scope in ("click", "keyboard"):
+            with self.subTest(scope=scope):
+                loop = asyncio.get_running_loop()
+                def planner(*args, scope=scope, **kwargs):
+                    loop.call_soon_threadsafe(
+                        lambda sc=scope: self.session.mark_nack_fence(
+                            reason="computer.input.nack",
+                            payload={
+                                "type": "computer.input.nack",
+                                "nack": f"NACK user-input scope={sc} since=2.0 latest=2.1",
+                            },
+                        )
+                    )
+                    return CLICK
+                self.session.send_skydive_commands.reset_mock()
+                self.session._emit_task_finish_if_known.reset_mock()
+                await self.run_task(planner)
+                self.session.send_skydive_commands.assert_not_called()
+                self.session._emit_task_finish_if_known.assert_not_called()
+
 
 
 

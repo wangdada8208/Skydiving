@@ -225,6 +225,34 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         s._emit_task_finish_if_known.assert_called_once()
         self.assertEqual(s._finish_store_task.call_args.kwargs["reason"], "completed")
 
+    async def test_frame_arriving_before_last_cmd_receipt_satisfies_post_action_wait(self):
+        s = self.session
+        press_and_sleep = (
+            {
+                "done": False,
+                "commands": [
+                    {"type": "computer.press", "key": "return"},
+                    {"type": "computer.sleep", "ms": 800},
+                ],
+                "summary": "打开应用",
+            },
+            "test",
+        )
+
+        async def send_mid_batch_frame(cmds, **kwargs):
+            await asyncio.sleep(0.01)
+            # Frame renders BEFORE _last_mutating_end_seq is snapshotted, then screen goes static.
+            await self.push(210)
+            s._last_mutating_end_seq = s._cached_video_frame_seq
+            s._last_mutating_end_ntp = s._observation.captured_ms
+            return [{"ok": True} for _ in cmds]
+
+        s.send_skydive_commands.side_effect = send_mid_batch_frame
+        planner = await self.run_task([press_and_sleep, DONE])
+        self.assertEqual(planner.call_count, 2)
+        s._emit_task_finish_if_known.assert_called_once()
+        self.assertEqual(s._finish_store_task.call_args.kwargs["reason"], "completed")
+
 
 
 
@@ -336,6 +364,80 @@ class TextOnlyTests(unittest.TestCase):
         upd_fresh = sent[1]["updates"][0]
         self.assertIn("input_video_capture_ntp_ms", upd_fresh)
         self.assertGreaterEqual(upd_fresh["input_video_capture_ntp_ms"], before_ntp)
+
+    def test_post_openai_vision_chat_uses_generous_max_tokens_and_retries_empty_reasoning_output(self):
+        import io
+        import json
+
+        bodies_sent = []
+        responses = [
+            (
+                b'data: {"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":"thinking..."}}]}\n\n'
+                b'data: {"choices":[{"delta":{"content":""},"finish_reason":"length"}]}\n\n'
+                b'data: [DONE]\n\n'
+            ),
+            (
+                b'data: {"choices":[{"delta":{"content":"{\\"summary\\":\\"ok\\",\\"done\\":true,\\"commands\\":[]}"}}]}\n\n'
+                b'data: [DONE]\n\n'
+            ),
+        ]
+
+        class FakeResp:
+            def __init__(self, raw):
+                self.status = 200
+                self.reason = "OK"
+                self.headers = {"Content-Type": "text/event-stream", "Connection": "close"}
+                self.will_close = True
+                self._buf = io.BytesIO(raw)
+
+            def readline(self):
+                return self._buf.readline()
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+        class FakeConn:
+            def __init__(self):
+                self.idx = None
+
+            def request(self, method, path, body=None, headers=None):
+                bodies_sent.append(json.loads(body.decode("utf-8")))
+                self.idx = len(bodies_sent) - 1
+
+            def getresponse(self):
+                return FakeResp(responses[self.idx])
+
+            def close(self):
+                pass
+
+        class FakePool:
+            def acquire(self, scheme, host, port, timeout_s, force_new=False):
+                return FakeConn(), False
+
+            def release(self, scheme, host, port, conn, reusable=False):
+                pass
+
+        plan = bridge._post_openai_vision_chat(
+            {
+                "base_url": "https://example.invalid/v1",
+                "model": "deepseek-flash",
+                "api_key": "sk-test",
+                "thinking_level": "minimal",
+                "max_output_tokens": 16384,
+            },
+            system_prompt="sys",
+            user_text="continue",
+            jpeg_bytes=None,
+            timeout_s=5.0,
+            pool=FakePool(),
+        )
+        self.assertEqual(len(bodies_sent), 2)
+        self.assertEqual(bodies_sent[0]["max_tokens"], 4096)
+        self.assertEqual(bodies_sent[0]["reasoning_effort"], "minimal")
+        self.assertEqual(bodies_sent[1]["max_tokens"], 8192)
+        self.assertNotIn("reasoning_effort", bodies_sent[1])
+        self.assertTrue(plan["done"])
+        self.assertEqual(plan["summary"], "ok")
 
 
 if __name__ == "__main__":

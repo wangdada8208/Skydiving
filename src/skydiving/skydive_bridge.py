@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .config import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     SkydivingConfig,
     clean_model_input,
     clean_url_input,
@@ -88,7 +89,8 @@ INITIAL_FRAME_WAIT_TIMEOUT_S = 5.0
 INSPECT_RETRY_SLICE_S = 0.5
 STEP_FRAME_REFRESH_DELAY_S = 0.8
 STEP1_OBSERVATION_WAIT_TIMEOUT_S = 2.5
-POST_ACTION_FRAME_WAIT_TIMEOUT_S = 2.5
+POST_ACTION_FRAME_WAIT_TIMEOUT_S = 4.0
+DEFAULT_PLANNER_MAX_TOKENS = 4096
 FAST_STEP_SETTLE_DELAY_S = 0.15
 FAST_STEP_SLEEP_THRESHOLD_MS = 800
 MEMORY_ACK_WAIT_TIMEOUT_S = 0.3
@@ -2413,6 +2415,7 @@ def _build_slot_planner_entry(
         "model": model,
         "api_key": api_key,
         "thinking_level": slot.thinking_level or "",
+        "max_output_tokens": int(slot.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS),
         "timeout_s": timeout_s,
     }
 
@@ -2984,10 +2987,16 @@ def _post_openai_vision_chat(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": _build_multimodal_user_content(user_text, jpeg_bytes)},
         ]
+    raw_max = int(endpoint.get("max_output_tokens") or 0)
+    planner_max_tokens = (
+        min(max(2048, raw_max), DEFAULT_PLANNER_MAX_TOKENS)
+        if raw_max > 0
+        else DEFAULT_PLANNER_MAX_TOKENS
+    )
     payload: dict[str, Any] = {
         "model": model,
         "messages": req_messages,
-        "max_tokens": 768,
+        "max_tokens": planner_max_tokens,
         "temperature": 0.1,
         "stream": True,
     }
@@ -3011,7 +3020,7 @@ def _post_openai_vision_chat(
         OSError,
     )
 
-    def _do_post(body_dict: dict[str, Any]) -> dict[str, Any]:
+    def _do_post(body_dict: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         raw_body = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
         # Attempt 0 reuses a pooled Keep-Alive connection; attempt 1 always opens a fresh socket.
         for attempt in range(2):
@@ -3044,7 +3053,7 @@ def _post_openai_vision_chat(
                 received_any = bool(raw_content)
                 conn_hdr = _resp_header(resp, "Connection").lower()
                 reusable = (not getattr(resp, "will_close", True)) and ("close" not in conn_hdr)
-                return parse_planner_json(raw_content)
+                return raw_content, parse_planner_json(raw_content)
             except InterruptedError:
                 reusable = False
                 raise
@@ -3065,16 +3074,24 @@ def _post_openai_vision_chat(
         raise RuntimeError("unreachable")
 
     try:
-        return _do_post(payload)
+        raw_content, parsed = _do_post(payload)
     except urllib.error.HTTPError as exc:
         if exc.code == 400 and "reasoning_effort" in payload:
             detail = (exc.read() if exc.fp else b"").decode("utf-8", errors="replace").lower()
             if "reasoning_effort" in detail or "reasoning effort" in detail:
                 retry_payload = dict(payload)
                 retry_payload.pop("reasoning_effort", None)
-                return _do_post(retry_payload)
-            raise urllib.error.HTTPError(exc.url, exc.code, detail[:240], exc.headers, None) from exc
-        raise
+                raw_content, parsed = _do_post(retry_payload)
+            else:
+                raise urllib.error.HTTPError(exc.url, exc.code, detail[:240], exc.headers, None) from exc
+        else:
+            raise
+    if not raw_content.strip() and not (cancel_event is not None and cancel_event.is_set()):
+        retry_payload = dict(payload)
+        retry_payload["max_tokens"] = 8192
+        retry_payload.pop("reasoning_effort", None)
+        _retry_raw, parsed = _do_post(retry_payload)
+    return parsed
 
 
 def call_vision_planner(
@@ -3146,7 +3163,7 @@ def call_vision_planner(
         "1. 复合目标必须全做完：拆解全部子目标（如打开X→进入Y→播放Z），只要任一子目标未在当前截图明确达成，就必须继续输出下一步 commands 并设 done=false，严禁只完成第一步（如仅打开应用或仅切到列表）就停手。\n"
         "2. 严禁边执行边宣称完成：只要 commands 非空，必须设 done=false；只有下一轮看到操作后新截图确认全部目标已真实生效，才输出 {\"summary\":\"...\",\"done\":true,\"commands\":[]}。\n"
         "3. macOS 交互常识：音乐/视频歌单行、Finder 文件/文件夹、桌面图标单击只会选中高亮，不会播放或打开！播放歌单里的歌优先用 double_click（或点击明确的「播放全部/▶」按钮）；在汽水音乐/QQ音乐/网易云音乐等应用搜索歌手后，若 double_click 某行未开始播放，请直接点击明确的播放按钮（▶/「播放全部」/歌曲行播放图标）或切到「单曲」标签页后再点击播放，切勿停留在搜索结果页；点击普通按钮须先 move 再 click；text/hotkey 前必须 release。\n"
-        "4. 禁止错判「正在播放」：不能因为底部播放栏显示了歌名就以为在播放！必须检查底部控制栏是否是暂停图标（⏸/双竖线）以及是否已切到目标页面/歌单；若是播放三角形 ▶，说明仍是暂停状态，必须继续触发播放。\n"
+        "4. 禁止错判「正在播放」：不能因为底部播放栏显示了歌名就以为在播放！必须检查底部控制栏是否是暂停图标（⏸/双竖线）以及是否已切到目标页面/歌单；若是播放三角形 ▶，说明仍是暂停状态，必须继续触发播放。若用户指定了具体歌曲，还必须核对当前歌名/歌手确实与请求一致，不能停留在另一首无关的暂停歌曲上；若点击 ▶ 一次后未变成 ⏸（例如窗口未聚焦），请再次点击播放按钮或按 space。\n"
         "5. 合并同界面安全原子步（看到「播放全部」直接 move+click，看到歌单行直接 double_click）；Spotlight 开应用用 8 步：hold command→press space→release→sleep 600→text 应用名→sleep 800→press return→sleep 1200（确保应用完成绘制再看下一帧）。需等加载请用 sleep，严禁输出 computer.inspect。\n"
         "6. 禁删文件、关机、清空回收站或改系统权限。\n"
         "7. 发送消息/粘贴图片前若屏幕预览不是目标内容，立即停止发送并提示用户，严禁反复盲试复杂系统截图快捷键。"
@@ -5758,6 +5775,9 @@ class _BridgeSession:
         after_mutating_seq: int = 0,
         after_mutating_sei_ntp_ms: int = 0,
         after_mutating_ntp_ms: int = 0,
+        after_batch_start_seq: int = 0,
+        after_batch_start_sei_ntp_ms: int = 0,
+        after_batch_start_ntp_ms: int = 0,
     ) -> bool:
         delay_s = max(0.0, float(self._step_refresh_delay_s))
         if delay_s <= 0:
@@ -5767,10 +5787,11 @@ class _BridgeSession:
         fast = already_slept_ms >= FAST_STEP_SLEEP_THRESHOLD_MS and frames_refreshed_during_batch
         deadline = t_start + wait_s
         settle = FAST_STEP_SETTLE_DELAY_S if fast else 0.25
-        # Require a decoded observation after the command receipt (or after the last mutating
-        # command when a trailing computer.sleep already let the screen settle).
+        # Require a decoded observation after the command receipt, after the last mutating
+        # command during trailing sleep, or after batch start if macOS rendered before the receipt.
         got_fresh = False
         settle_at = t_start + min(settle, delay_s / 2)
+        batch_fallback_at = (t_start + min(0.6, wait_s)) if delay_s >= 0.5 else settle_at
         next_pli_at = settle_at
         while not self.closed and self._action_gen == action_gen and not self._queued_steering:
             self._frame_event.clear()
@@ -5797,6 +5818,19 @@ class _BridgeSession:
                     got_fresh = obs.captured_ms > after_mutating_ntp_ms
                 if got_fresh:
                     break
+            if (
+                not got_fresh
+                and after_batch_start_seq > 0
+                and obs is not None
+                and obs.seq > after_batch_start_seq
+                and now >= batch_fallback_at
+            ):
+                if self._sei_packets:
+                    got_fresh = obs.captured_ms > after_batch_start_sei_ntp_ms and self._sei_satisfies_fence(obs.captured_ms)
+                else:
+                    got_fresh = obs.captured_ms > after_batch_start_ntp_ms
+                if got_fresh:
+                    break
             remaining = deadline - now
             if remaining <= 0:
                 break
@@ -5814,7 +5848,9 @@ class _BridgeSession:
         )
         self._log(
             f"post-action frame wait waited={time.monotonic() - t_start:.2f}s fresh={got_fresh} "
-            f"cached_seq_delta=+{self._cached_video_frame_seq - after_cached_frame_seq}{mut_part}"
+            f"cached_seq_delta=+{self._cached_video_frame_seq - after_cached_frame_seq}{mut_part} "
+            f"start_seq={after_batch_start_seq} mut_seq={after_mutating_seq} "
+            f"end_seq={after_cached_frame_seq} cur_seq={self._cached_video_frame_seq}"
         )
         return got_fresh
 
@@ -6095,6 +6131,9 @@ class _BridgeSession:
                     step_results: list[dict[str, Any]] = []
                     step_ok = 0
                     batch_start_video_frames = self.video_frames
+                    batch_start_cached_seq = self._cached_video_frame_seq
+                    batch_start_sei_ntp = self._latest_sei_capture_ntp_ms
+                    batch_start_ntp = self._current_ntp_ms()
                     batch_end_ntp = self._current_ntp_ms()
                     batch_end_sei_ntp = self._latest_sei_capture_ntp_ms
                     batch_end_video_frames = self.video_frames
@@ -6228,6 +6267,9 @@ class _BridgeSession:
                         after_mutating_seq=mutating_end_seq,
                         after_mutating_sei_ntp_ms=mutating_end_sei_ntp,
                         after_mutating_ntp_ms=mutating_end_ntp,
+                        after_batch_start_seq=batch_start_cached_seq,
+                        after_batch_start_sei_ntp_ms=batch_start_sei_ntp,
+                        after_batch_start_ntp_ms=batch_start_ntp,
                     )
                     if self.closed or self._action_gen != gen or self._queued_steering:
                         return

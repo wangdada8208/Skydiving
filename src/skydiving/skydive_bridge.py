@@ -3208,7 +3208,29 @@ def call_vision_planner(
             )
             return {"summary": "已切换为新指令。", "commands": []}, "cancelled"
         except Exception as exc:
-            safe_err = redact_text(f"{type(exc).__name__}: {exc}", extra_secrets=secrets_tuple)[:180]
+            raw_err = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, urllib.error.HTTPError) and exc.fp is not None:
+                try:
+                    raw_body = exc.fp.read(1024).decode("utf-8", errors="replace").strip()
+                except Exception:
+                    raw_body = ""
+                if raw_body:
+                    detail = ""
+                    try:
+                        err_obj = json.loads(raw_body)
+                    except Exception:
+                        err_obj = None
+                    if isinstance(err_obj, Mapping):
+                        nested = err_obj.get("error")
+                        if isinstance(nested, Mapping):
+                            e_code = str(nested.get("code") or "").strip()
+                            e_msg = " ".join(str(nested.get("message") or "").split())
+                            detail = f"{e_code}: {e_msg}" if e_code and e_msg else (e_msg or e_code)
+                    if not detail:
+                        detail = " ".join(raw_body.split())
+                    if detail:
+                        raw_err = f"{raw_err} | {detail}"
+            safe_err = redact_text(raw_err, extra_secrets=secrets_tuple)[:240]
             errors.append(f"{label} -> {safe_err}")
             _emit_log(
                 log_fn,

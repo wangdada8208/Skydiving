@@ -221,6 +221,47 @@ class TextOnlyTests(unittest.TestCase):
         for key in ("upstream_endpoint", "upstream_token", "upstream_scheme", "upstream_model"):
             self.assertEqual(payload[key], "")
 
+    def test_call_vision_planner_surfaces_http_error_body_details(self):
+        import io
+        import json
+        import urllib.error
+
+        body = json.dumps({
+            "error": {
+                "code": "insufficient_quota",
+                "message": "ChatGPT: The usage limit has been reached",
+            }
+        }).encode("utf-8")
+        err = urllib.error.HTTPError(
+            "https://example.invalid/v1/chat/completions",
+            429,
+            "Too Many Requests",
+            hdrs=None,
+            fp=io.BytesIO(body),
+        )
+        logs = []
+        planner_cfg = {
+            "primary": {
+                "label": "primary:custom/test-model",
+                "base_url": "https://example.invalid",
+                "model": "test-model",
+                "api_key": "sk-test",
+                "timeout_s": 5.0,
+            }
+        }
+        with patch.object(bridge, "_post_openai_vision_chat", side_effect=err):
+            plan, used_model = bridge.call_vision_planner(
+                planner_cfg,
+                "点击确认",
+                b"jpeg",
+                log_fn=logs.append,
+                secrets_tuple=("sk-test",),
+            )
+        self.assertEqual(used_model, "error")
+        self.assertIn("insufficient_quota", plan["summary"])
+        self.assertIn("The usage limit has been reached", plan["summary"])
+        self.assertTrue(any("insufficient_quota" in line and "The usage limit has been reached" in line for line in logs))
+
 
 if __name__ == "__main__":
     unittest.main()
